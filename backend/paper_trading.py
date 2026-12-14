@@ -7,7 +7,12 @@ from typing import Any
 
 from .config import DATA_DIR, DB_PATH
 from .market_data import KNOWN_SYMBOL_NAMES, fetch_daily_ohlcv, parse_symbol
-from .strategy_policy import PortfolioPolicy, evaluate_holding_exit, get_regime_position_cap
+from .strategy_policy import (
+    PortfolioPolicy,
+    evaluate_holding_exit,
+    get_regime_position_cap,
+    map_sentiment_cycle_to_regime,
+)
 
 CST = timezone(timedelta(hours=8))
 
@@ -65,12 +70,19 @@ def init_paper_db() -> None:
                 last_buy_date TEXT NOT NULL,
                 avg_cost REAL NOT NULL,
                 last_price REAL NOT NULL,
+                peak_price REAL,
                 stop_loss_price REAL,
                 take_profit_price REAL,
                 updated_at TEXT NOT NULL,
                 UNIQUE(account_id, canonical_key)
             )
             """
+        )
+        pos_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(paper_positions)").fetchall()}
+        if "peak_price" not in pos_cols:
+            conn.execute("ALTER TABLE paper_positions ADD COLUMN peak_price REAL")
+        conn.execute(
+            "UPDATE paper_positions SET peak_price = MAX(avg_cost, last_price) WHERE peak_price IS NULL OR peak_price <= 0"
         )
         conn.execute(
             """
@@ -579,27 +591,29 @@ def place_paper_order(
                 new_qty = old_qty + qty_int
                 new_avg = round((old_qty * float(pos["avg_cost"]) + gross + fee) / new_qty, 4)
                 new_locked = int(pos["locked_today_qty"]) + qty_int
+                new_peak = max(float(pos["peak_price"] or 0.0), new_avg, ref_price, fill_price)
                 conn.execute(
                     """
                     UPDATE paper_positions
                     SET total_qty = ?, locked_today_qty = ?, last_buy_date = ?,
-                        avg_cost = ?, last_price = ?, stop_loss_price = COALESCE(?, stop_loss_price),
+                        avg_cost = ?, last_price = ?, peak_price = ?, stop_loss_price = COALESCE(?, stop_loss_price),
                         take_profit_price = COALESCE(?, take_profit_price), updated_at = ?
                     WHERE id = ?
                     """,
-                    (new_qty, new_locked, today_str, new_avg, ref_price, sl if stop_loss_price else None, tp, now_iso, pos["id"]),
+                    (new_qty, new_locked, today_str, new_avg, ref_price, new_peak, sl if stop_loss_price else None, tp, now_iso, pos["id"]),
                 )
             else:
                 new_avg = round((gross + fee) / qty_int, 4)
+                init_peak = max(new_avg, ref_price, fill_price)
                 conn.execute(
                     """
                     INSERT INTO paper_positions (
                         account_id, canonical_key, code, name, total_qty, available_qty,
-                        locked_today_qty, last_buy_date, avg_cost, last_price,
+                        locked_today_qty, last_buy_date, avg_cost, last_price, peak_price,
                         stop_loss_price, take_profit_price, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (account_id, parsed.canonical_key, parsed.code, sym_name, qty_int, qty_int, today_str, new_avg, ref_price, sl, tp, now_iso),
+                    (account_id, parsed.canonical_key, parsed.code, sym_name, qty_int, qty_int, today_str, new_avg, ref_price, init_peak, sl, tp, now_iso),
                 )
 
             net_amount = -total_cost
@@ -698,36 +712,50 @@ def mark_to_market(
             for r in conn.execute("SELECT * FROM paper_positions WHERE account_id = ?", (account_id,)).fetchall()
         ]
 
-    # Fetch latest prices OUTSIDE any SQLite transaction so network latency never locks the DB.
-    fetched_prices: dict[str, float] = {}
+    # Fetch latest prices & peak highs since buy OUTSIDE any SQLite transaction so network latency never locks DB.
+    fetched_prices: dict[str, tuple[float, float]] = {}
+    buy_date_by_sym = {p["canonical_key"]: str(p.get("last_buy_date") or "") for p in positions}
     symbols_to_fetch = [p["canonical_key"] for p in positions if p["canonical_key"] not in overrides]
     if symbols_to_fetch:
-        def _fetch_px(sym: str) -> tuple[str, float | None]:
+        def _fetch_px(sym: str) -> tuple[str, float | None, float | None]:
             try:
-                _, _, df = fetch_daily_ohlcv(sym, lookback_days=20, force_refresh=force_refresh)
+                _, _, df = fetch_daily_ohlcv(sym, lookback_days=40, force_refresh=force_refresh)
                 if df is not None and not df.empty:
-                    return sym, float(df["close"].iloc[-1])
+                    last_c = float(df["close"].iloc[-1])
+                    bdt = buy_date_by_sym.get(sym) or ""
+                    sub = df
+                    if bdt and "date" in df.columns:
+                        d_str = df["date"].astype(str).str.slice(0, 10)
+                        filt = df[d_str >= bdt]
+                        if not filt.empty:
+                            sub = filt
+                    hi_col = "high" if "high" in sub.columns else "close"
+                    peak_h = max(last_c, float(sub[hi_col].astype(float).max()))
+                    return sym, last_c, peak_h
             except Exception:
                 pass
-            return sym, None
+            return sym, None, None
 
         with ThreadPoolExecutor(max_workers=min(4, len(symbols_to_fetch))) as pool:
-            for sym, px in pool.map(_fetch_px, symbols_to_fetch):
+            for sym, px, peak_h in pool.map(_fetch_px, symbols_to_fetch):
                 if px is not None:
-                    fetched_prices[sym] = px
+                    fetched_prices[sym] = (px, peak_h if peak_h is not None else px)
 
     with _connect() as conn:
         _roll_t1_unlock(conn, account_id, today_str)
         for p in positions:
             sym = p["canonical_key"]
             latest_px = float(p["last_price"])
+            bar_peak = latest_px
             if sym in overrides:
                 latest_px = float(overrides[sym])
+                bar_peak = latest_px
             elif sym in fetched_prices:
-                latest_px = fetched_prices[sym]
+                latest_px, bar_peak = fetched_prices[sym]
+            new_peak = max(float(p.get("peak_price") or 0.0), float(p.get("avg_cost") or 0.0), latest_px, bar_peak)
             conn.execute(
-                "UPDATE paper_positions SET last_price = ?, updated_at = ? WHERE id = ?",
-                (latest_px, now_iso, p["id"]),
+                "UPDATE paper_positions SET last_price = ?, peak_price = ?, updated_at = ? WHERE id = ?",
+                (latest_px, new_peak, now_iso, p["id"]),
             )
             sl = p.get("stop_loss_price")
             tp = p.get("take_profit_price")
@@ -873,6 +901,42 @@ def run_auto_quant_rebalance(
     pos_by_sym: dict[str, dict[str, Any]] = {p["canonical_key"]: p for p in positions}
     sold_full_syms: set[str] = set()
     rank_cutoff = max(6, top_n + policy.rank_buffer)
+    deep_rank_cutoff = max(10, top_n + policy.deep_rank_buffer)
+    all_ranks: dict[str, dict[str, Any]] = screener.get("all_ranks") or {}
+    regime_key = map_sentiment_cycle_to_regime(cycle_stage)
+
+    fund_risk_syms: set[str] = set()
+    if positions:
+        try:
+            from .fundamentals_store import load_fundamentals_df
+
+            fdf = load_fundamentals_df(symbols=[p["canonical_key"] for p in positions])
+            if not fdf.empty and "has_risk_flag" in fdf.columns:
+                fund_risk_syms = {
+                    str(r["symbol"])
+                    for _, r in fdf.iterrows()
+                    if bool(r.get("has_risk_flag", False))
+                }
+        except Exception:
+            pass
+
+    today_str, _ = _today_cst()
+    today_dt = datetime.strptime(today_str, "%Y-%m-%d").date()
+
+    def _calc_hold_trade_days(buy_date_s: str) -> int:
+        try:
+            bdt = datetime.strptime(str(buy_date_s)[:10], "%Y-%m-%d").date()
+            if bdt >= today_dt:
+                return 0
+            days = 0
+            cur = bdt + timedelta(days=1)
+            while cur <= today_dt:
+                if cur.weekday() < 5:
+                    days += 1
+                cur += timedelta(days=1)
+            return days
+        except Exception:
+            return 0
 
     for p in positions:
         sym = p["canonical_key"]
@@ -881,6 +945,16 @@ def run_auto_quant_rebalance(
         avg_cost = float(p["avg_cost"]) or last_px
         raw_pnl = p.get("unrealized_pnl_pct")
         pnl_pct = round(float(raw_pnl) if raw_pnl is not None else ((last_px / avg_cost - 1.0) * 100.0), 2)
+        peak_px = max(float(p.get("peak_price") or 0.0), avg_cost, last_px)
+        peak_pnl_pct = round(((peak_px / avg_cost) - 1.0) * 100.0, 2) if avg_cost > 0 else pnl_pct
+        dd_from_peak_pct = round(max(0.0, (1.0 - last_px / peak_px) * 100.0), 2) if peak_px > 0 else 0.0
+        hold_days = _calc_hold_trade_days(str(p.get("last_buy_date") or ""))
+        parsed_pos = parse_symbol(sym)
+        rk_info = all_ranks.get(sym) or {}
+        factor_rank = int(rk_info["rank"]) if rk_info.get("rank") is not None else None
+        factor_score = float(rk_info["score"]) if rk_info.get("score") is not None else None
+        in_top = (factor_rank is not None and factor_rank <= rank_cutoff) or (sym in top_rank_keys)
+
         sl = p.get("stop_loss_price")
         tp = p.get("take_profit_price")
         total_qty = int(p["total_qty"])
@@ -888,11 +962,20 @@ def run_auto_quant_rebalance(
 
         action, _sell_frac, reason = evaluate_holding_exit(
             pnl_pct,
-            sym in top_rank_keys,
+            in_top,
             policy,
             hit_stop_price=(sl is not None and last_px <= float(sl)),
             hit_tp_price=(tp is not None and last_px >= float(tp)),
             rank_cutoff=rank_cutoff,
+            is_etf=parsed_pos.is_etf,
+            peak_pnl_pct=peak_pnl_pct,
+            drawdown_from_peak_pct=dd_from_peak_pct,
+            regime=regime_key,
+            factor_rank=factor_rank,
+            deep_rank_cutoff=deep_rank_cutoff,
+            factor_score=factor_score,
+            hold_days=hold_days,
+            has_fundamental_risk=(sym in fund_risk_syms),
         )
         if action == "sell_full":
             sell_qty = avail_qty
@@ -902,17 +985,21 @@ def run_auto_quant_rebalance(
             sell_qty = 0
 
         if not reason:
-            in_top = sym in top_rank_keys
+            rk_disp = factor_rank or (top_rank_keys[sym]["rank"] if sym in top_rank_keys else None)
             hold_reason = (
-                f"仍居多因子前 #{top_rank_keys[sym]['rank']}（浮盈亏 {pnl_pct:+.2f}%），继续持有"
+                f"仍居多因子前 #{rk_disp}（浮盈亏 {pnl_pct:+.2f}% · 最高 {peak_pnl_pct:+.1f}% · 持仓{hold_days}日），继续持有"
                 if in_top
-                else f"跌出多因子前 {rank_cutoff} 名，但浮盈亏 {pnl_pct:+.2f}% 未触及 -2% 减仓或 -{def_stop_pct:.0f}% 止损线，暂保留"
+                else f"位于排名缓冲带 #{rk_disp}（前 {deep_rank_cutoff} 内 · 浮盈亏 {pnl_pct:+.2f}% · 最高 {peak_pnl_pct:+.1f}% · 回撤 -{dd_from_peak_pct:.1f}% · 持仓{hold_days}日），暂保留控换手"
             )
             hold_diagnostics.append(
                 {
                     "symbol": sym,
                     "name": name,
                     "pnl_pct": pnl_pct,
+                    "peak_pnl_pct": peak_pnl_pct,
+                    "drawdown_from_peak_pct": dd_from_peak_pct,
+                    "factor_rank": rk_disp,
+                    "hold_days": hold_days,
                     "in_top_rank": in_top,
                     "reason": hold_reason,
                 }
@@ -964,6 +1051,8 @@ def run_auto_quant_rebalance(
         parsed_pick = parse_symbol(sym)
         if parsed_pick.is_index:
             continue
+        if sym in sold_full_syms:
+            continue
         ret5 = float(pick.get("ret_5d_pct") or 0.0)
         if anti_chase_enabled and ret5 > policy.anti_chase_5d_pct:
             anti_chase_skipped.append(f"{pick['name']}({sym}, 5日{ret5:+.1f}%)")
@@ -1004,8 +1093,10 @@ def run_auto_quant_rebalance(
 
         est_amt = round(qty * px, 2)
         rem_budget -= est_amt
-        sl_px = round(px * (1.0 - def_stop_pct / 100.0), dec)
-        tp_px = round(px * 1.15, dec)
+        eff_stop_buy = min(def_stop_pct, policy.etf_stop_loss_pct) if parsed_pick.is_etf else def_stop_pct
+        eff_tp_buy = min(policy.take_profit_pct, policy.etf_take_profit_pct) if parsed_pick.is_etf else policy.take_profit_pct
+        sl_px = round(px * (1.0 - eff_stop_buy / 100.0), dec)
+        tp_px = round(px * (1.0 + eff_tp_buy / 100.0), dec)
         buy_plan.append(
             {
                 "symbol": sym,
@@ -1052,11 +1143,11 @@ def run_auto_quant_rebalance(
         out_of_rank_cnt = sum(1 for h in hold_diagnostics if not h["in_top_rank"])
         if mode == "balanced" and out_of_rank_cnt > 0:
             no_trade_reasons.append(
-                f"当前 {len(positions)} 只持仓中无触及止损(-{def_stop_pct:.0f}%)/止盈(+15%)或跌超 -2% 的标的，稳健风控暂不卖出；其中 {out_of_rank_cnt} 只已跌出多因子前 {rank_cutoff}，若需立即换仓可切换「积极轮动调仓」模式。"
+                f"当前 {len(positions)} 只持仓中无触及5层退出线的标的；其中 {out_of_rank_cnt} 只正位于排名缓冲带（前 {rank_cutoff}~{deep_rank_cutoff} 名内且未触发移动止盈/滞涨清理），稳健控换手暂留；若需跌出前 {rank_cutoff} 即换仓可切「积极轮动」。"
             )
         else:
             no_trade_reasons.append(
-                f"当前 {len(positions)} 只持仓均在安全阈值内（或正居多因子前排），无需触发卖出调仓。"
+                f"当前 {len(positions)} 只持仓均居多因子前排且在5层风控安全区内，无需触发卖出调仓。"
             )
     if not buy_plan:
         if buy_budget < min_order_notional:

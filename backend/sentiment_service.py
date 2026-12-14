@@ -71,10 +71,17 @@ def init_sentiment_db() -> None:
                 bottom_sectors_json TEXT NOT NULL DEFAULT '[]',
                 capital_flow_score REAL NOT NULL DEFAULT 0.0,
                 sentiment_norm_score REAL NOT NULL DEFAULT 0.0,
+                limit_up_st INTEGER NOT NULL DEFAULT 0,
+                limit_down_st INTEGER NOT NULL DEFAULT 0,
                 note TEXT
             )
             """
         )
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(market_sentiment_daily)").fetchall()}
+        if "limit_up_st" not in cols:
+            conn.execute("ALTER TABLE market_sentiment_daily ADD COLUMN limit_up_st INTEGER NOT NULL DEFAULT 0")
+        if "limit_down_st" not in cols:
+            conn.execute("ALTER TABLE market_sentiment_daily ADD COLUMN limit_down_st INTEGER NOT NULL DEFAULT 0")
         conn.commit()
 
 
@@ -142,24 +149,43 @@ def _safe_call(fn):
         return None
 
 
-def _is_st_exact_limit_hit(code: str, last_px: float, prev_close: float) -> tuple[bool, bool]:
-    """Check whether an ST stock is locked at exact tick-rounded limit-up or limit-down price."""
-    if last_px <= 0 or prev_close <= 0:
+def _is_non_limit_symbol(code: str, name: str = "") -> bool:
+    """Return True if symbol is B-share (200/900), invalid code, or unrestricted IPO (N/C prefix)."""
+    c = (code or "").strip()
+    if len(c) != 6 or not c.isdigit() or c.startswith(("200", "900")):
+        return True
+    upper_name = (name or "").strip().upper()
+    if upper_name.startswith(("N", "C")):
+        return True
+    return False
+
+
+def _is_st_exact_limit_hit(
+    code: str, last_px: float, prev_close: float, name: str = ""
+) -> tuple[bool, bool]:
+    """Check whether an A-share stock is locked at exact tick-rounded limit price (2026-07-06: mainboard ST = +/-10%)."""
+    if last_px <= 0 or prev_close <= 0 or _is_non_limit_symbol(code, name):
         return False, False
-    pct_cap = 0.20 if code.startswith(("300", "301", "688", "689")) else 0.05
+    if code.startswith(("300", "301", "688", "689")):
+        pct_cap = 0.20
+    elif code.startswith(("8", "43", "920")):
+        pct_cap = 0.30
+    else:
+        pct_cap = 0.10
     limit_up_px = round(prev_close * (1.0 + pct_cap) + 1e-9, 2)
     limit_dn_px = round(prev_close * (1.0 - pct_cap) + 1e-9, 2)
     return last_px >= limit_up_px - 1e-6, last_px <= limit_dn_px + 1e-6
 
 
 def _is_st_limit_hit(code: str, name: str, chg_pct: float) -> tuple[bool, bool, bool]:
-    """Return (is_st, is_limit_up, is_limit_down) with A-share board-aware thresholds."""
-    upper_name = (name or "").upper()
+    """Return (is_st, is_limit_up, is_limit_down) with A-share 2026-07-06 board rules (+/-10% mainboard incl. ST, +/-20% 300/688, +/-30% BSE)."""
+    upper_name = (name or "").strip().upper()
     is_st = "ST" in upper_name
+    if _is_non_limit_symbol(code, name):
+        return is_st, False, False
     is_20pct = code.startswith(("300", "301", "688", "689"))
     is_30pct = code.startswith(("8", "43", "920"))
-    # ChiNext & STAR remain +/-20% even if tagged ST; mainboard ST is +/-5%.
-    thr = 19.7 if is_20pct else (29.5 if is_30pct else (4.85 if is_st else 9.85))
+    thr = 19.7 if is_20pct else (29.5 if is_30pct else 9.85)
     return is_st, chg_pct >= thr, chg_pct <= -thr
 
 
@@ -257,6 +283,7 @@ def _fetch_em_st_and_breadth_direct() -> dict[str, Any] | None:
                     ld_st_exact = 0
                     for row in st_diff:
                         code = str(row.get("f12") or "").strip()
+                        name = str(row.get("f14") or "").strip()
                         raw_last = row.get("f2")
                         raw_prev = row.get("f18")
                         if not code or raw_last in (None, "-") or raw_prev in (None, "-"):
@@ -265,7 +292,7 @@ def _fetch_em_st_and_breadth_direct() -> dict[str, Any] | None:
                         prev_close = float(raw_prev)
                         if not (math.isfinite(last_px) and math.isfinite(prev_close)):
                             continue
-                        hit_up, hit_dn = _is_st_exact_limit_hit(code, last_px, prev_close)
+                        hit_up, hit_dn = _is_st_exact_limit_hit(code, last_px, prev_close, name=name)
                         if hit_up:
                             lu_st_exact += 1
                         elif hit_dn:
@@ -306,10 +333,14 @@ def _fetch_em_st_and_breadth_direct() -> dict[str, Any] | None:
                         if not math.isfinite(chg):
                             continue
                         is_st, hit_up, hit_dn = _is_st_limit_hit(code, name, chg)
-                        if is_st and not res["has_st_exact"]:
-                            raw_last, raw_prev = row.get("f2"), row.get("f18")
-                            if raw_last not in (None, "-") and raw_prev not in (None, "-"):
-                                hit_up, hit_dn = _is_st_exact_limit_hit(code, float(raw_last), float(raw_prev))
+                        raw_last, raw_prev = row.get("f2"), row.get("f18")
+                        if raw_last not in (None, "-") and raw_prev not in (None, "-"):
+                            try:
+                                lpx, ppx = float(raw_last), float(raw_prev)
+                                if lpx > 0 and ppx > 0:
+                                    hit_up, hit_dn = _is_st_exact_limit_hit(code, lpx, ppx, name=name)
+                            except Exception:
+                                pass
                         if po == "1" and hit_up:
                             if is_st:
                                 st_lu_fb += 1
@@ -427,14 +458,13 @@ def _fetch_sina_limits_direct() -> dict[str, Any] | None:
                         if not math.isfinite(chg):
                             continue
                         is_st, hit_up, hit_dn = _is_st_limit_hit(code, name, chg)
-                        if is_st:
-                            try:
-                                tr_px = float(r.get("trade") or 0.0)
-                                st_px = float(r.get("settlement") or 0.0)
-                                if tr_px > 0 and st_px > 0:
-                                    hit_up, hit_dn = _is_st_exact_limit_hit(code, tr_px, st_px)
-                            except Exception:
-                                pass
+                        try:
+                            tr_px = float(r.get("trade") or 0.0)
+                            st_px = float(r.get("settlement") or 0.0)
+                            if tr_px > 0 and st_px > 0:
+                                hit_up, hit_dn = _is_st_exact_limit_hit(code, tr_px, st_px, name=name)
+                        except Exception:
+                            pass
                         if asc_flag == "0" and hit_up:
                             if is_st:
                                 st_cnt += 1
@@ -578,6 +608,14 @@ def _row_to_dict(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
             d[target] = json.loads(d.pop(k, "[]") or "[]")
         except Exception:
             d[target] = []
+    lu = int(d.get("limit_up_count") or 0)
+    ld = int(d.get("limit_down_count") or 0)
+    lu_st = int(d.get("limit_up_st") or 0)
+    ld_st = int(d.get("limit_down_st") or 0)
+    d["limit_up_st"] = lu_st
+    d["limit_down_st"] = ld_st
+    d["limit_up_all"] = lu + lu_st
+    d["limit_down_all"] = ld + ld_st
     return d
 
 
@@ -701,7 +739,17 @@ def fetch_and_save_daily_sentiment(
                 raw_chg = sr.get("涨跌幅")
                 if pd.isna(raw_chg):
                     continue
-                is_st, hit_up, hit_dn = _is_st_limit_hit(str(sr["代码"]), str(sr["名称"]), float(raw_chg))
+                s_code = str(sr["代码"])
+                s_name = str(sr["名称"])
+                is_st, hit_up, hit_dn = _is_st_limit_hit(s_code, s_name, float(raw_chg))
+                raw_lpx, raw_ppx = sr.get("最新价"), sr.get("昨收")
+                if raw_lpx is not None and raw_ppx is not None and not pd.isna(raw_lpx) and not pd.isna(raw_ppx):
+                    try:
+                        lpx, ppx = float(raw_lpx), float(raw_ppx)
+                        if lpx > 0 and ppx > 0:
+                            hit_up, hit_dn = _is_st_exact_limit_hit(s_code, lpx, ppx, name=s_name)
+                    except Exception:
+                        pass
                 if hit_up:
                     sp_lu_st += int(is_st)
                     sp_lu_ns += int(not is_st)
@@ -794,25 +842,29 @@ def fetch_and_save_daily_sentiment(
         if ("limit_up_st" in tv_snap or "limit_down_st" in tv_snap) and "TradingView全A涨跌停(含ST)" not in sources:
             sources.append("TradingView全A涨跌停(含ST)")
 
+    # Mainstream A-share sentiment standard: limit_up_count / limit_down_count track non-ST (matching EastMoney/THS),
+    # while limit_up_st / limit_down_st are stored alongside so both non-ST and All-A(incl. ST) are visible.
     limit_up_count = 0
     limit_down_count = 0
+    limit_up_st_val = int(lu_st) if lu_st is not None else 0
+    limit_down_st_val = int(ld_st) if ld_st is not None else 0
     has_fresh_lu = False
     has_fresh_ld = False
     if lu_nonst is not None:
-        limit_up_count = lu_nonst + (lu_st or 0)
+        limit_up_count = int(lu_nonst)
         has_fresh_lu = True
-    elif tv_same_day and int(tv_snap.get("limit_up_count") or 0) > 0:
-        limit_up_count = int(tv_snap["limit_up_count"])
+    elif tv_same_day and int(tv_snap.get("limit_up_nonst") or 0) > 0:
+        limit_up_count = int(tv_snap["limit_up_nonst"])
         has_fresh_lu = True
 
     if ld_nonst is not None:
-        limit_down_count = ld_nonst + (ld_st or 0)
+        limit_down_count = int(ld_nonst)
         has_fresh_ld = True
-    elif tv_same_day and int(tv_snap.get("limit_down_count") or 0) > 0:
-        limit_down_count = int(tv_snap["limit_down_count"])
+    elif tv_same_day and "limit_down_nonst" in tv_snap:
+        limit_down_count = int(tv_snap["limit_down_nonst"])
         has_fresh_ld = True
 
-    lu_broken_base = lu_nonst if (isinstance(zt_df, pd.DataFrame) and lu_nonst is not None) else limit_up_count
+    lu_broken_base = limit_up_count
     total_touched = lu_broken_base + broken_count
     broken_rate_pct = round((broken_count / total_touched) * 100.0, 2) if total_touched > 0 else 0.0
 
@@ -869,6 +921,7 @@ def fetch_and_save_daily_sentiment(
     if prev_row:
         if not has_fresh_lu and int(prev_row.get("limit_up_count") or 0) > 0:
             limit_up_count = int(prev_row["limit_up_count"])
+            limit_up_st_val = int(prev_row.get("limit_up_st") or limit_up_st_val)
             preserved_parts.append("涨停数")
         if zt_df is None and not lbc_ladder and prev_row.get("lbc_ladder"):
             lbc_ladder = list(prev_row.get("lbc_ladder") or [])
@@ -879,6 +932,7 @@ def fetch_and_save_daily_sentiment(
             preserved_parts.append("炸板池")
         if not has_fresh_ld and int(prev_row.get("limit_down_count") or 0) > 0:
             limit_down_count = int(prev_row["limit_down_count"])
+            limit_down_st_val = int(prev_row.get("limit_down_st") or limit_down_st_val)
             preserved_parts.append("跌停数")
         prev_adv = int(prev_row.get("advance_count") or 0)
         prev_dec = int(prev_row.get("decline_count") or 0)
@@ -906,12 +960,12 @@ def fetch_and_save_daily_sentiment(
 
     # Fallback estimate only if limit-up pool was unreachable AND no prior record existed for target_date
     note_parts: list[str] = []
-    if has_fresh_lu and has_fresh_ld and lu_nonst is not None and lu_st is not None:
-        ld_ns_txt = str(ld_nonst) if ld_nonst is not None else "-"
-        ld_st_txt = str(ld_st) if ld_st is not None else "-"
+    if has_fresh_lu and has_fresh_ld:
+        all_lu = limit_up_count + limit_up_st_val
+        all_ld = limit_down_count + limit_down_st_val
         note_parts.append(
-            f"全A含ST口径：涨停 {limit_up_count}家(非ST {lu_nonst} / ST {lu_st}) · "
-            f"跌停 {limit_down_count}家(非ST {ld_ns_txt} / ST {ld_st_txt})"
+            f"非ST主口径：涨停 {limit_up_count}家 / 跌停 {limit_down_count}家"
+            f"（另 ST涨停 {limit_up_st_val} · ST跌停 {limit_down_st_val}，含ST全A共 {all_lu}/{all_ld}）"
         )
     if preserved_parts:
         note_parts.append(f"部分超时接口（{'/'.join(preserved_parts)}）已沿用当日有效缓存")
@@ -947,8 +1001,8 @@ def fetch_and_save_daily_sentiment(
                 broken_board_count, broken_rate_pct, max_lbc, advance_count, decline_count,
                 advance_ratio_pct, total_turnover_yi, turnover_ma5_ratio, sentiment_score,
                 cycle_stage, lbc_ladder_json, top_sectors_json, bottom_sectors_json,
-                capital_flow_score, sentiment_norm_score, note
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                capital_flow_score, sentiment_norm_score, limit_up_st, limit_down_st, note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(trade_date) DO UPDATE SET
                 fetched_at = excluded.fetched_at,
                 data_source = excluded.data_source,
@@ -969,6 +1023,8 @@ def fetch_and_save_daily_sentiment(
                 bottom_sectors_json = excluded.bottom_sectors_json,
                 capital_flow_score = excluded.capital_flow_score,
                 sentiment_norm_score = excluded.sentiment_norm_score,
+                limit_up_st = excluded.limit_up_st,
+                limit_down_st = excluded.limit_down_st,
                 note = excluded.note
             """,
             (
@@ -992,6 +1048,8 @@ def fetch_and_save_daily_sentiment(
                 json.dumps(bottom_sectors, ensure_ascii=False),
                 capital_flow_score,
                 sentiment_norm_score,
+                limit_up_st_val,
+                limit_down_st_val,
                 note,
             ),
         )

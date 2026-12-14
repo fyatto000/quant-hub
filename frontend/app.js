@@ -2934,7 +2934,7 @@ async function runQuantScreen() {
           fusionBits.push(`MAD缩尾+${data.industry_mapped_count > 0 ? `行业中性化(${data.industry_mapped_count}标)` : "截面秩中性"}`);
         }
         if (parity) {
-          fusionBits.push(`QuantDinger-${escapeHtml(parity.rebalance_mode)} 止损触发${parity.stop_loss_triggers ?? 0}次/顺势保留${parity.held_through_count ?? 0}次 · 月均换手 ${bt.avg_turnover_pct ?? "--"}%`);
+          fusionBits.push(`5层退出(${escapeHtml(parity.rebalance_mode)}) 硬止损${parity.stop_loss_triggers ?? 0} · 移动止盈${parity.trailing_stop_triggers ?? 0} · 深缓冲换仓${parity.buffer_rotations ?? 0} · 滞涨清理${parity.dead_money_exits ?? 0} · 换手 ${bt.avg_turnover_pct ?? "--"}%`);
         }
         const fusionHtml = fusionBits.length
           ? `<div class="muted" style="margin-top:2px;">🧬 ${fusionBits.join(" · ")}</div>`
@@ -4402,7 +4402,16 @@ function renderSentimentDashboard(data) {
     $("sent-source").textContent = `${lat.trade_date || "--"} · 数据源：${lat.data_source || "--"}${lat.note ? ` · ${lat.note}` : ""}`;
   }
   if ($("s-zt-dt")) {
-    $("s-zt-dt").innerHTML = `<span class="up">${lat.limit_up_count ?? 0}</span> / <span class="down">${lat.limit_down_count ?? 0}</span>`;
+    const lu = lat.limit_up_count ?? 0;
+    const ld = lat.limit_down_count ?? 0;
+    const luSt = lat.limit_up_st ?? 0;
+    const ldSt = lat.limit_down_st ?? 0;
+    const allLu = lat.limit_up_all ?? (lu + luSt);
+    const allLd = lat.limit_down_all ?? (ld + ldSt);
+    const stSub = (luSt > 0 || ldSt > 0)
+      ? `<div class="muted" style="font-size:11px;font-weight:400;margin-top:2px;">含ST ${allLu}/${allLd} (ST涨${luSt}·跌${ldSt})</div>`
+      : "";
+    $("s-zt-dt").innerHTML = `<span class="up">${lu}</span> / <span class="down">${ld}</span>${stSub}`;
   }
   if ($("s-lbc-zb")) {
     $("s-lbc-zb").textContent = `${lat.max_lbc ?? 0} 板 / ${lat.broken_rate_pct ?? 0}%`;

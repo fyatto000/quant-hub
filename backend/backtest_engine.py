@@ -110,10 +110,12 @@ def _build_panel(
     # Unbuyable filter: next trading day open already hits A-share daily limit-up
     unbuyable_df = pd.DataFrame(False, index=idx, columns=symbols)
     cost_rate: dict[str, float] = {}
+    is_etf_map: dict[str, bool] = {}
     for sym in symbols:
         thresh = _limit_up_threshold(sym)
         unbuyable_df[sym] = next_open[sym] >= (close_df[sym] * thresh)
         is_etf = bool((meta.get(sym) or {}).get("is_etf", False))
+        is_etf_map[sym] = is_etf
         # Commission 0.025% + Slippage 0.1% each way; Stock stamp duty 0.05% on sell
         cost_rate[sym] = 0.0025 if is_etf else 0.0030
 
@@ -134,6 +136,7 @@ def _build_panel(
         "net_fwd": net_fwd,
         "unbuyable": unbuyable_df,
         "cost_rate": cost_rate,
+        "is_etf_map": is_etf_map,
     }
 
 
@@ -187,10 +190,14 @@ def _simulate_slice_portfolio(
     turnovers: list[float] = []
     prev_picks: set[str] = set()
     prev_weights: dict[str, float] = {}
-    holdings_entry: dict[str, float] = {}
+    holdings_state: dict[str, dict[str, float]] = {}
+    is_etf_map: dict[str, bool] = panel.get("is_etf_map") or {}
 
     stop_loss_triggers = 0
+    trailing_stop_triggers = 0
     take_profit_triggers = 0
+    buffer_rotations = 0
+    dead_money_exits = 0
     held_through_count = 0
     anti_chase_filtered = 0
 
@@ -231,47 +238,85 @@ def _simulate_slice_portfolio(
                 s_ret = 0.0
         else:
             rank_cutoff = max(6, top_k + policy.rank_buffer)
-            top_rank_set = set(scores.sort_values(ascending=False).index[:rank_cutoff])
+            deep_rank_cutoff = max(10, top_k + policy.deep_rank_buffer)
+            sorted_scores = scores.sort_values(ascending=False)
+            rank_lookup = {s: idx_r for idx_r, s in enumerate(sorted_scores.index, start=1)}
+            top_rank_set = set(sorted_scores.index[:rank_cutoff])
+            cur_regime = (
+                str(regime_series.loc[sig_dt])
+                if (regime_series is not None and sig_dt in regime_series.index)
+                else None
+            )
             kept_weights: dict[str, float] = {}
-            next_entry: dict[str, float] = {}
+            next_state: dict[str, dict[str, float]] = {}
+            exited_this_bar: set[str] = set()
             unit_w = 1.0 / max(1, top_k)
 
-            for sym, entry_px in list(holdings_entry.items()):
+            for sym, st in list(holdings_state.items()):
+                entry_px = float(st["entry_price"])
+                peak_px = float(st["peak_price"])
+                h_days = int(st["hold_days"])
                 px_in = next_open.loc[sig_dt, sym] if sym in next_open.columns else np.nan
                 px_out = exit_open.loc[sig_dt, sym] if sym in exit_open.columns else np.nan
                 if pd.isna(px_in) or pd.isna(px_out) or float(px_in) <= 0 or entry_px <= 0:
                     continue
-                pnl_pct = (float(px_in) / entry_px - 1.0) * 100.0
-                action, _sell_frac, _ = evaluate_holding_exit(
+                px_in_f = float(px_in)
+                peak_px = max(peak_px, entry_px, px_in_f)
+                pnl_pct = (px_in_f / entry_px - 1.0) * 100.0
+                peak_pnl_pct = (peak_px / entry_px - 1.0) * 100.0
+                dd_from_peak_pct = max(0.0, (1.0 - px_in_f / peak_px) * 100.0) if peak_px > 0 else 0.0
+                f_rank = rank_lookup.get(sym)
+                f_score = float(sorted_scores.loc[sym]) if sym in sorted_scores.index else None
+
+                action, _sell_frac, reason = evaluate_holding_exit(
                     pnl_pct,
                     sym in top_rank_set,
                     policy,
                     rank_cutoff=rank_cutoff,
+                    is_etf=bool(is_etf_map.get(sym, False)),
+                    peak_pnl_pct=peak_pnl_pct,
+                    drawdown_from_peak_pct=dd_from_peak_pct,
+                    regime=cur_regime,
+                    factor_rank=f_rank,
+                    deep_rank_cutoff=deep_rank_cutoff,
+                    factor_score=f_score,
+                    hold_days=h_days,
+                    has_fundamental_risk=False,
                 )
                 if action == "sell_full":
-                    if pnl_pct <= -policy.stop_loss_pct:
+                    exited_this_bar.add(sym)
+                    if "[L1硬止损]" in reason:
                         stop_loss_triggers += 1
+                    elif "[L3移动止盈]" in reason:
+                        trailing_stop_triggers += 1
+                    elif "[L5滞涨清理]" in reason:
+                        dead_money_exits += 1
+                    elif "[L5" in reason:
+                        buffer_rotations += 1
                     continue
                 if action == "sell_half":
-                    take_profit_triggers += 1
+                    if "[L3移动止盈]" in reason:
+                        trailing_stop_triggers += 1
+                    elif "[L4目标止盈]" in reason:
+                        take_profit_triggers += 1
+                    else:
+                        buffer_rotations += 1
                     prev_w = prev_weights.get(sym, unit_w)
                     kept_weights[sym] = min(unit_w, max(0.0, prev_w * 0.5))
-                    next_entry[sym] = entry_px
+                    next_state[sym] = {"entry_price": entry_px, "peak_price": peak_px, "hold_days": h_days}
                 else:
                     kept_weights[sym] = min(unit_w, prev_weights.get(sym, unit_w))
-                    next_entry[sym] = entry_px
+                    next_state[sym] = {"entry_price": entry_px, "peak_price": peak_px, "hold_days": h_days}
                     held_through_count += 1
 
-            is_overheat = False
-            if regime_series is not None and sig_dt in regime_series.index:
-                is_overheat = str(regime_series.loc[sig_dt]) == "overheat"
+            is_overheat = cur_regime == "overheat"
 
             new_weights = dict(kept_weights)
             rem_w = max(0.0, 1.0 - sum(new_weights.values()))
             for sym in candidates.index:
                 if rem_w < 1e-4 or len(new_weights) >= top_k:
                     break
-                if sym in new_weights:
+                if sym in new_weights or sym in exited_this_bar:
                     continue
                 if is_overheat and g >= 5:
                     c_now = close_df.iloc[g][sym]
@@ -284,7 +329,7 @@ def _simulate_slice_portfolio(
                 px_in = float(next_open.loc[sig_dt, sym])
                 alloc = min(unit_w, rem_w)
                 new_weights[sym] = alloc
-                next_entry[sym] = px_in
+                next_state[sym] = {"entry_price": px_in, "peak_price": px_in, "hold_days": 0}
                 rem_w -= alloc
 
             total_w = sum(new_weights.values())
@@ -297,39 +342,77 @@ def _simulate_slice_portfolio(
                     turnover = 0.5 * sum(abs(new_weights.get(s, 0.0) - prev_weights.get(s, 0.0)) for s in all_syms)
 
                 gross_r = 0.0
-                surviving_entry: dict[str, float] = {}
+                surviving_state: dict[str, dict[str, float]] = {}
                 surviving_weights: dict[str, float] = {}
                 for sym, w in new_weights.items():
                     px_in = float(next_open.loc[sig_dt, sym])
                     px_out = float(exit_open.loc[sig_dt, sym])
-                    epx = next_entry.get(sym, px_in)
-                    stop_floor = epx * (1.0 - policy.stop_loss_pct / 100.0)
+                    st = next_state.get(sym) or {"entry_price": px_in, "peak_price": px_in, "hold_days": 0}
+                    epx = float(st["entry_price"])
+                    ppx = max(float(st["peak_price"]), px_in)
+                    h_days = int(st["hold_days"])
+                    sym_is_etf = bool(is_etf_map.get(sym, False))
+                    eff_stop_pct = (
+                        min(policy.stop_loss_pct, policy.etf_stop_loss_pct)
+                        if sym_is_etf
+                        else policy.stop_loss_pct
+                    )
+                    stop_floor = epx * (1.0 - eff_stop_pct / 100.0)
                     stopped_px: float | None = None
+                    stopped_kind: str | None = None
+
                     for k in range(g + 1, min(g + 1 + rebalance_days, len(dates) - 1)):
                         c_k = close_df.iloc[k][sym]
-                        if pd.notna(c_k) and float(c_k) <= stop_floor:
+                        if pd.isna(c_k):
+                            continue
+                        c_kf = float(c_k)
+                        if c_kf > ppx:
+                            ppx = c_kf
+                        bar_regime = (
+                            str(regime_series.iloc[k])
+                            if (regime_series is not None and k < len(regime_series))
+                            else cur_regime
+                        )
+                        is_tight = bar_regime in ("overheat", "defense_bear")
+                        act_pct = policy.tight_trailing_activate_pct if is_tight else policy.trailing_activate_pct
+                        dd_thr = policy.tight_trailing_drawdown_pct if is_tight else policy.trailing_drawdown_pct
+                        hit_hard_sl = c_kf <= stop_floor
+                        peak_gain = (ppx / epx - 1.0) * 100.0 if epx > 0 else 0.0
+                        cur_dd = max(0.0, (1.0 - c_kf / ppx) * 100.0) if ppx > 0 else 0.0
+                        hit_trailing = peak_gain >= act_pct and cur_dd >= dd_thr
+
+                        if hit_hard_sl or hit_trailing:
                             o_next = open_df.iloc[k + 1][sym]
                             if pd.notna(o_next) and float(o_next) > 0:
                                 stopped_px = float(o_next)
+                                stopped_kind = "sl" if hit_hard_sl else "trail"
                                 break
+
                     if stopped_px is not None:
                         sym_ret = stopped_px / px_in - 1.0
-                        stop_loss_triggers += 1
+                        if stopped_kind == "sl":
+                            stop_loss_triggers += 1
+                        else:
+                            trailing_stop_triggers += 1
                     else:
                         sym_ret = px_out / px_in - 1.0
-                        surviving_entry[sym] = epx
+                        surviving_state[sym] = {
+                            "entry_price": epx,
+                            "peak_price": max(ppx, px_out),
+                            "hold_days": h_days + rebalance_days,
+                        }
                         surviving_weights[sym] = w
                     gross_r += w * sym_ret
 
                 avg_cost = float(sum(w * cost_rate[s] for s, w in new_weights.items()))
                 s_ret = gross_r - turnover * avg_cost
                 prev_weights = surviving_weights
-                holdings_entry = surviving_entry
+                holdings_state = surviving_state
             else:
                 turnover = 0.0
                 s_ret = 0.0
                 prev_weights = {}
-                holdings_entry = {}
+                holdings_state = {}
 
         strat_nav *= 1.0 + s_ret
         bench_nav *= 1.0 + b_ret
@@ -387,12 +470,16 @@ def _simulate_slice_portfolio(
     }
     if policy is not None:
         stats["policy_parity"] = {
-            "parity_version": "QuantDinger-V2",
+            "parity_version": "QuantDinger-V2.5-6Repo",
             "rebalance_mode": policy.rebalance_mode,
             "stop_loss_pct": policy.stop_loss_pct,
+            "etf_stop_loss_pct": policy.etf_stop_loss_pct,
             "take_profit_pct": policy.take_profit_pct,
             "stop_loss_triggers": stop_loss_triggers,
+            "trailing_stop_triggers": trailing_stop_triggers,
             "take_profit_triggers": take_profit_triggers,
+            "buffer_rotations": buffer_rotations,
+            "dead_money_exits": dead_money_exits,
             "held_through_count": held_through_count,
             "anti_chase_filtered": anti_chase_filtered,
         }
@@ -1118,6 +1205,10 @@ def run_multi_factor_screener(
     # Latest trading day ranking
     latest_dt = dates[-1]
     latest_scores = composite.loc[latest_dt].dropna().sort_values(ascending=False)
+    all_ranks: dict[str, dict[str, Any]] = {
+        sym: {"rank": idx_r, "score": _clean_num(val, 4)}
+        for idx_r, (sym, val) in enumerate(latest_scores.items(), start=1)
+    }
 
     top_picks: list[dict[str, Any]] = []
     for rank_idx, (sym, score_val) in enumerate(latest_scores.head(10).items(), start=1):
@@ -1173,6 +1264,7 @@ def run_multi_factor_screener(
             "regime_moe": regime_moe,
             "active_factors": factor_summaries,
             "top_picks": top_picks,
+            "all_ranks": all_ranks,
             "backtest": composite_eval,
         }
     )

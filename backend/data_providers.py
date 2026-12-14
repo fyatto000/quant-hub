@@ -244,6 +244,10 @@ class DataProviderRegistry:
         fallback_name: str | None = None
 
         for p in providers:
+            # Skip overseas Yahoo Finance whenever a domestic feed already returned valid A-share/ETF/index bars
+            # (_patch_intraday_bar_if_needed will patch today's bar domestically in <0.2s).
+            if p.id == "yfinance" and candidates and getattr(parsed, "venue", None) in ("XSHG", "XSHE", "BJSE"):
+                continue
             t0 = time.perf_counter()
             try:
                 p_name, df = p.fetcher(parsed, lookback_days)
@@ -257,7 +261,8 @@ class DataProviderRegistry:
                     if max_dt >= expected_dt:
                         break
                 else:
-                    self._record_result(p, lat_ms, ok=False, error="empty dataframe")
+                    trip_cd = (p.id == "yfinance")
+                    self._record_result(p, lat_ms, ok=False, error="empty dataframe", trip_cooldown=trip_cd)
             except Exception as exc:
                 lat_ms = (time.perf_counter() - t0) * 1000.0
                 self._record_result(p, lat_ms, ok=False, error=str(exc), trip_cooldown=True)
@@ -341,7 +346,7 @@ class DataProviderRegistry:
                     lat_ms,
                     ok=ok,
                     error=None if ok else "no fundamental rows returned",
-                    trip_cooldown=False,
+                    trip_cooldown=(not ok and prov.id == "yfinance_fundamentals"),
                 )
                 telemetry["providers"].append(
                     {
@@ -385,42 +390,53 @@ def _fetch_eastmoney_fundamentals_batch(parsed_list: list[Any]) -> dict[str, dic
     url = "https://push2.eastmoney.com/api/qt/ulist.np/get"
     fields = "f12,f13,f14,f9,f23,f20,f21,f37,f100,f184,f185,f186,f188"
 
-    with httpx.Client(trust_env=False, timeout=6.0, headers=_EM_HEADERS) as client:
-        for i in range(0, len(secids), 40):
-            chunk = secids[i : i + 40]
-            resp = client.get(
-                url,
-                params={
-                    "fltt": "2",
-                    "invt": "2",
-                    "fields": fields,
-                    "secids": ",".join(chunk),
-                },
-            )
-            resp.raise_for_status()
-            diff_rows = ((resp.json() or {}).get("data") or {}).get("diff") or []
-            for row in diff_rows:
-                code = str(row.get("f12") or "").strip()
-                mkt = str(row.get("f13") or "").strip()
-                parsed_obj = secid_map.get(f"{mkt}.{code}")
-                if not parsed_obj:
-                    continue
-                mkt_cap = _safe_float(row.get("f20"))
-                float_cap = _safe_float(row.get("f21"))
-                ind_raw = str(row.get("f100") or "").strip()
-                out[parsed_obj.canonical_key] = {
-                    "name": str(row.get("f14") or "").strip() or None,
-                    "industry": None if ind_raw in ("", "-", "--") else ind_raw,
-                    "pe_ttm": _safe_float(row.get("f9")),
-                    "pb": _safe_float(row.get("f23")),
-                    "mkt_cap_yi": round(mkt_cap / 1e8, 2) if mkt_cap is not None else None,
-                    "float_cap_yi": round(float_cap / 1e8, 2) if float_cap is not None else None,
-                    "roe_pct": _safe_float(row.get("f37")),
-                    "rev_yoy_pct": _safe_float(row.get("f184")),
-                    "profit_yoy_pct": _safe_float(row.get("f185")),
-                    "gross_margin_pct": _safe_float(row.get("f186")),
-                    "debt_ratio_pct": _safe_float(row.get("f188")),
-                }
+    last_exc: Exception | None = None
+    for te in (False, True):
+        try:
+            with httpx.Client(trust_env=te, timeout=6.0, headers=_EM_HEADERS) as client:
+                for i in range(0, len(secids), 40):
+                    chunk = secids[i : i + 40]
+                    resp = client.get(
+                        url,
+                        params={
+                            "fltt": "2",
+                            "invt": "2",
+                            "ut": "fa5fd1943c7b386f172d6893dbfba10b",
+                            "fields": fields,
+                            "secids": ",".join(chunk),
+                        },
+                    )
+                    resp.raise_for_status()
+                    diff_rows = ((resp.json() or {}).get("data") or {}).get("diff") or []
+                    for row in diff_rows:
+                        code = str(row.get("f12") or "").strip()
+                        mkt = str(row.get("f13") or "").strip()
+                        parsed_obj = secid_map.get(f"{mkt}.{code}")
+                        if not parsed_obj:
+                            continue
+                        mkt_cap = _safe_float(row.get("f20"))
+                        float_cap = _safe_float(row.get("f21"))
+                        ind_raw = str(row.get("f100") or "").strip()
+                        out[parsed_obj.canonical_key] = {
+                            "name": str(row.get("f14") or "").strip() or None,
+                            "industry": None if ind_raw in ("", "-", "--") else ind_raw,
+                            "pe_ttm": _safe_float(row.get("f9")),
+                            "pb": _safe_float(row.get("f23")),
+                            "mkt_cap_yi": round(mkt_cap / 1e8, 2) if mkt_cap is not None else None,
+                            "float_cap_yi": round(float_cap / 1e8, 2) if float_cap is not None else None,
+                            "roe_pct": _safe_float(row.get("f37")),
+                            "rev_yoy_pct": _safe_float(row.get("f184")),
+                            "profit_yoy_pct": _safe_float(row.get("f185")),
+                            "gross_margin_pct": _safe_float(row.get("f186")),
+                            "debt_ratio_pct": _safe_float(row.get("f188")),
+                        }
+            if out:
+                return out
+        except Exception as exc:
+            last_exc = exc
+            continue
+    if last_exc and not out:
+        raise last_exc
     return out
 
 
@@ -439,35 +455,45 @@ def _fetch_tencent_fundamentals_batch(parsed_list: list[Any]) -> dict[str, dict[
     out: dict[str, dict[str, Any]] = {}
     headers = {**_EM_HEADERS, "Referer": "https://gu.qq.com/"}
 
-    with httpx.Client(trust_env=False, timeout=5.0, headers=headers) as client:
-        for i in range(0, len(keys), 40):
-            chunk = keys[i : i + 40]
-            resp = client.get(f"https://qt.gtimg.cn/q={','.join(chunk)}")
-            resp.raise_for_status()
-            text = resp.content.decode("gbk", errors="ignore")
-            for line in text.split(";"):
-                if "=" not in line or '"' not in line:
-                    continue
-                lhs, rhs = line.split("=", 1)
-                tx_code = lhs.strip().split("_")[-1]
-                parsed_obj = tx_map.get(tx_code)
-                if not parsed_obj:
-                    continue
-                inner = rhs.strip().strip('"')
-                parts = inner.split("~")
-                if len(parts) < 47:
-                    continue
-                pe_val = _safe_float(parts[39])
-                pb_val = _safe_float(parts[46])
-                mkt_cap = _safe_float(parts[45])
-                float_cap = _safe_float(parts[44])
-                out[parsed_obj.canonical_key] = {
-                    "name": parts[1].strip() or None,
-                    "pe_ttm": pe_val,
-                    "pb": pb_val,
-                    "mkt_cap_yi": round(mkt_cap, 2) if mkt_cap is not None else None,
-                    "float_cap_yi": round(float_cap, 2) if float_cap is not None else None,
-                }
+    last_exc: Exception | None = None
+    for te in (False, True):
+        try:
+            with httpx.Client(trust_env=te, timeout=5.0, headers=headers) as client:
+                for i in range(0, len(keys), 40):
+                    chunk = keys[i : i + 40]
+                    resp = client.get(f"https://qt.gtimg.cn/q={','.join(chunk)}")
+                    resp.raise_for_status()
+                    text = resp.content.decode("gbk", errors="ignore")
+                    for line in text.split(";"):
+                        if "=" not in line or '"' not in line:
+                            continue
+                        lhs, rhs = line.split("=", 1)
+                        tx_code = lhs.strip().split("_")[-1]
+                        parsed_obj = tx_map.get(tx_code)
+                        if not parsed_obj:
+                            continue
+                        inner = rhs.strip().strip('"')
+                        parts = inner.split("~")
+                        if len(parts) < 47:
+                            continue
+                        pe_val = _safe_float(parts[39])
+                        pb_val = _safe_float(parts[46])
+                        mkt_cap = _safe_float(parts[45])
+                        float_cap = _safe_float(parts[44])
+                        out[parsed_obj.canonical_key] = {
+                            "name": parts[1].strip() or None,
+                            "pe_ttm": pe_val,
+                            "pb": pb_val,
+                            "mkt_cap_yi": round(mkt_cap, 2) if mkt_cap is not None else None,
+                            "float_cap_yi": round(float_cap, 2) if float_cap is not None else None,
+                        }
+            if out:
+                return out
+        except Exception as exc:
+            last_exc = exc
+            continue
+    if last_exc and not out:
+        raise last_exc
     return out
 
 
@@ -512,12 +538,18 @@ def _fetch_yfinance_fundamentals(parsed_list: list[Any]) -> dict[str, dict[str, 
     targets = [p for p in parsed_list if getattr(p, "yahoo_symbol", None)][:40]
     if not targets:
         return {}
-    out: dict[str, dict[str, Any]] = {}
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        for res in pool.map(_fetch_one_yfinance_fundamental, targets):
-            if res:
-                k, rec = res
-                out[k] = rec
+    # Fast single-symbol probe so domestic networks fail fast & trip cooldown instead of hanging 40 requests.
+    first_res = _fetch_one_yfinance_fundamental(targets[0])
+    if first_res is None:
+        raise RuntimeError("Yahoo Finance 财报接口当前不可达（国内网络正常现象），已进入冷却跳过")
+    out: dict[str, dict[str, Any]] = {first_res[0]: first_res[1]}
+    rest = targets[1:]
+    if rest:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for res in pool.map(_fetch_one_yfinance_fundamental, rest):
+                if res:
+                    k, rec = res
+                    out[k] = rec
     return out
 
 
@@ -545,7 +577,7 @@ provider_registry.register_fundamental(
         id="yfinance_fundamentals",
         label="Yahoo Finance 财报补充",
         priority=10,
-        cooldown_seconds=90.0,
+        cooldown_seconds=300.0,
         fetcher=_fetch_yfinance_fundamentals,
     )
 )

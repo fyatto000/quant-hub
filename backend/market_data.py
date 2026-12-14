@@ -385,9 +385,11 @@ def _fetch_yfinance_ohlcv(parsed: ParsedSymbol, lookback_days: int) -> tuple[str
         except Exception:
             pass
 
+    if df.empty:
+        return None, df
+
     need_60m = (
-        df.empty
-        or max_dt is None
+        max_dt is None
         or max_dt < expected_dt
         or has_recent_gap
         or (parsed.is_index and intraday_active)
@@ -1170,8 +1172,11 @@ def get_benchmark_index_info(parsed: ParsedSymbol, latest_etf_close: float) -> d
             except Exception:
                 idx_close = None
 
-        # 3. Last-resort Yahoo Finance fallback
-        if idx_close is None or idx_close <= 0:
+        # 3. Last-resort Yahoo Finance fallback (skip when Yahoo is in domestic cooldown)
+        if (idx_close is None or idx_close <= 0) and (
+            time.time() >= _YAHOO_GLOBAL_COOLDOWN_UNTIL
+            and not provider_registry.is_in_cooldown("ohlcv", "yfinance")
+        ):
             try:
                 hist = yf.Ticker(yahoo_sym).history(period="5d", interval="1d", timeout=5)
                 if hist is not None and not hist.empty:
@@ -1179,8 +1184,11 @@ def get_benchmark_index_info(parsed: ParsedSymbol, latest_etf_close: float) -> d
                     if not closes.empty:
                         idx_close = float(closes.iloc[-1])
                         idx_date = pd.to_datetime(closes.index[-1]).strftime("%Y-%m-%d")
+                else:
+                    provider_registry.trip_cooldown("ohlcv", "yfinance", 300.0)
             except Exception:
                 idx_close = None
+                provider_registry.trip_cooldown("ohlcv", "yfinance", 300.0)
         if idx_close is None or idx_close <= 0:
             return None
         _INDEX_CACHE[parsed.code] = (now, idx_close, idx_date)
@@ -1285,39 +1293,45 @@ def _fetch_domestic_global_markets() -> dict[str, dict[str, Any]]:
         pass
 
     # Domestic US 10Y Treasury yield via EastMoney quote (avoids Yahoo ^TNX timeouts)
-    try:
-        r3 = httpx.get(
-            "https://push2.eastmoney.com/api/qt/stock/get",
-            params={"secid": "171.US10Y", "fields": "f43,f60,f170,f59"},
-            headers=_EM_HEADERS,
-            timeout=2.5,
-            trust_env=False,
-        )
-        if r3.status_code == 200:
-            data = (r3.json() or {}).get("data") or {}
-            raw_px = data.get("f43")
-            if raw_px not in (None, "-"):
-                f_px = float(raw_px)
-                f59 = data.get("f59")
-                scale = (10 ** int(f59)) if isinstance(f59, int) and 0 <= f59 <= 6 else (1000.0 if f_px > 50 else 1.0)
-                px = f_px / scale
-                if 0.5 <= px <= 15.0:
-                    raw_chg = data.get("f170")
-                    chg = (float(raw_chg) / 100.0) if raw_chg not in (None, "-") else 0.0
-                    if raw_chg in (None, "-") and data.get("f60") not in (None, "-"):
-                        prev_px = float(data["f60"]) / scale
-                        if prev_px > 0:
-                            chg = (px / prev_px - 1.0) * 100.0
-                    out["^TNX"] = {
-                        "symbol": "^TNX",
-                        "name": "美债10Y收益率(%)",
-                        "category": "利率",
-                        "price": round(px, 4),
-                        "change_pct": round(chg, 2),
-                        "date": today_str,
-                    }
-    except Exception:
-        pass
+    for te in (False, True):
+        try:
+            r3 = httpx.get(
+                "https://push2.eastmoney.com/api/qt/stock/get",
+                params={
+                    "secid": "171.US10Y",
+                    "ut": "fa5fd1943c7b386f172d6893dbfba10b",
+                    "fields": "f43,f60,f170,f59",
+                },
+                headers=_EM_HEADERS,
+                timeout=2.5,
+                trust_env=te,
+            )
+            if r3.status_code == 200:
+                data = (r3.json() or {}).get("data") or {}
+                raw_px = data.get("f43")
+                if raw_px not in (None, "-"):
+                    f_px = float(raw_px)
+                    f59 = data.get("f59")
+                    scale = (10 ** int(f59)) if isinstance(f59, int) and 0 <= f59 <= 6 else (1000.0 if f_px > 50 else 1.0)
+                    px = f_px / scale
+                    if 0.5 <= px <= 15.0:
+                        raw_chg = data.get("f170")
+                        chg = (float(raw_chg) / 100.0) if raw_chg not in (None, "-") else 0.0
+                        if raw_chg in (None, "-") and data.get("f60") not in (None, "-"):
+                            prev_px = float(data["f60"]) / scale
+                            if prev_px > 0:
+                                chg = (px / prev_px - 1.0) * 100.0
+                        out["^TNX"] = {
+                            "symbol": "^TNX",
+                            "name": "美债10Y收益率(%)",
+                            "category": "利率",
+                            "price": round(px, 4),
+                            "change_pct": round(chg, 2),
+                            "date": today_str,
+                        }
+                        break
+        except Exception:
+            continue
     return out
 
 
@@ -1880,7 +1894,7 @@ def _fetch_tradingview_market_turnover(
             "options": {"lang": "zh"},
             "markets": ["china"],
             "symbols": {"query": {"types": ["stock", "dr"]}},
-            "columns": ["exchange", "Value.Traded", "Value.Traded[1]", "Value.Traded[2]", "change", "description"],
+            "columns": ["exchange", "Value.Traded", "Value.Traded[1]", "Value.Traded[2]", "change", "description", "close", "close[1]"],
             "sort": {"sortBy": "Value.Traded", "sortOrder": "desc"},
             "range": [0, 6000],
         },
@@ -1921,18 +1935,33 @@ def _fetch_tradingview_market_turnover(
                 adv_0 += 1
             elif fchg < 0:
                 dec_0 += 1
-            code = str(item.get("s") or "").split(":")[-1]
-            desc = str(d[5] if len(d) > 5 and d[5] is not None else "").upper()
+            code = str(item.get("s") or "").split(":")[-1].strip()
+            desc = str(d[5] if len(d) > 5 and d[5] is not None else "").strip().upper()
+            if len(code) != 6 or not code.isdigit() or code.startswith(("200", "900")):
+                continue
+            if desc.startswith(("N", "C")):
+                continue
             is_st = "ST" in desc
             is_20pct = code.startswith(("300", "301", "688", "689"))
             is_30pct = code.startswith(("8", "43", "920"))
-            thr = 19.7 if is_20pct else (29.5 if is_30pct else (4.85 if is_st else 9.85))
-            if fchg >= thr:
+            cap = 0.20 if is_20pct else (0.30 if is_30pct else 0.10)
+            c_now = float(d[6]) if len(d) > 6 and d[6] is not None else 0.0
+            c_prev = float(d[7]) if len(d) > 7 and d[7] is not None else 0.0
+            if math.isfinite(c_now) and math.isfinite(c_prev) and c_now > 0 and c_prev > 0:
+                up_px = round(c_prev * (1.0 + cap) + 1e-9, 2)
+                dn_px = round(c_prev * (1.0 - cap) + 1e-9, 2)
+                hit_up = c_now >= up_px - 1e-6
+                hit_dn = c_now <= dn_px + 1e-6
+            else:
+                thr = 19.7 if is_20pct else (29.5 if is_30pct else 9.85)
+                hit_up = fchg >= thr
+                hit_dn = fchg <= -thr
+            if hit_up:
                 if is_st:
                     lu_st += 1
                 else:
                     lu_nonst += 1
-            elif fchg <= -thr:
+            elif hit_dn:
                 if is_st:
                     ld_st += 1
                 else:
