@@ -1,7 +1,7 @@
 (() => {
   const PREFS_KEY = "quant_hub_ui_prefs_v1";
   const HUB_ACCENTS = {
-    watchlist: "#f2d594",
+    watchlist: "#56caff",
     sentiment: "#fb7185",
     alpha: "#a78bfa",
     factors: "#38bdf8",
@@ -14,7 +14,7 @@
   const uiState = {
     activeHub: "watchlist",
     col2Sig: "",
-    selectedKey: null,
+
     factorGroup: "active",
     quantGroup: "ashare_core",
     reviewGroup: "pending",
@@ -94,146 +94,16 @@
 
   /* ---------- 1. Ambient Stardust Background ---------- */
   function initStardust() {
-    const canvas = el("bg-stardust");
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    let w = (canvas.width = window.innerWidth);
-    let h = (canvas.height = window.innerHeight);
-
-    const count = 88;
-    const stars = Array.from({ length: count }, (_, i) => ({
-      x: Math.random() * w,
-      y: Math.random() * h,
-      r: 0.6 + Math.random() * 1.4,
-      vx: (Math.random() - 0.5) * 0.16,
-      vy: (Math.random() - 0.5) * 0.14,
-      alpha: 0.18 + Math.random() * 0.55,
-      gold: i % 4 === 0,
-      phase: Math.random() * Math.PI * 2,
-    }));
-
-    window.addEventListener("resize", () => {
-      w = canvas.width = window.innerWidth;
-      h = canvas.height = window.innerHeight;
-    });
-
-    function tick(now) {
-      if (!uiState.prefs.stardust) {
-        ctx.clearRect(0, 0, w, h);
-        requestAnimationFrame(tick);
-        return;
-      }
-      ctx.clearRect(0, 0, w, h);
-      const t = now * 0.001;
-      for (const s of stars) {
-        s.x += s.vx;
-        s.y += s.vy;
-        if (s.x < 0) s.x = w;
-        if (s.x > w) s.x = 0;
-        if (s.y < 0) s.y = h;
-        if (s.y > h) s.y = 0;
-        const tw = 0.65 + 0.35 * Math.sin(t * 1.4 + s.phase);
-        ctx.beginPath();
-        ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
-        ctx.fillStyle = s.gold
-          ? `rgba(242, 213, 148, ${s.alpha * tw})`
-          : `rgba(237, 240, 245, ${s.alpha * 0.72 * tw})`;
-        ctx.fill();
-      }
-      requestAnimationFrame(tick);
-    }
-    requestAnimationFrame(tick);
+    const sky = el('bg-stardust');
+    sky.hidden = !uiState.prefs.stardust;
+    Atlas.stars(sky);
+    window.addEventListener('resize', () => Atlas.stars(sky));
   }
 
-  /* ---------- 2. Glowing Orbital Nebula Core ---------- */
   function initNebulaCore() {
-    const canvas = el("nebula-core-canvas");
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    const w = canvas.width;
-    const h = canvas.height;
-    const cx = w / 2;
-    const cy = h / 2;
-
-    const specks = Array.from({ length: 44 }, (_, i) => ({
-      angle: (i / 44) * Math.PI * 2,
-      radius: 26 + Math.random() * 58,
-      speed: (0.25 + Math.random() * 0.55) * (i % 2 === 0 ? 1 : -1),
-      tilt: 0.32 + Math.random() * 0.45,
-      rot: (i % 5) * 0.55,
-      size: 0.8 + Math.random() * 1.5,
-      gold: i % 3 !== 0,
-    }));
-
-    function drawCore(now) {
-      const tab = el("tab-nebula");
-      if (!tab || !tab.classList.contains("active")) {
-        requestAnimationFrame(drawCore);
-        return;
-      }
-      const t = now * 0.001;
-      ctx.clearRect(0, 0, w, h);
-
-      // Outer atmospheric multi-tone plasma aura
-      const outer = ctx.createRadialGradient(cx, cy, 8, cx, cy, 96);
-      outer.addColorStop(0, "rgba(255, 244, 214, 0.94)");
-      outer.addColorStop(0.22, "rgba(216, 179, 106, 0.56)");
-      outer.addColorStop(0.52, "rgba(139, 92, 246, 0.24)");
-      outer.addColorStop(0.78, "rgba(56, 189, 248, 0.08)");
-      outer.addColorStop(1, "rgba(6, 7, 9, 0)");
-      ctx.fillStyle = outer;
-      ctx.beginPath();
-      ctx.arc(cx, cy, 96, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Rotating orbital ellipses
-      const rings = [
-        { rx: 56, ry: 20, tilt: -0.42 + Math.sin(t * 0.4) * 0.06, color: "rgba(242, 213, 148, 0.46)" },
-        { rx: 72, ry: 26, tilt: 0.58 + Math.cos(t * 0.35) * 0.05, color: "rgba(167, 139, 250, 0.34)" },
-        { rx: 86, ry: 32, tilt: 1.35 + Math.sin(t * 0.28) * 0.05, color: "rgba(56, 189, 248, 0.28)" },
-      ];
-      for (const rg of rings) {
-        ctx.save();
-        ctx.translate(cx, cy);
-        ctx.rotate(rg.tilt);
-        ctx.strokeStyle = rg.color;
-        ctx.lineWidth = 1.1;
-        ctx.beginPath();
-        ctx.ellipse(0, 0, rg.rx, rg.ry, 0, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      // Orbiting micro-particles
-      for (const p of specks) {
-        const a = p.angle + t * p.speed;
-        const ox = Math.cos(a) * p.radius;
-        const oy = Math.sin(a) * p.radius * p.tilt;
-        const rx = ox * Math.cos(p.rot) - oy * Math.sin(p.rot);
-        const ry = ox * Math.sin(p.rot) + oy * Math.cos(p.rot);
-        ctx.beginPath();
-        ctx.arc(cx + rx, cy + ry, p.size, 0, Math.PI * 2);
-        ctx.fillStyle = p.gold ? "rgba(255, 240, 198, 0.85)" : "rgba(226, 232, 240, 0.65)";
-        ctx.fill();
-      }
-
-      // Molten core highlight
-      const coreR = 16 + Math.sin(t * 2.2) * 1.4;
-      const coreGrad = ctx.createRadialGradient(cx - 3, cy - 3, 2, cx, cy, coreR);
-      coreGrad.addColorStop(0, "#ffffff");
-      coreGrad.addColorStop(0.55, "#f2d594");
-      coreGrad.addColorStop(1, "rgba(216, 179, 106, 0.1)");
-      ctx.fillStyle = coreGrad;
-      ctx.beginPath();
-      ctx.arc(cx, cy, coreR, 0, Math.PI * 2);
-      ctx.fill();
-
-      requestAnimationFrame(drawCore);
-    }
-    requestAnimationFrame(drawCore);
+    Atlas.paintCore(el('nebula-core-canvas'));
   }
 
-  /* ---------- 3. Stage Transform (Pan, Zoom, Reset, Layout Toggle) ---------- */
   function applyStageTransform() {
     const stage = el("nebula-stage");
     if (stage) {
@@ -326,6 +196,7 @@
     const tab = el("tab-nebula");
     if (!tab || !tab.classList.contains("active")) return;
 
+    if (window.matchMedia("(max-width: 900px)").matches) { svg.replaceChildren(); uiState.flowDots=[]; return; }
     const vertical = uiState.orientation === "vertical";
     const srcSide = vertical ? "bottom" : "right";
     const dstSide = vertical ? "top" : "left";
@@ -368,17 +239,23 @@
 
     // 2. Active Hub -> Col 2 cards
     const col2Cards = [...document.querySelectorAll("#nebula-col-2 .nebula-node-card")];
-    let activeCol2El = col2Cards.find((c) => c.classList.contains("active")) || col2Cards[0] || null;
+    const activeCol2El = col2Cards.find(c=>c.classList.contains("active")) ||
+      (uiState.activeHub === "watchlist" ? null : col2Cards[0]);
     if (activeHubEl) {
       const hOut = getStagePoint(activeHubEl, srcSide);
       col2Cards.forEach((c) => {
         const isAct = c === activeCol2El;
+        const rect = c.getBoundingClientRect(), bounds = c.parentElement.getBoundingClientRect();
+        if (!vertical && !isAct && (rect.bottom < bounds.top || rect.top > bounds.bottom)) return;
         addEdge(hOut, getStagePoint(c, dstSide), isAct ? "active" : "soft");
       });
     }
 
     // 3. Active Col 2 card -> Col 3 cards/detail
     const col3Cards = [...document.querySelectorAll("#nebula-col-3 .nebula-node-card, #nebula-col-3 .nebula-detail-card")];
+    if (!activeCol2El && activeHubEl && col3Cards.length) {
+      addEdge(getStagePoint(activeHubEl, srcSide), getStagePoint(col3Cards[0], dstSide), "soft");
+    }
     if (activeCol2El && col3Cards.length) {
       const cOut = getStagePoint(activeCol2El, srcSide);
       col3Cards.forEach((c, idx) => {
@@ -389,7 +266,7 @@
     // Create flowing particles along active edges (analytical Bezier, zero layout thrash)
     uiState.activePaths = activeEdges.map((e) => e.path);
     uiState.flowDots = [];
-    if (uiState.prefs.particles) {
+    if (uiState.prefs.particles && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
       activeEdges.forEach((edge, idx) => {
         const dot = document.createElementNS(ns, "circle");
         dot.setAttribute("r", "2.6");
@@ -433,52 +310,36 @@
     requestAnimationFrame(animateFlowDots);
   }
 
-  /* ---------- 5. Mini Sparkline Canvas for Selected Watchlist Detail ---------- */
-  function drawMiniSparkline(canvasId, bars) {
-    const c = el(canvasId);
-    if (!c || !bars || !bars.length) return;
-    const ctx = c.getContext("2d");
-    const w = (c.width = c.clientWidth || 340);
-    const h = (c.height = c.clientHeight || 92);
-    ctx.clearRect(0, 0, w, h);
-
-    const slice = bars.slice(-40);
-    const closes = slice.map((b) => b.close);
-    const min = Math.min(...closes);
-    const max = Math.max(...closes);
-    const span = max - min || 1;
-    const isUp = closes[closes.length - 1] >= closes[0];
-    const lineColor = isUp ? "#f23645" : "#10b981";
-
-    ctx.beginPath();
-    closes.forEach((v, i) => {
-      const x = 10 + (i / Math.max(1, closes.length - 1)) * (w - 20);
-      const y = h - 12 - ((v - min) / span) * (h - 24);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.strokeStyle = lineColor;
-    ctx.lineWidth = 2;
-    ctx.stroke();
-
-    ctx.lineTo(w - 10, h - 6);
-    ctx.lineTo(10, h - 6);
-    ctx.closePath();
-    const grad = ctx.createLinearGradient(0, 0, 0, h);
-    grad.addColorStop(0, isUp ? "rgba(242,54,69,0.28)" : "rgba(16,185,129,0.28)");
-    grad.addColorStop(1, "rgba(0,0,0,0)");
-    ctx.fillStyle = grad;
-    ctx.fill();
+  function quoteDigits(key) {
+    return /^(50|51|52|56|58|15|16|18)/.test(String(key).split(':').pop()) ? 3 : 2;
   }
 
-  /* ---------- 6. Dynamic Branch Rendering from Live Quant-Hub State ---------- */
+  function updateQuote(key) {
+    const q = getQ();
+    if(!q) return;
+    el('nebula-col-2').querySelectorAll('.quote-row').forEach(row=>{
+      if(key && row.dataset.key !== key) return;
+      const data = q.state.historyCache.get(row.dataset.key)?.data;
+      const bars = data?.bars;
+      if (!bars || bars.length<2) return;
+      const last = bars.at(-1);
+      const prev = bars.at(-2);
+      const pct = prev.close ? (last.close/prev.close-1)*100 : null;
+      const quote = row.querySelector('.quote-data');
+      quote.className = 'quote-data ' + (pct>0?'up':pct<0?'down':'flat');
+      quote.title = last.date;
+      quote.innerHTML = Atlas.spark(bars) + '<span><b>'+last.close.toFixed(quoteDigits(row.dataset.key))+
+        '</b><small>'+(pct===null?'—':q.fmtPct(pct))+'</small></span>';
+    });
+  }
+
   function renderHubColumn() {
     const q = getQ();
     if (!q) return;
     const s = q.state;
     const factors = s.factors || [];
     const activeFactors = factors.filter((f) => f.status === "active").length;
-    const picksCount = (s.topPicks || []).length || 30;
+    const picksCount = s.topPicks?.length ?? "—";
     const rev = s.reviewData || {};
     const pendingCount = rev.pending_count ?? 0;
     const posCount = s.paperSnapshot?.summary?.position_count ?? (s.paperSnapshot?.positions || []).length ?? 0;
@@ -487,31 +348,32 @@
     const metaCount = (s.metaOverview?.forecasts || []).length;
 
     const hubs = [
-      { id: "watchlist", icon: "⭐", title: "自选标的", sub: "WATCHLIST", count: (s.watchlist || []).length },
-      { id: "sentiment", icon: "🔥", title: "情绪梯队", sub: "SENTIMENT", count: sentTemp === "--" ? "--" : `${sentTemp}°` },
-      { id: "alpha", icon: "🧠", title: "自进化算法", sub: "META-ALPHA", count: metaCount },
-      { id: "factors", icon: "🧬", title: "量化因子", sub: "FACTORS", count: factors.length || activeFactors },
-      { id: "quant", icon: "🏆", title: "选股策略", sub: "STRATEGIES", count: picksCount },
-      { id: "review", icon: "🎯", title: "预测复盘", sub: "REVIEW DB", count: pendingCount + (rev.settled_count ?? 0) },
-      { id: "paper", icon: "💼", title: "T+1模拟盘", sub: "PAPER TRADE", count: posCount },
-      { id: "monitor", icon: "🔔", title: "监控推送", sub: "MONITOR", count: ruleCount },
-      { id: "workbench", icon: "⚡", title: "AI工作台", sub: "WORKBENCH", count: s.forecast ? "1" : "GPU" },
+      { id: "watchlist", title: "自选标的", sub: "WATCHLIST", count: (s.watchlist || []).length },
+      { id: "sentiment", title: "情绪梯队", sub: "SENTIMENT", count: sentTemp === "--" ? "--" : `${sentTemp}°` },
+      { id: "alpha", title: "自进化算法", sub: "META-ALPHA", count: metaCount },
+      { id: "factors", title: "量化因子", sub: "FACTORS", count: factors.length || activeFactors },
+      { id: "quant", title: "选股策略", sub: "STRATEGIES", count: picksCount },
+      { id: "review", title: "预测复盘", sub: "REVIEW DB", count: pendingCount + (rev.settled_count ?? 0) },
+      { id: "paper", title: "模拟交易", sub: "PAPER TRADE", count: posCount },
+      { id: "monitor", title: "监控推送", sub: "MONITOR", count: ruleCount },
+      { id: "workbench", title: "AI工作台", sub: "WORKBENCH", count: s.healthData?.cuda_available ? "GPU" : "CPU" },
     ];
 
     const col = el("nebula-hub-col");
     if (!col) return;
-    col.innerHTML = hubs
-      .map(
-        (h) => `<div class="nebula-hub-node ${uiState.activeHub === h.id ? "active" : ""}" data-hub="${h.id}" style="--accent:${HUB_ACCENTS[h.id] || "#f2d594"}">
-          <div class="hub-top">
-            <span class="hub-orb-wrap"><span class="hub-orb"></span><span class="hub-icon">${h.icon}</span></span>
-            <span class="hub-count">${q.escapeHtml(h.count)}</span>
-          </div>
-          <div class="hub-title">${h.title}</div>
-          <div class="hub-sub">${h.sub}</div>
-        </div>`,
-      )
-      .join("");
+    if (!col.children.length) col.innerHTML = hubs.map(h =>
+      `<button class="nebula-hub-node" type="button" data-hub="${h.id}" style="--accent:${HUB_ACCENTS[h.id]}">
+         <span class="hub-icon">${Atlas.icon(h.id)}</span>
+         <span class="hub-title">${h.title}<small>${h.sub}</small></span>
+         <span class="hub-count"></span>
+       </button>`).join('');
+    hubs.forEach((h,i)=>{
+      const button=col.children[i];
+      const active=h.id===uiState.activeHub;
+      button.classList.toggle('active',active);
+      button.setAttribute('aria-pressed',active);
+      button.querySelector('.hub-count').textContent=h.count;
+    });
   }
 
   function setCol2IfChanged(col2, sig, htmlBuilder, activeMatcher) {
@@ -524,6 +386,7 @@
       return false;
     }
     uiState.col2Sig = sig;
+    col2.scrollTop = 0;
     col2.innerHTML = htmlBuilder();
     return true;
   }
@@ -533,6 +396,7 @@
     const col2 = el("nebula-col-2");
     const col3 = el("nebula-col-3");
     if (!q || !col2 || !col3) return;
+    Atlas.closeChart();
     const accent = HUB_ACCENTS[uiState.activeHub] || "#f2d594";
     el("nebula-stage")?.style.setProperty("--hub-accent", accent);
     el("nebula-layout")?.style.setProperty("--hub-accent", accent);
@@ -541,83 +405,74 @@
 
     if (uiState.activeHub === "watchlist") {
       const list = s.watchlist || [];
-      if (!uiState.selectedKey || !list.some((w) => w.canonical_key === uiState.selectedKey)) {
-        uiState.selectedKey = s.canonicalKey || list[0]?.canonical_key || null;
+      const key = s.symbolLoading ? s.loadingKey : s.canonicalKey;
+      const picked = list.find(w=>w.canonical_key===key || w.code===key);
+      const curSel = picked?.canonical_key || key;
+      const watchSig = 'watch:' + JSON.stringify(list.map(w=>[w.canonical_key,w.name]));
+      const built = setCol2IfChanged(col2, watchSig, () => list.length
+        ? list.map(w=>`
+          <div class="nebula-node-card quote-row ${w.canonical_key===curSel?'active':''}"
+              data-act="select-watch" role="button" tabindex="0" title="${esc(w.name)}" data-key="${esc(w.canonical_key)}">
+            <span class="quote-name"><b>${esc(w.name)}</b><small>${esc(w.code)}</small></span>
+            <div class="quote-data"><span>—</span></div>
+            <div class="row-tools">
+              <span class="drag-grip" title="拖动卡片">⠿</span>
+              <button data-act="del-watch" data-key="${esc(w.canonical_key)}" title="从自选移除" aria-label="移除${esc(w.name)}">${Atlas.icon('close')}</button>
+            </div>
+          </div>`).join('')
+        : '<div class="nebula-node-card">自选列表为空，请先搜索标的并加入自选。</div>',
+        card => card.dataset.key === curSel);
+      if (built) updateQuote();
+      else updateQuote(curSel);
+      const selected = col2.querySelector('.active');
+      if (selected && (built || col2.dataset.selected !== curSel)) {
+        if (window.innerWidth <= 680) col2.scrollLeft = selected.offsetLeft - 1;
+        const top = selected.offsetTop;
+        if (top < col2.scrollTop || top+selected.offsetHeight > col2.scrollTop+col2.clientHeight)
+          col2.scrollTop = top - col2.clientHeight/2 + selected.offsetHeight/2;
       }
-      const curSel = uiState.selectedKey || s.canonicalKey;
-      const watchSig = `watch:${list.map((w) => `${w.canonical_key}|${w.name}`).join(",")}`;
-      setCol2IfChanged(
-        col2,
-        watchSig,
-        () =>
-          list.length
-            ? list
-                .map((w, i) => {
-                  const isSel = w.canonical_key === curSel;
-                  const delay = Math.min(i * 14, 140);
-                  return `<div class="nebula-node-card ${isSel ? "active" : ""}" data-act="select-watch" data-key="${esc(w.canonical_key)}" style="animation-delay:${delay}ms">
-                <div class="node-head">
-                  <div>
-                    <div class="node-title">${esc(w.name)}</div>
-                    <div class="node-sub">代码 ${esc(w.canonical_key)}</div>
-                  </div>
-                  <div style="display:flex;align-items:center;gap:4px;">
-                    <span class="drag-grip" title="拖动卡片">⠿</span>
-                    <button class="btn btn-secondary btn-xs" data-act="del-watch" data-key="${esc(w.canonical_key)}" type="button">×</button>
-                  </div>
-                </div>
-              </div>`;
-                })
-                .join("")
-            : `<div class="nebula-node-card"><div class="node-title">自选列表为空</div><div class="node-sub">在顶部搜索股票后点击工作台「☆ 加入自选」</div></div>`,
-        (card) => card.dataset.key === curSel,
-      );
-
-      const last = (s.histBars || [])[(s.histBars || []).length - 1];
-      const prev = (s.histBars || [])[(s.histBars || []).length - 2] || last;
-      const scale = q.getActiveScale();
-      const dec = q.getDisplayDecimals();
-      const chgPct = prev?.close && last?.close ? (last.close / prev.close - 1) * 100 : 0;
-      const cls = chgPct >= 0 ? "up" : "down";
+      col2.dataset.selected = curSel || '';
+      const bars = s.symbolLoading ? [] : (s.histBars || []);
+      const last = bars.at(-1);
+      const prev = bars.at(-2);
+      const diff = prev ? last.close-prev.close : null;
+      const ratio = prev?.close ? diff/prev.close*100 : null;
+      const dir = ratio===null || !diff ? '' : diff>0 ? 'up' : 'down';
+      const dec = quoteDigits(key);
+      const format = v => Number.isFinite(v) ? v.toFixed(dec) : '—';
+      const cardName = picked?.name || (s.symbolLoading ? '正在加载' : s.name) || '行情概览';
       const f = s.forecast;
-
-      const loadingHint = s.symbolLoading
-        ? `<div class="node-sub" style="color:var(--gold-bright);margin-top:4px;">⏳ 正在切换行情数据...</div>`
-        : "";
-      const cardKey = (s.symbolLoading && uiState.selectedKey) ? uiState.selectedKey : s.canonicalKey;
-      const watchName = list.find((w) => w.canonical_key === cardKey)?.name;
-      const badLoadedName = !s.name || /^\d{6}$/.test(String(s.name).trim()) || s.name === cardKey;
-      const cardName = (s.symbolLoading || badLoadedName) ? (watchName || s.name || "--") : s.name;
-
-      col3.innerHTML = `<div class="nebula-detail-card">
+      const code = String(curSel || '').replace(/^XSHG:/,'沪市 · ').replace(/^XSHE:/,'深市 · ');
+      const stat = (label,value)=>`<div><small>${label}</small><b>${value}</b></div>`;
+      col3.innerHTML = `<article class="nebula-detail-card quote-detail">
         <div class="node-head">
-          <div>
-            <div style="font-size:16px;font-weight:700;color:#fff6e0;">${esc(cardName)}</div>
-            <div class="node-sub">${esc(cardKey)} · ${s.displayIndex && !s.symbolLoading ? `映射 ${esc(s.displayIndex.index_name)}` : "前复权日线"}</div>
-            ${loadingHint}
-          </div>
+          <div class="quote-identity"><strong>${esc(cardName)}</strong><span>${esc(code)}</span></div>
           <span class="drag-grip" title="拖动详情卡">⠿</span>
         </div>
-        <div class="detail-kpi-grid">
-          <div class="detail-kpi">
-            <div class="k">最新收盘 / 日涨跌</div>
-            <div class="v ${cls}">${s.symbolLoading ? "加载中..." : `${last ? q.fmtScaled(last.close, scale, dec) : "--"} <span style="font-size:12px;">${q.fmtPct(chgPct)}</span>`}</div>
-          </div>
-          <div class="detail-kpi">
-            <div class="k">Kronos GPU 预测</div>
-            <div class="v" style="color:var(--gold-bright);">${f ? `${(f.up_probability * 100).toFixed(1)}% · ${q.fmtPct(f.expected_return_pct)}` : "点击下方推理"}</div>
-          </div>
+        ${last ? `<div class="last-price">
+          <strong>${format(last.close)}</strong>
+          <span class="${dir}">${diff>0?'+':''}${format(diff)}　${ratio===null?'':q.fmtPct(ratio)}</span>
         </div>
-        <canvas id="nebula-detail-spark" class="detail-spark"></canvas>
-        <div class="detail-actions">
-          <button class="btn btn-amber btn-xs" data-act="go-kronos" type="button">⚡ 进入工作台并运行 Kronos</button>
-          <button class="btn btn-primary btn-xs" data-act="go-workbench" type="button">📈 打开专业 K 线与 AI 研判</button>
-          <button class="btn btn-secondary btn-xs" data-act="open-ai-drawer" type="button">🤖 快速问 AI</button>
+        <div class="quote-stamp">${esc(last.date)}　·　${s.isIndex?'指数日线':'前复权日线'}</div>
+        <div class="range">
+          ${[20,60,120,180].map(d=>`<button data-days="${d}">${d}日</button>`).join('')}
+          <span></span>
+          <button title="走势" aria-label="走势" data-mode="line">${Atlas.icon('line')}</button>
+          <button title="K 线" aria-label="K 线" data-mode="candle">${Atlas.icon('candle')}</button>
         </div>
-      </div>`;
-      if (!s.symbolLoading) {
-        requestAnimationFrame(() => drawMiniSparkline("nebula-detail-spark", s.histBars));
-      }
+        <div class="quote-chart" aria-label="行情走势及成交量"></div>
+        <div class="quote-stats">
+          ${stat('开盘',format(last.open))}${stat('最高',format(last.high))}${stat('最低',format(last.low))}
+          ${stat('成交额',last.amount>0?(last.amount/1e8).toFixed(2)+'亿':'—')}
+        </div>` : `<div class="empty-price">${s.symbolLoading?'正在加载行情…':esc(el('active-meta')?.textContent || '暂无行情')}</div>`}
+        ${f ? `<div class="prediction">Kronos 上涨概率 ${(f.up_probability*100).toFixed(1)}% · 预期收益 ${q.fmtPct(f.expected_return_pct)}</div>`:''}
+        <div class="quote-actions">
+          <button class="btn btn-primary" data-act="go-kronos" ${!last?'disabled':''}>${Atlas.icon('spark')}Kronos 预测</button>
+          <button class="btn btn-secondary" data-act="go-workbench">${Atlas.icon('candle')}专业图表</button>
+          <button class="btn btn-secondary" data-act="open-ai-drawer" aria-label="AI 研判" title="AI 研判">AI</button>
+        </div>
+      </article>`;
+      if (last && el('tab-nebula').classList.contains('active')) Atlas.mountChart(col3, bars, dec);
     } else if (uiState.activeHub === "factors") {
       const factors = s.factors || [];
       const groups = [
@@ -666,7 +521,7 @@
               </div>`;
             })
             .join("")
-        : `<div class="nebula-node-card"><div class="node-title">该分组暂无因子</div><button class="btn btn-amber btn-xs" style="margin-top:8px;" data-act="go-quant" type="button">🧬 前往 RD-Agent 进化因子</button></div>`;
+        : `<div class="nebula-node-card"><div class="node-title">该分组暂无因子</div><button class="btn btn-amber btn-xs" style="margin-top:8px;" data-act="go-quant" type="button">前往 RD-Agent 进化因子</button></div>`;
     } else if (uiState.activeHub === "quant") {
       const pools = [
         { id: "ashare_core", title: "A股核心龙头池 (30只)", sub: "ICIR 多因子 / LightGBM 样本外验证" },
@@ -714,7 +569,7 @@
             <div class="node-title">尚未运行今日选股回测</div>
             <div class="node-sub" style="margin-top:6px;">点击下方按钮直接执行无未来函数 Walk-Forward 回测并生成 Top 10 推荐节点：</div>
             <div class="detail-actions">
-              <button class="btn btn-primary btn-xs" data-act="run-quant-now" type="button">🏆 立即生成多因子 Top 10</button>
+              <button class="btn btn-primary btn-xs" data-act="run-quant-now" type="button">立即生成多因子 Top 10</button>
               <button class="btn btn-secondary btn-xs" data-act="go-quant" type="button">进入选股回测页 →</button>
             </div>
           </div>`;
@@ -779,7 +634,7 @@
           <div class="node-sub">持仓 ${posList.length} 只 · 总权益 ¥${Number(sum.total_equity || 1000000).toLocaleString("zh-CN", { maximumFractionDigits: 0 })}</div>
         </div>
         <div class="nebula-node-card ${uiState.paperSub === "risk" ? "active" : ""}" data-act="select-sub" data-field="paperSub" data-val="risk">
-          <div class="node-head"><div class="node-title">🛡️ 硬代码风控网关</div><span class="drag-grip">⠿</span></div>
+          <div class="node-head"><div class="node-title">硬代码风控网关</div><span class="drag-grip">⠿</span></div>
           <div class="node-sub">单票 ≤ ${acc.max_single_pct ?? 30}% · 总仓位 ≤ ${acc.max_total_pct ?? 85}% · T+1 锁定</div>
         </div>
         <div class="nebula-node-card ${uiState.paperSub === "orders" ? "active" : ""}" data-act="select-sub" data-field="paperSub" data-val="orders">
@@ -790,14 +645,14 @@
       );
       if (uiState.paperSub === "risk") {
         col3.innerHTML = `<div class="nebula-detail-card">
-          <div class="node-title" style="font-size:15px;color:#fff6e0;">🛡️ 硬风控网关与资金概览</div>
+          <div class="node-title" style="font-size:15px;color:#fff6e0;">硬风控网关与资金概览</div>
           <div class="detail-kpi-grid">
             <div class="detail-kpi"><div class="k">单标 / 总仓位上限</div><div class="v">${acc.max_single_pct ?? 30}% / ${acc.max_total_pct ?? 85}%</div></div>
             <div class="detail-kpi"><div class="k">默认止损 / 最大回撤</div><div class="v">${acc.default_stop_loss_pct ?? 8}% / ${sum.max_drawdown_pct ?? 0}%</div></div>
             <div class="detail-kpi"><div class="k">可用现金</div><div class="v">¥${Number(sum.cash || 1000000).toLocaleString("zh-CN", { maximumFractionDigits: 0 })}</div></div>
             <div class="detail-kpi"><div class="k">持仓市值 / 仓位</div><div class="v">¥${Number(sum.market_value || 0).toLocaleString("zh-CN", { maximumFractionDigits: 0 })} (${sum.position_pct ?? 0}%)</div></div>
           </div>
-          <div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-paper" type="button">💼 打开完整模拟盘 →</button></div>
+          <div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-paper" type="button">打开完整模拟盘 →</button></div>
         </div>`;
       } else if (uiState.paperSub === "orders") {
         col3.innerHTML = orderList.length
@@ -805,7 +660,7 @@
               <div class="node-head"><div class="node-title">${esc(o.name)} (${o.side === "buy" ? "买入" : "卖出"} ${o.qty})</div><span class="${o.risk_status === "passed" ? "down" : "up"}">${o.risk_status === "passed" ? "通过" : "拦截"}</span></div>
               <div class="node-sub">${esc(o.risk_note || "")}</div>
             </div>`).join("")
-          : `<div class="nebula-detail-card"><div class="node-title">暂无模拟委托记录</div><div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-paper" type="button">💼 前往模拟下单 →</button></div></div>`;
+          : `<div class="nebula-detail-card"><div class="node-title">暂无模拟委托记录</div><div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-paper" type="button">前往模拟下单 →</button></div></div>`;
       } else {
         col3.innerHTML = posList.length
           ? posList.slice(0, 8).map((p) => `<div class="nebula-node-card" data-act="go-paper">
@@ -815,7 +670,7 @@
           : `<div class="nebula-detail-card">
               <div class="node-title">当前模拟盘空仓待命</div>
               <div class="node-sub" style="margin-top:6px;">支持 A股 T+1 买入冻结、100股整手、佣金/印花税/滑点以及单票与总仓位硬代码拦截。</div>
-              <div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-paper" type="button">💼 打开 Phase 5 模拟盘 →</button></div>
+              <div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-paper" type="button">打开 Phase 5 模拟盘 →</button></div>
             </div>`;
       }
     } else if (uiState.activeHub === "monitor") {
@@ -843,12 +698,12 @@
       );
       if (uiState.monitorSub === "webhooks") {
         col3.innerHTML = `<div class="nebula-detail-card">
-          <div class="node-title" style="font-size:15px;color:#fff6e0;">🔔 飞书 / 企微 Webhook 状态</div>
+          <div class="node-title" style="font-size:15px;color:#fff6e0;">飞书 / 企微 Webhook 状态</div>
           <div class="detail-kpi-grid">
             <div class="detail-kpi"><div class="k">总开关</div><div class="v">${m.webhooks?.enabled ? "已启用 ✓" : "未开启"}</div></div>
             <div class="detail-kpi"><div class="k">已绑定通道</div><div class="v">${(m.webhooks?.feishu_url ? 1 : 0) + (m.webhooks?.wecom_url ? 1 : 0)} 个</div></div>
           </div>
-          <div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-paper" type="button">🔔 前往配置 / 测试推送 →</button></div>
+          <div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-paper" type="button">前往配置 / 测试推送 →</button></div>
         </div>`;
       } else if (uiState.monitorSub === "alerts") {
         col3.innerHTML = alerts.length
@@ -856,14 +711,14 @@
               <div class="node-head"><div class="node-title">${esc(a.name)}</div><span class="muted">${esc(String(a.triggered_at || "").slice(5, 16))}</span></div>
               <div class="node-sub">${esc(a.message)}</div>
             </div>`).join("")
-          : `<div class="nebula-detail-card"><div class="node-title">暂无历史触发预警</div><div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-paper" type="button">🔔 前往监控中心扫描 →</button></div></div>`;
+          : `<div class="nebula-detail-card"><div class="node-title">暂无历史触发预警</div><div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-paper" type="button">前往监控中心扫描 →</button></div></div>`;
       } else {
         col3.innerHTML = rules.length
           ? rules.slice(0, 6).map((r) => `<div class="nebula-node-card" data-act="go-paper">
               <div class="node-head"><div class="node-title">${esc(r.name)} (${esc(r.canonical_key)})</div><span class="muted">${esc(r.rule_type)} ${r.threshold}</span></div>
               <div class="node-sub">${r.enabled ? "已启用监控" : "已停用"}${r.note ? ` · ${esc(r.note)}` : ""}</div>
             </div>`).join("")
-          : `<div class="nebula-detail-card"><div class="node-title">暂无监控规则</div><div class="node-sub" style="margin-top:6px;">可在「模拟盘」页右侧新增价格跌破/突破或涨跌幅预警并联动飞书/企微推送。</div><div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-paper" type="button">🔔 新增监控规则 →</button></div></div>`;
+          : `<div class="nebula-detail-card"><div class="node-title">暂无监控规则</div><div class="node-sub" style="margin-top:6px;">可在「模拟盘」页右侧新增价格跌破/突破或涨跌幅预警并联动飞书/企微推送。</div><div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-paper" type="button">新增监控规则 →</button></div></div>`;
       }
     } else if (uiState.activeHub === "sentiment") {
       const lat = s.sentimentData?.latest || {};
@@ -890,7 +745,7 @@
       );
       if (uiState.sentimentSub === "breadth") {
         col3.innerHTML = `<div class="nebula-detail-card">
-          <div class="node-title" style="font-size:15px;color:#fff6e0;">📊 全市场量能增量与市场宽度 (${esc(lat.trade_date || "--")})</div>
+          <div class="node-title" style="font-size:15px;color:#fff6e0;">全市场量能增量与市场宽度 (${esc(lat.trade_date || "--")})</div>
           <div class="detail-kpi-grid">
             <div class="detail-kpi"><div class="k">上涨比例 / 涨跌家数</div><div class="v ${(lat.advance_ratio_pct ?? 50) >= 50 ? "up" : "down"}">${lat.advance_ratio_pct ?? "--"}% <span style="font-size:11px;">(${lat.advance_count ?? 0}/${lat.decline_count ?? 0})</span></div></div>
             <div class="detail-kpi"><div class="k">两市成交额</div><div class="v">${lat.total_turnover_yi ? `${lat.total_turnover_yi} 亿` : "--"}</div></div>
@@ -899,8 +754,8 @@
           </div>
           <div class="node-sub">${esc(lat.data_source || "")}${lat.note ? ` · ${esc(lat.note)}` : ""}</div>
           <div class="detail-actions">
-            <button class="btn btn-amber btn-xs" data-act="refresh-sentiment-now" type="button">🔄 采集今日最新情绪</button>
-            <button class="btn btn-primary btn-xs" data-act="go-alpha" type="button">🔥 打开完整情绪与自进化看板 →</button>
+            <button class="btn btn-amber btn-xs" data-act="refresh-sentiment-now" type="button">采集今日最新情绪</button>
+            <button class="btn btn-primary btn-xs" data-act="go-alpha" type="button">打开完整情绪与自进化看板 →</button>
           </div>
         </div>`;
       } else if (uiState.sentimentSub === "sectors") {
@@ -909,18 +764,18 @@
               <div class="node-head"><div class="node-title">${esc(sec.name)}</div><span class="${sec.change_pct >= 0 ? "up" : "down"}">${q.fmtPct(sec.change_pct)}</span></div>
               <div class="node-sub">${sec.leader ? `领涨：${esc(sec.leader)}` : "行业/概念板块"}</div>
             </div>`).join("")
-          : `<div class="nebula-detail-card"><div class="node-title">暂无板块明细</div><div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-alpha" type="button">🔥 前往情绪看板 →</button></div></div>`;
+          : `<div class="nebula-detail-card"><div class="node-title">暂无板块明细</div><div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-alpha" type="button">前往情绪看板 →</button></div></div>`;
       } else {
         const ladderHtml = ladder.length
           ? ladder.slice(0, 5).map((l) => `<div class="ladder-row"><span><b>${l.boards}连板</b> (${l.count}只)</span><span class="muted">${esc((l.leaders || []).slice(0, 3).join(" · "))}</span></div>`).join("")
           : `<div class="muted" style="margin-top:6px;">暂无连板个股明细（点击下方按钮进入看板采集）</div>`;
         col3.innerHTML = `<div class="nebula-detail-card">
-          <div class="node-title" style="font-size:15px;color:#fff6e0;">🔥 ${esc(lat.cycle_stage || "修复启动")} · 温度 ${lat.sentiment_score ?? "--"}°</div>
+          <div class="node-title" style="font-size:15px;color:#fff6e0;">${esc(lat.cycle_stage || "修复启动")} · 温度 ${lat.sentiment_score ?? "--"}°</div>
           <div class="node-sub" style="margin-bottom:8px;">涨停 ${lat.limit_up_count ?? 0} / 跌停 ${lat.limit_down_count ?? 0} · 最高 ${lat.max_lbc ?? 0} 连板 · 炸板率 ${lat.broken_rate_pct ?? 0}%</div>
           ${ladderHtml}
           <div class="detail-actions">
-            <button class="btn btn-amber btn-xs" data-act="refresh-sentiment-now" type="button">🔄 采集今日情绪</button>
-            <button class="btn btn-primary btn-xs" data-act="go-alpha" type="button">🔥 进入自进化看板 →</button>
+            <button class="btn btn-amber btn-xs" data-act="refresh-sentiment-now" type="button">采集今日情绪</button>
+            <button class="btn btn-primary btn-xs" data-act="go-alpha" type="button">进入自进化看板 →</button>
           </div>
         </div>`;
       }
@@ -954,23 +809,23 @@
               <div class="node-head"><div class="node-title">#${fc.id} ${esc(fc.name)}</div><span class="${fc.predicted_return_pct >= 0 ? "up" : "down"}">${q.fmtPct(fc.predicted_return_pct)}</span></div>
               <div class="node-sub">${esc(fc.regime)} · ${esc(fc.base_date)} → ${esc(fc.target_date)} (${esc(fc.status)})</div>
             </div>`).join("")
-          : `<div class="nebula-detail-card"><div class="node-title">暂无 5 维冻结预测</div><div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-alpha" type="button">🧠 前往生成 5 维预测 →</button></div></div>`;
+          : `<div class="nebula-detail-card"><div class="node-title">暂无 5 维冻结预测</div><div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-alpha" type="button">前往生成 5 维预测 →</button></div></div>`;
       } else if (uiState.alphaSub === "events") {
         col3.innerHTML = evs.length
           ? evs.slice(0, 6).map((ev) => `<div class="nebula-node-card" data-act="go-alpha">
               <div class="node-head"><div class="node-title">${esc(ev.title)}</div><span class="muted">分 ${ev.score} · ${ev.half_life_days}d</span></div>
               <div class="node-sub">${esc(ev.ai_reasoning || "")}</div>
             </div>`).join("")
-          : `<div class="nebula-detail-card"><div class="node-title">暂无政策 / 小作文事件</div><div class="node-sub" style="margin-top:6px;">支持点击「AI 自动全网搜集政策/小作文」由大模型自动抓取并量化打分。</div><div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-alpha" type="button">🧠 前往自动搜集与投喂 →</button></div></div>`;
+          : `<div class="nebula-detail-card"><div class="node-title">暂无政策 / 小作文事件</div><div class="node-sub" style="margin-top:6px;">支持点击「AI 自动全网搜集政策/小作文」由大模型自动抓取并量化打分。</div><div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-alpha" type="button">前往自动搜集与投喂 →</button></div></div>`;
       } else {
         col3.innerHTML = `<div class="nebula-detail-card">
-          <div class="node-title" style="font-size:15px;color:#fff6e0;">🧠 5 维在线进化权重实时分布</div>
+          <div class="node-title" style="font-size:15px;color:#fff6e0;">5 维在线进化权重实时分布</div>
           <div class="detail-kpi-grid">
             <div class="detail-kpi"><div class="k">① 量价/Kronos · ② 资金</div><div class="v">${Math.round((w.w_price_kronos ?? 0.3) * 100)}% / ${Math.round((w.w_capital_flow ?? 0.2) * 100)}%</div></div>
             <div class="detail-kpi"><div class="k">③ 情绪 · ④ 外围 · ⑤ 政策</div><div class="v">${Math.round((w.w_sentiment_cycle ?? 0.18) * 100)}% / ${Math.round((w.w_global_macro ?? 0.12) * 100)}% / ${Math.round((w.w_policy_rumor ?? 0.2) * 100)}%</div></div>
           </div>
           <div class="node-sub">累计演化 ${w.settled_samples ?? 0} 笔 · 胜率 ${w.cumulative_hit_rate ?? "--"}% · 偏差校准 ${w.bias_correction ?? 0}%</div>
-          <div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-alpha" type="button">🧠 进入自进化控制台 →</button></div>
+          <div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-alpha" type="button">进入自进化控制台 →</button></div>
         </div>`;
       }
     } else {
@@ -979,28 +834,28 @@
         "workbench:static",
         () => `
         <div class="nebula-node-card ${uiState.workbenchSub === "focus" ? "active" : ""}" data-act="select-sub" data-field="workbenchSub" data-val="focus">
-          <div class="node-head"><div class="node-title">📈 K线预测与 AI 研判</div><span class="drag-grip">⠿</span></div>
+          <div class="node-head"><div class="node-title">K线预测与 AI 研判</div><span class="drag-grip">⠿</span></div>
           <div class="node-sub">Kronos GPU + DeepSeek 研判图表 + 追问聊天</div>
         </div>
         <div class="nebula-node-card ${uiState.workbenchSub === "quant" ? "active" : ""}" data-act="select-sub" data-field="workbenchSub" data-val="quant">
-          <div class="node-head"><div class="node-title">🧬 选股回测与每日进化</div><span class="drag-grip">⠿</span></div>
+          <div class="node-head"><div class="node-title">选股回测与每日进化</div><span class="drag-grip">⠿</span></div>
           <div class="node-sub">Walk-Forward 回测 + 错题驱动 RD-Agent</div>
         </div>
         <div class="nebula-node-card ${uiState.workbenchSub === "review" ? "active" : ""}" data-act="select-sub" data-field="workbenchSub" data-val="review">
-          <div class="node-head"><div class="node-title">🎯 复盘台账与错题本</div><span class="drag-grip">⠿</span></div>
+          <div class="node-head"><div class="node-title">复盘台账与错题本</div><span class="drag-grip">⠿</span></div>
           <div class="node-sub">自动结算真实收盘收益与预测胜率</div>
         </div>`,
         (card) => card.dataset.val === uiState.workbenchSub,
       );
       if (uiState.workbenchSub === "quant") {
         col3.innerHTML = `<div class="nebula-detail-card">
-          <div class="node-title" style="font-size:15px;color:#fff6e0;">🧬 多因子选股与 RD-Agent 因子进化</div>
+          <div class="node-title" style="font-size:15px;color:#fff6e0;">多因子选股与 RD-Agent 因子进化</div>
           <div class="node-sub" style="margin-top:6px;">支持 ICIR / LightGBM 样本外 Walk-Forward 回测、AST 防未来函数审计与每日错题驱动因子迭代。</div>
           <div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-quant" type="button">打开选股因子页 →</button></div>
         </div>`;
       } else if (uiState.workbenchSub === "review") {
         col3.innerHTML = `<div class="nebula-detail-card">
-          <div class="node-title" style="font-size:15px;color:#fff6e0;">🎯 预测复盘与错题本</div>
+          <div class="node-title" style="font-size:15px;color:#fff6e0;">预测复盘与错题本</div>
           <div class="node-sub" style="margin-top:6px;">当前待结算 ${(s.reviewData?.pending_count ?? 0)} 笔，已结算 ${(s.reviewData?.settled_count ?? 0)} 笔，胜率 ${s.reviewData?.win_rate_pct ?? "--"}%。</div>
           <div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-review" type="button">打开复盘看板 →</button></div>
         </div>`;
@@ -1009,9 +864,9 @@
           <div class="node-title" style="font-size:15px;color:#fff6e0;">当前聚焦：${esc(s.canonicalKey)} ${esc(s.name)}</div>
           <div class="node-sub" style="margin-top:6px;">右侧实时数据已就绪，点击下方按钮立刻切入对应面板，也可按右上角「🤖 AI 助手」随时呼出侧边滑出对话窗口。</div>
           <div class="detail-actions">
-            <button class="btn btn-amber btn-xs" data-act="go-dashboard" type="button">🏛️ 打开可定制总览看板</button>
+            <button class="btn btn-amber btn-xs" data-act="go-dashboard" type="button">打开可定制总览看板</button>
             <button class="btn btn-primary btn-xs" data-act="go-workbench" type="button">进入个股工作台 →</button>
-            <button class="btn btn-secondary btn-xs" data-act="open-data-modal" type="button">📊 打开数据总览</button>
+            <button class="btn btn-secondary btn-xs" data-act="open-data-modal" type="button">打开数据总览</button>
           </div>
         </div>`;
       }
@@ -1021,7 +876,7 @@
   }
 
   function refresh() {
-    if (!uiState.inited) return;
+    if (!uiState.inited || !el("tab-nebula")?.classList.contains("active")) return;
     renderHubColumn();
     renderBranchColumns();
   }
@@ -1032,6 +887,7 @@
     if (!vp) return;
 
     vp.addEventListener("pointerdown", (e) => {
+      if (window.innerWidth <= 900) return;
       const grip = e.target.closest(".drag-grip");
       if (grip && uiState.prefs.drag) {
         const card = grip.closest(".nebula-node-card, .nebula-detail-card");
@@ -1091,7 +947,7 @@
       "wheel",
       (e) => {
         if (!el("tab-nebula")?.classList.contains("active")) return;
-        if (e.target.closest(".nebula-col")) return; // allow scrolling inside tall lists
+        if (window.innerWidth <= 900 || e.target.closest(".nebula-col, .nebula-hub-col") || uiState.orientation === "vertical") return; // allow scrolling inside tall lists
         e.preventDefault();
         const delta = e.deltaY < 0 ? 0.08 : -0.08;
         uiState.zoom = Math.min(1.45, Math.max(0.65, Number((uiState.zoom + delta).toFixed(2))));
@@ -1130,8 +986,8 @@
       uiState.orientation = uiState.orientation === "horizontal" ? "vertical" : "horizontal";
       layout?.classList.toggle("layout-vertical", uiState.orientation === "vertical");
       layout?.classList.toggle("layout-horizontal", uiState.orientation === "horizontal");
-      el("btn-nebula-orient").textContent =
-        uiState.orientation === "vertical" ? "⇄ 切换横屏星云" : "⇄ 切换竖屏树图";
+      el("btn-nebula-orient").innerHTML = Atlas.icon("tree") +
+        (uiState.orientation === "vertical" ? "横向布局" : "纵向布局");
       resetViewport();
     });
 
@@ -1140,8 +996,10 @@
       const q = getQ();
       if (!q) return;
 
+      if(e.target.closest(".range")) return;
       const hubEl = e.target.closest(".nebula-hub-node");
       if (hubEl) {
+        if (uiState.activeHub !== hubEl.dataset.hub) el("nebula-col-3").scrollTop = 0;
         uiState.activeHub = hubEl.dataset.hub;
         refresh();
         return;
@@ -1153,13 +1011,16 @@
 
       if (act === "del-watch") {
         e.stopPropagation();
-        q.removeFromWatchlist(actEl.dataset.key);
+        const key=actEl.dataset.key;
+        q.showConfirmModal(`将 ${key} 从自选列表移除？`).then(ok=>{
+          if(ok) return q.removeFromWatchlist(key);
+        }).catch(err=>q.showNoticeModal(String(err)));
       } else if (act === "select-watch") {
-        uiState.selectedKey = actEl.dataset.key;
+        const selectedKey = actEl.dataset.key;
         if (el("symbol-search")) el("symbol-search").value = actEl.dataset.key;
         // Highlight clicked card in-place without rebuilding col2 DOM (zero flicker/lag)
         document.querySelectorAll("#nebula-col-2 .nebula-node-card").forEach((c) => {
-          c.classList.toggle("active", c.dataset.key === uiState.selectedKey);
+          c.classList.toggle("active", c.dataset.key === selectedKey);
         });
         q.loadSymbol(actEl.dataset.key);
         scheduleDraw();
@@ -1227,7 +1088,10 @@
     ["nebula-hub-col", "nebula-col-2", "nebula-col-3"].forEach((colId) => {
       el(colId)?.addEventListener("scroll", scheduleDraw, { passive: true });
     });
-    window.addEventListener("resize", scheduleDraw);
+    window.addEventListener("resize", () => {
+      if (window.innerWidth <= 900) resetViewport();
+      else scheduleDraw();
+    });
   }
 
   function openDataModal() {
@@ -1291,6 +1155,7 @@
 
     el("opt-stardust")?.addEventListener("change", (e) => {
       uiState.prefs.stardust = e.target.checked;
+      el("bg-stardust").hidden = !e.target.checked;
       savePrefs();
     });
     el("opt-particles")?.addEventListener("change", (e) => {
@@ -1347,11 +1212,17 @@
     loadPrefs();
     initStardust();
     initNebulaCore();
+    el("nebula-col-2").addEventListener("keydown",e=>{
+      if(e.target.matches(".quote-row") && ["Enter"," "].includes(e.key)){
+        e.preventDefault();
+        e.target.click();
+      }
+    });
     bindNebulaCanvasInteractions();
     bindOverlays();
     refresh();
     requestAnimationFrame(animateFlowDots);
   }
 
-  window.nebulaUI = { init, refresh, scheduleDraw };
+  window.nebulaUI = { init, refresh, scheduleDraw, updateQuote };
 })();

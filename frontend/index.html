@@ -4,8 +4,10 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Quant-Hub · 星云量化工作台</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2310131a'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%23f2d594'/%3E%3Cellipse cx='16' cy='16' rx='12' ry='5' fill='none' stroke='%23d8b36a' stroke-width='1.6' transform='rotate(-24 16 16)'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/style.css?v=20261214d" />
+  <link rel="icon" href="/static/mark.svg" />
+  <link rel="stylesheet" href="/static/style.css?v=nebula3" />
+  <link rel="stylesheet" href="/static/terminal.css?v=nebula3" />
+  <script src="/static/atlas.js?v=nebula3" defer></script>
   <script src="/static/vendor/echarts.min.js"></script>
   <script src="/static/vendor/marked.umd.js"></script>
 </head>
@@ -13,31 +15,10 @@
   <canvas id="bg-stardust"></canvas>
 
   <header class="topbar">
-    <div class="brand">
-      <div class="brand-orb-badge" aria-hidden="true">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-          <circle cx="12" cy="12" r="4.5" fill="#f2d594" />
-          <ellipse cx="12" cy="12" rx="10" ry="4.2" stroke="#d8b36a" stroke-width="1.2" transform="rotate(-24 12 12)" />
-          <ellipse cx="12" cy="12" rx="10" ry="4.2" stroke="#edf0f5" stroke-opacity="0.45" stroke-width="1" transform="rotate(28 12 12)" />
-        </svg>
-      </div>
-      <div>
-        <div class="brand-title">
-          QUANT-HUB 工作台
-          <span id="status-dots" class="status-dots" title="GPU · Kronos · LLM · SQLite 状态指示">
-            <span class="status-dot gold"></span>
-            <span class="status-dot on"></span>
-            <span class="status-dot green"></span>
-            <span class="status-dot on"></span>
-          </span>
-        </div>
-        <div class="brand-sub">Kronos GPU · TradingAgents · RD-Agent · 复盘闭环</div>
-      </div>
-    </div>
-
+    <div class="brand"><img src="/static/mark.svg" alt="" width="36" height="36">Quant<span>Hub</span></div>
     <nav class="tabs" aria-label="主导航">
       <button class="tab active" data-tab="nebula" type="button">
-        <span class="tab-zh">星云</span>
+        <span class="tab-zh">星云图谱</span>
         <span class="tab-en">NEBULA</span>
       </button>
       <button class="tab" data-tab="dashboard" type="button">
@@ -71,27 +52,23 @@
         <input
           id="symbol-search"
           type="text"
-          placeholder="搜代码/名称，如 600519、510300..."
+          aria-label="搜索股票代码或名称" placeholder="搜索代码 / 名称"
           autocomplete="off"
         />
-        <button id="btn-load-symbol" class="btn btn-primary btn-xs" type="button">加载</button>
+        <button id="btn-load-symbol" aria-label="加载标的" title="加载标的" data-glyph="search" type="button"></button>
         <div id="search-dropdown" class="search-dropdown hidden"></div>
       </div>
 
-      <span id="topbar-llm-pill" class="top-pill" title="当前默认研判引擎">
-        <span class="pulse-dot"></span>
-        <span>DeepSeek</span>
-      </span>
-      <button id="btn-open-data" class="top-pill" type="button" title="数据引擎与同步总览">📊 数据</button>
-      <button id="btn-open-ai" class="top-pill" type="button" title="滑出随身 AI 研判助手">🤖 AI 助手</button>
-      <div id="health-pill" class="health-pill">检测 GPU 中...</div>
-      <button id="btn-open-settings" class="top-pill top-pill-icon" type="button" title="动效设置 · 大师 Skill · 系统信息">⚙️</button>
+      <button id="btn-open-data" class="tool-btn" title="数据引擎与同步总览" aria-label="数据中心" data-glyph="database"></button>
+      <button id="btn-open-ai" aria-label="AI 助手" class="tool-btn assistant-btn" data-glyph="spark">AI 助手</button>
+      <button id="btn-open-settings" class="tool-btn" aria-label="系统设置" title="系统设置" data-glyph="settings"></button>
     </div>
   </header>
 
-  <section class="global-strip" id="global-strip">
-    <button id="btn-refresh-global" class="strip-label strip-label-btn" type="button" title="点击立即刷新最新外围市场数据">外围风向 🔄</button>
-    <div id="global-tickers" class="strip-items">加载全球市场中...</div>
+  <section class="global-strip" id="global-strip" aria-label="全球市场">
+    <button id="btn-refresh-global" type="button" title="刷新全球市场" data-glyph="globe">全球市场</button>
+    <div id="global-tickers" class="strip-items" tabindex="0">加载全球市场中...</div>
+    <button id="ticker-next" title="查看更多行情" aria-label="查看更多行情" data-glyph="next"></button>
   </section>
 
   <main class="main">
@@ -103,7 +80,7 @@
           <div id="nebula-layout" class="nebula-layout layout-horizontal">
             <div id="nebula-core-wrap" class="nebula-core-wrap">
               <canvas id="nebula-core-canvas" width="200" height="200"></canvas>
-              <div class="core-caption">QUANT CORE</div>
+              <div class="core-caption"><b>量化核心</b>QUANT CORE</div>
             </div>
             <div id="nebula-hub-col" class="nebula-hub-col"></div>
             <div id="nebula-col-2" class="nebula-col"></div>
@@ -111,33 +88,40 @@
           </div>
         </div>
 
-        <div class="nebula-toolbar">
-          <button id="btn-nebula-orient" type="button" title="切换横向树 / 纵向树布局">⇄ 切换竖屏树图</button>
-          <button id="btn-zoom-out" type="button">−</button>
-          <span id="nebula-zoom-label">100%</span>
-          <button id="btn-zoom-in" type="button">+</button>
-          <button id="btn-nebula-reset" type="button">⌖ 复位视角</button>
-          <select id="nebula-style-quick" title="切换卡片风格">
-            <option value="aurora">🌌 幻彩通透</option>
-            <option value="glass">💎 冰晶半透</option>
-            <option value="neon">🔮 赛博霓虹</option>
-            <option value="obsidian">🖤 暗夜黑金</option>
-          </select>
-          <span class="nebula-tip">拖拽空白区平移 · 滚轮缩放 · 拖 ⠿ 调整卡片</span>
-        </div>
       </div>
+      <footer class="map-footer">
+        <div class="engine-state">
+          <span id="health-pill" class="health-pill">连接中</span>
+          <span id="topbar-llm-pill" title="当前默认研判引擎">未配置模型</span>
+          <span id="status-dots" class="status-dots" title="GPU · Kronos · LLM · SQLite"></span>
+        </div>
+        <div class="nebula-toolbar">
+          <button id="btn-nebula-orient" data-glyph="tree" type="button">纵向布局</button>
+          <button id="btn-zoom-out" aria-label="缩小" data-glyph="minus" type="button"></button>
+          <span id="nebula-zoom-label">100%</span>
+          <button id="btn-zoom-in" aria-label="放大" data-glyph="plus" type="button"></button>
+          <button id="btn-nebula-reset" type="button" title="复位视角" aria-label="复位视角" data-glyph="fit"></button>
+          <select id="nebula-style-quick" aria-label="卡片风格" title="切换卡片风格">
+            <option value="aurora">星际蓝</option>
+            <option value="glass">冰晶</option>
+            <option value="neon">霓虹</option>
+            <option value="obsidian">黑金</option>
+          </select>
+        </div>
+        <span id="market-time" title="北京时间"></span>
+      </footer>
     </section>
 
     <!-- Tab 0.5: Customizable Obsidian-Gold Bento Dashboard -->
     <section id="tab-dashboard" class="tab-panel">
       <div class="bento-toolbar panel">
         <div>
-          <h3 style="margin:0;font-size:15px;">🏛️ 个人量化总览看板 · 可定制黑金 Bento</h3>
-          <div id="dash-status" class="muted" style="margin-top:2px;">拖拽卡片标题栏 ⠿ 可自由调整布局，勾选「定制看板」可隐藏或显示任意模块，配置自动保存在本地</div>
+          <h3 style="margin:0;font-size:15px;">市场看板</h3>
+          <div id="dash-status" class="muted" style="margin-top:2px;">拖动标题栏调整布局，偏好自动保存在本机</div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-          <button id="btn-dash-refresh" class="btn btn-secondary btn-xs" type="button">🔄 刷新全部卡片</button>
-          <button id="btn-dash-customize" class="btn btn-amber btn-xs" type="button">⚙️ 定制看板</button>
+          <button id="btn-dash-refresh" class="btn btn-secondary btn-xs" type="button">刷新全部卡片</button>
+          <button id="btn-dash-customize" class="btn btn-amber btn-xs" type="button">定制看板</button>
           <button id="btn-dash-reset" class="btn btn-secondary btn-xs" type="button">↺ 恢复默认布局</button>
         </div>
       </div>
@@ -166,9 +150,9 @@
       <div class="workbench-watchbar">
         <span class="strip-label">我的自选</span>
         <span id="watchlist-preload-badge" class="muted" style="font-size:11px;white-space:nowrap;"></span>
-        <button id="btn-batch-kronos-watch" class="btn btn-amber btn-xs" type="button" title="一键对全部自选运行 Kronos GPU 1/3/5 天预测并自动锁定入库">⚡ 全自选1/3/5天入库</button>
+        <button id="btn-batch-kronos-watch" class="btn btn-amber btn-xs" type="button" title="一键对全部自选运行 Kronos GPU 1/3/5 天预测并自动锁定入库">全自选1/3/5天入库</button>
         <label class="bento-check-pill" style="font-size:11px;padding:3px 8px;white-space:nowrap;" title="勾选后用最新行情重新预测并覆盖今日已入库的同周期 Kronos 记录（不影响 AI 研判记录）"><input id="opt-batch-overwrite" type="checkbox" /> 覆盖今日旧Kronos</label>
-        <div id="watchlist-bar" class="watchlist"></div>
+        <div id="watchlist-bar" class="watchlist" tabindex="0"></div>
       </div>
 
       <div class="workbench-grid">
@@ -179,9 +163,9 @@
               <div class="title-row">
                 <h2 id="active-title">XSHG:600519 贵州茅台</h2>
                 <button id="btn-toggle-watch" class="btn btn-secondary btn-xs" type="button" title="加入或移出顶部自选栏">☆ 加入自选</button>
-                <button id="btn-quick-paper-buy" class="btn btn-secondary btn-xs" type="button" title="一键带入 Phase 5 A股 T+1 模拟盘">💼 模拟买入</button>
-                <button id="btn-live-refresh" class="btn btn-secondary btn-xs" type="button" title="立即强制拉取当前标的最新盘中行情">🔄 刷新</button>
-                <button id="btn-live-toggle" class="btn btn-secondary btn-xs" type="button" title="交易时段 (09:25-11:35 / 12:55-15:05) 每30秒自动静默刷新当前行情">🟢 盘中自动刷新: 开</button>
+                <button id="btn-quick-paper-buy" class="btn btn-secondary btn-xs" type="button" title="一键带入 Phase 5 A股 T+1 模拟盘">模拟买入</button>
+                <button id="btn-live-refresh" class="btn btn-secondary btn-xs" type="button" title="立即强制拉取当前标的最新盘中行情">刷新</button>
+                <button id="btn-live-toggle" class="btn btn-secondary btn-xs" type="button" title="交易时段 (09:25-11:35 / 12:55-15:05) 每30秒自动静默刷新当前行情">盘中自动刷新: 开</button>
               </div>
               <div id="active-meta" class="muted">前复权日线 · 准备就绪</div>
             </div>
@@ -201,8 +185,8 @@
                   <option value="20">20 条</option>
                 </select>
               </label>
-              <button id="btn-kronos" class="btn btn-amber" type="button">⚡ Kronos GPU 预测</button>
-              <button id="btn-lock-kronos" class="btn btn-secondary hidden" type="button">📌 锁定到复盘库</button>
+              <button id="btn-kronos" class="btn btn-amber" type="button">Kronos GPU 预测</button>
+              <button id="btn-lock-kronos" class="btn btn-secondary hidden" type="button">锁定到复盘库</button>
               <button id="btn-toggle-scale" class="btn btn-secondary btn-xs hidden" type="button">切换为 ETF 净值</button>
             </div>
           </div>
@@ -263,12 +247,12 @@
           <div id="ta-chart-wrap" class="ta-chart-wrap hidden">
             <div class="ta-chart-header">
               <div>
-                <h3 id="ta-chart-title">📊 TradingAgents AI 研判推演与关键位图</h3>
+                <h3 id="ta-chart-title">TradingAgents AI 研判推演与关键位图</h3>
                 <div id="ta-chart-meta" class="muted">等待 AI 研判完成后自动提取关键位与推演路径</div>
               </div>
               <div style="display:flex;gap:6px;align-items:center;">
-                <button id="btn-lock-ta-chart" class="btn btn-amber btn-xs" type="button" title="将当前 AI 研判关键位与预测路径锁定到复盘库">📌 锁定 AI 研判入库</button>
-                <button id="btn-refresh-ta-chart" class="btn btn-secondary btn-xs" type="button">🔄 刷新研判图</button>
+                <button id="btn-lock-ta-chart" class="btn btn-amber btn-xs" type="button" title="将当前 AI 研判关键位与预测路径锁定到复盘库">锁定 AI 研判入库</button>
+                <button id="btn-refresh-ta-chart" class="btn btn-secondary btn-xs" type="button">刷新研判图</button>
                 <button id="btn-hide-ta-chart" class="btn btn-secondary btn-xs" type="button">✕ 收起</button>
               </div>
             </div>
@@ -298,16 +282,16 @@
           </div>
 
           <div class="quick-prompts">
-            <button class="chip-sm active" data-tpl="comprehensive" type="button">🔥 全面预测并锁定入库</button>
-            <button class="chip-sm" data-tpl="risk" type="button">🛡️ 价值排雷 + 趋势止损</button>
-            <button class="chip-sm" data-tpl="macro" type="button">🌐 外围联动 + 公告快讯</button>
+            <button class="chip-sm active" data-tpl="comprehensive" type="button">全面预测并锁定入库</button>
+            <button class="chip-sm" data-tpl="risk" type="button">价值排雷 + 趋势止损</button>
+            <button class="chip-sm" data-tpl="macro" type="button">外围联动 + 公告快讯</button>
           </div>
 
           <div class="prompt-box">
             <textarea id="agent-prompt" rows="3" placeholder="输入你的分析问题，或点击上方快捷模板..."></textarea>
             <div class="prompt-actions">
               <button id="btn-run-agent" class="btn btn-primary" type="button">▶ 开始 AI 研判</button>
-              <button id="btn-show-ta-chart" class="btn btn-amber" type="button">📊 显示 AI 研判K线图</button>
+              <button id="btn-show-ta-chart" class="btn btn-amber" type="button">显示 AI 研判K线图</button>
               <button id="btn-stop-agent" class="btn btn-danger hidden" type="button">■ 停止</button>
               <span id="agent-status" class="muted">待命</span>
             </div>
@@ -324,14 +308,14 @@
 
           <div id="agent-chat-wrap" class="agent-chat-wrap">
             <div class="chat-header">
-              <strong>💬 研判追问与术语解读</strong>
+              <strong>研判追问与术语解读</strong>
               <button id="btn-chat-clear" class="btn btn-secondary btn-xs" type="button">清空对话</button>
             </div>
             <div class="chat-quick-row">
-              <button class="chip-sm chat-quick-btn" data-q="请用完全通俗的大白话总结上面这篇报告：核心结论是什么，我该买、等还是避开？" type="button">✨ 大白话总结</button>
-              <button class="chip-sm chat-quick-btn" data-q="综合报告数据和当前走势，下一个交易日大概率怎么走？偏涨还是偏跌？关键看哪个价位？" type="button">📅 明天涨还是跌？</button>
+              <button class="chip-sm chat-quick-btn" data-q="请用完全通俗的大白话总结上面这篇报告：核心结论是什么，我该买、等还是避开？" type="button">大白话总结</button>
+              <button class="chip-sm chat-quick-btn" data-q="综合报告数据和当前走势，下一个交易日大概率怎么走？偏涨还是偏跌？关键看哪个价位？" type="button">明天涨还是跌？</button>
               <button class="chip-sm chat-quick-btn" data-q="请把报告里出现的专业术语（如 ADX、VaR95、β、α、VWMA、PVO、MFI、ATR 等）逐一用大白话解释清楚它们在当前标的上的含义。" type="button">📖 解释专业术语</button>
-              <button class="chip-sm chat-quick-btn" data-q="请给我一套最简单清晰的实盘操作清单：什么价位可以试错买入、买多少、跌破哪里无条件止损、涨到哪里止盈？" type="button">🛡️ 买卖与止损计划</button>
+              <button class="chip-sm chat-quick-btn" data-q="请给我一套最简单清晰的实盘操作清单：什么价位可以试错买入、买多少、跌破哪里无条件止损、涨到哪里止盈？" type="button">买卖与止损计划</button>
             </div>
             <div id="chat-messages" class="chat-messages">
               <div class="muted" style="font-size: 12px;">研判完成后，可点击上方快捷问题或直接在下方追问任意专业术语、次日涨跌概率或具体价位。</div>
@@ -380,12 +364,12 @@
             </label>
           </div>
           <div class="quant-group">
-            <span id="quant-storage-pill" class="storage-pill">⚡ Parquet 引擎加载中...</span>
+            <span id="quant-storage-pill" class="storage-pill">Parquet 引擎加载中...</span>
             <button id="btn-parquet-rebuild" class="btn btn-secondary btn-xs" type="button" title="重建/压缩本地 Parquet 列式行情库">🗜️ 刷新 Parquet</button>
-            <button id="btn-fund-sync" class="btn btn-secondary btn-xs" type="button" title="批量拉取基本面 PE / PB / ROE / 财务排雷标签">📊 同步基本面</button>
+            <button id="btn-fund-sync" class="btn btn-secondary btn-xs" type="button" title="批量拉取基本面 PE / PB / ROE / 财务排雷标签">同步基本面</button>
             <button id="btn-toggle-providers" class="btn btn-secondary btn-xs" type="button" title="查看、切换和调序可插拔数据源">🔌 数据源管理</button>
-            <button id="btn-quant-sync" class="btn btn-secondary" type="button">🔄 同步行情池</button>
-            <button id="btn-quant-screen" class="btn btn-primary" type="button">🏆 量化选股与回测</button>
+            <button id="btn-quant-sync" class="btn btn-secondary" type="button">同步行情池</button>
+            <button id="btn-quant-screen" class="btn btn-primary" type="button">量化选股与回测</button>
           </div>
         </div>
 
@@ -405,7 +389,7 @@
               </select>
             </label>
             <input id="rd-focus" class="quant-focus-input" type="text" placeholder="可选研究偏好，如：量价背离低回撤 / ETF轮动" />
-            <button id="btn-rd-run" class="btn btn-amber" type="button">🧬 启动 RD-Agent 自动进化</button>
+            <button id="btn-rd-run" class="btn btn-amber" type="button">启动 RD-Agent 自动进化</button>
             <button id="btn-daily-evolve" class="btn btn-primary" type="button">🌙 每日一键复盘与进化</button>
             <button id="btn-rd-stop" class="btn btn-secondary btn-xs hidden" type="button">⏹ 停止进化</button>
           </div>
@@ -449,7 +433,7 @@
         </div>
       </div>
 
-      <div id="quant-gate-banner" class="gate-banner">🛡️ 策略工厂三关质检门（IS 样本内 / OOS 样本外 / Holdout 留出终审 + 排列检验 + 缩水夏普 DSR）：点击「🏆 量化选股与回测」生成机构级防过拟合报告。</div>
+      <div id="quant-gate-banner" class="gate-banner">策略工厂三关质检门（IS 样本内 / OOS 样本外 / Holdout 留出终审 + 排列检验 + 缩水夏普 DSR）：点击「🏆 量化选股与回测」生成机构级防过拟合报告。</div>
 
       <div class="card" style="margin-bottom: 14px;">
         <h3>样本外 Walk-Forward 净值曲线（次日开盘成交 · 含佣金/滑点/印花税 · 涨停过滤）</h3>
@@ -493,18 +477,18 @@
       <div class="card cond-card" style="margin-top: 14px;">
         <div class="cond-head">
           <div>
-            <h3 style="margin: 0;">⚡ TSP 风格毫秒级多条件选股器</h3>
+            <h3 style="margin: 0;">多条件选股</h3>
             <div class="muted" style="font-size: 12px; margin-top: 2px;">基于 Polars + Zstd Parquet 列式存储向量化扫描全仓行情与技术面共振信号</div>
           </div>
           <span id="cond-speed-badge" class="cond-speed-badge">Parquet 列式引擎就绪</span>
         </div>
 
         <div class="cond-presets">
-          <button class="cond-preset-btn" data-preset="breakout_bull" type="button">🔥 放量突破多头</button>
-          <button class="cond-preset-btn" data-preset="steady_trend" type="button">🛡️ 低波稳健趋势</button>
-          <button class="cond-preset-btn" data-preset="oversold_rebound" type="button">💎 超跌企稳反弹</button>
-          <button class="cond-preset-btn" data-preset="active_etf" type="button">🚀 活跃 ETF 轮动</button>
-          <button class="cond-preset-btn" data-preset="value_quality" type="button">💎 低估高ROE白马</button>
+          <button class="cond-preset-btn" data-preset="breakout_bull" type="button">放量突破多头</button>
+          <button class="cond-preset-btn" data-preset="steady_trend" type="button">低波稳健趋势</button>
+          <button class="cond-preset-btn" data-preset="oversold_rebound" type="button">超跌企稳反弹</button>
+          <button class="cond-preset-btn" data-preset="active_etf" type="button">活跃 ETF 轮动</button>
+          <button class="cond-preset-btn" data-preset="value_quality" type="button">低估高ROE白马</button>
           <button class="cond-preset-btn" data-preset="gar_growth" type="button">🌱 景气成长多头</button>
         </div>
 
@@ -582,7 +566,7 @@
           <label class="bento-check-pill"><input id="cond-exclude-watch" type="checkbox" /> 仅看自选外新机会</label>
           <div class="cond-actions">
             <button id="btn-cond-reset" class="btn btn-secondary btn-xs" type="button">重置条件</button>
-            <button id="btn-cond-run" class="btn btn-amber btn-xs" type="button">⚡ 极速筛选</button>
+            <button id="btn-cond-run" class="btn btn-amber btn-xs" type="button">极速筛选</button>
           </div>
         </div>
 
@@ -612,9 +596,10 @@
 
     <!-- Tab 3: Review Dashboard -->
     <section id="tab-review" class="tab-panel">
-      <div class="guide-banner">
-        <strong>使用说明：</strong> 本看板只统计<strong>已锁定入库</strong>的预测。产生记录有 3 种方式：① 点击工作台「<strong>📌 锁定到复盘库</strong>」一键存入当前 Kronos 预测；② 在右侧 AI 研判中使用「🔥 全面预测并锁定入库」自动写入；③ 点击右上角「+ 手动锁定预测」。把工作台「预测天数」设为 <code>1 天 (次日)</code> 时，<strong>明天 15:10 收盘后</strong>即可点「🔄 立即结算到期预测」当天核算胜率、方向收益与错题本；若选 5 天则于第 5 个交易日收盘后结算。
-      </div>
+      <details class="guide-banner">
+        <summary>预测复盘 · 如何记录和结算预测？</summary>
+        <p>这里只统计已锁定的预测。你可以在工作台锁定 Kronos 结果，使用 AI 的「全面预测并锁定入库」，或选择「手动锁定预测」。到期交易日收盘后，点击「立即结算到期预测」更新胜率、方向收益与错题本。</p>
+      </details>
       <div class="review-header">
         <div class="kpi-row review-kpis review-kpis-5">
           <div class="kpi kpi-clickable" data-drill="latest" title="点击查看最近一日预测明细">
@@ -651,7 +636,7 @@
             <option value="5">仅 5 天</option>
             <option value="10">仅 10 天</option>
           </select>
-          <button id="btn-settle" class="btn btn-amber" type="button">🔄 立即结算到期预测</button>
+          <button id="btn-settle" class="btn btn-amber" type="button">立即结算到期预测</button>
           <button id="btn-refresh-review" class="btn btn-secondary" type="button">刷新看板</button>
           <button id="btn-toggle-manual" class="btn btn-primary" type="button">+ 手动锁定预测</button>
         </div>
@@ -671,15 +656,15 @@
 
       <div class="review-charts-grid">
         <div class="card">
-          <h3 style="font-size:13px;margin-bottom:6px;">📈 每日正确率与累计胜率走势（点击节点看当天明细）</h3>
+          <h3 style="font-size:13px;margin-bottom:6px;">每日正确率与累计胜率</h3>
           <div id="review-trend-chart" class="review-chart-box"></div>
         </div>
         <div class="card">
-          <h3 style="font-size:13px;margin-bottom:6px;">🥧 命中 / 失误 / 待结算占比（点击扇区筛选）</h3>
+          <h3 style="font-size:13px;margin-bottom:6px;">预测结果分布</h3>
           <div id="review-pie-chart" class="review-chart-box"></div>
         </div>
         <div class="card">
-          <h3 style="font-size:13px;margin-bottom:6px;">📊 分引擎与分周期正确率对比</h3>
+          <h3 style="font-size:13px;margin-bottom:6px;">分引擎与分周期正确率对比</h3>
           <div id="review-bar-chart" class="review-chart-box"></div>
         </div>
       </div>
@@ -767,10 +752,10 @@
               <select id="paper-account-select"></select>
             </label>
             <button id="btn-paper-new" class="btn btn-secondary btn-xs" type="button">+ 新建账户</button>
-            <button id="btn-paper-mtm" class="btn btn-primary" type="button">📈 刷新最新净值 &amp; 止损扫描</button>
+            <button id="btn-paper-mtm" class="btn btn-primary" type="button">刷新最新净值 &amp; 止损扫描</button>
             <button id="btn-paper-reset" class="btn btn-secondary" type="button">↺ 重置账户</button>
           </div>
-          <span id="paper-status" class="muted">A股 T+1 硬风控网关就绪（当日买入冻结 · 100股整手 · 单票/总仓位限制）</span>
+          <span id="paper-status" class="muted">A 股 T+1 · 单票及总仓位限制已启用</span>
         </div>
       </div>
 
@@ -795,14 +780,14 @@
 
       <div class="card" style="margin-bottom:14px;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
-          <h3 style="margin:0;">📊 已买入持仓盈亏全景（买入成本 · 现价 · 赚亏明细 · 盈亏比）</h3>
+          <h3 style="margin:0;">持仓与盈亏</h3>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
             <select id="paper-pos-sort" title="持仓排序方式">
               <option value="pnl_desc" selected>按盈亏金额降序</option>
               <option value="pct_desc">按收益率降序</option>
               <option value="mv_desc">按持仓市值降序</option>
             </select>
-            <button id="btn-paper-pos-refresh" class="btn btn-secondary btn-xs" type="button">🔄 刷新持仓现价</button>
+            <button id="btn-paper-pos-refresh" class="btn btn-secondary btn-xs" type="button">刷新持仓现价</button>
           </div>
         </div>
         <div id="paper-pos-summary-bar" class="paper-pos-summary"></div>
@@ -830,7 +815,7 @@
         <!-- Left Column: Order Ticket + NAV + Positions -->
         <div style="display:flex;flex-direction:column;gap:14px;">
           <div class="card">
-            <h3>💼 A股 T+1 模拟委托（自由股数测试 · 硬风控校验）</h3>
+            <h3>A 股 T+1 模拟委托</h3>
             <div class="paper-form-grid">
               <input id="p-ord-symbol" type="text" placeholder="代码 如 600519 或 588200" />
               <select id="p-ord-side">
@@ -844,7 +829,7 @@
             </div>
             <div id="paper-risk-banner" class="risk-banner">模拟盘支持 1 股起自由下单测试（A股实盘通常为 100 股/1 手起买）；当日买入冻结，次日自动解锁可卖。</div>
             <div class="paper-qty-row">
-              <button id="btn-paper-submit" class="btn btn-amber" type="button">⚡ 提交模拟委托（风控校验）</button>
+              <button id="btn-paper-submit" class="btn btn-amber" type="button">提交模拟委托（风控校验）</button>
               <div class="paper-qty-pills" aria-label="快捷股数">
                 <button class="chip-sm paper-qty-pill" data-qty="1" type="button">1股</button>
                 <button class="chip-sm paper-qty-pill" data-qty="10" type="button">10股</button>
@@ -857,7 +842,7 @@
 
           <div class="card">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-              <h3 style="margin:0;">🤖 量化自动交易模拟器（多因子选股 + 情绪控仓 + T+1 自动买卖）</h3>
+              <h3 style="margin:0;">量化自动交易模拟器（多因子选股 + 情绪控仓 + T+1 自动买卖）</h3>
             </div>
             <div class="paper-form-grid">
               <select id="p-auto-pool">
@@ -879,8 +864,8 @@
                 <option value="icir">ICIR 多因子合成</option>
                 <option value="lgbm">LightGBM 滚动预测</option>
               </select>
-              <button id="btn-paper-auto-preview" class="btn btn-secondary btn-xs" type="button">🧠 预览量化买卖方案</button>
-              <button id="btn-paper-auto-exec" class="btn btn-primary btn-xs" type="button">🤖 一键自动模拟买卖</button>
+              <button id="btn-paper-auto-preview" class="btn btn-secondary btn-xs" type="button">预览量化买卖方案</button>
+              <button id="btn-paper-auto-exec" class="btn btn-primary btn-xs" type="button">一键自动模拟买卖</button>
             </div>
             <div id="paper-auto-plan" class="auto-plan-box">
               <div class="muted">系统将结合「今日市场情绪周期」自动限定总仓位与防追高阈值，优先检查持仓止损/止盈/弱势淘汰卖出，再用空闲预算按多因子评分分散买入 Top 标的。</div>
@@ -896,7 +881,7 @@
         <!-- Right Column: Risk Settings + Monitor Center & Webhooks + Orders -->
         <div style="display:flex;flex-direction:column;gap:14px;">
           <div class="card">
-            <h3>🛡️ 硬代码风控网关阈值</h3>
+            <h3>风控阈值</h3>
             <div class="paper-form-grid">
               <label class="muted">单标仓位上限(%)
                 <input id="p-max-single" type="number" value="30" min="5" max="100" />
@@ -913,8 +898,8 @@
 
           <div class="card">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-              <h3 style="margin:0;">🔔 监控中心 &amp; 飞书 / 企微推送</h3>
-              <button id="btn-m-scan" class="btn btn-primary btn-xs" type="button">🔍 立即扫描规则</button>
+              <h3 style="margin:0;">监控中心 &amp; 飞书 / 企微推送</h3>
+              <button id="btn-m-scan" class="btn btn-primary btn-xs" type="button">立即扫描规则</button>
             </div>
             <div class="paper-form-grid">
               <input id="m-symbol" type="text" placeholder="监控代码 如 159915" />
@@ -957,7 +942,7 @@
 
           <div class="card">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-              <h3 style="margin:0;">📡 技术异动雷达 (Parquet 毫秒扫描)</h3>
+              <h3 style="margin:0;">技术异动雷达 (Parquet 毫秒扫描)</h3>
               <span id="radar-speed-badge" class="cond-speed-badge">Parquet 异动雷达就绪</span>
             </div>
             <div class="radar-controls">
@@ -974,7 +959,7 @@
               <label class="muted" style="display:inline-flex;align-items:center;gap:4px;font-size:11px;">
                 <input id="radar-push-wh" type="checkbox" /> 高危推 Webhook
               </label>
-              <button id="btn-radar-scan" class="btn btn-amber btn-xs" type="button">📡 扫描技术异动</button>
+              <button id="btn-radar-scan" class="btn btn-amber btn-xs" type="button">扫描技术异动</button>
             </div>
             <div id="radar-list" style="margin-top:8px;max-height:250px;overflow-y:auto;">
               <div class="muted" style="font-size:12px;">点击「📡 扫描技术异动」自动捕捉放量突破、均线/MACD金叉与 RSI 超买超卖信号。</div>
@@ -1008,12 +993,12 @@
         <div class="pane-header">
           <div>
             <div class="title-row">
-              <h2>🔥 A股盘后情绪梯队 · 涨跌停统计与资金增量</h2>
+              <h2>A股盘后情绪梯队 · 涨跌停统计与资金增量</h2>
               <span id="sent-cycle-badge" class="cycle-badge">--</span>
             </div>
             <div id="sent-source" class="muted">综合涨停高度、炸板率、全市场涨跌比、两市量能比与领涨概念板块</div>
           </div>
-          <button id="btn-sent-refresh" class="btn btn-primary btn-xs" type="button">🔄 采集今日盘后情绪</button>
+          <button id="btn-sent-refresh" class="btn btn-primary btn-xs" type="button">采集今日盘后情绪</button>
         </div>
 
         <div class="kpi-row-5">
@@ -1070,9 +1055,9 @@
             <label class="muted" style="display:flex;align-items:center;gap:4px;">
               <input id="meta-use-kronos" type="checkbox" checked /> 联动 Kronos GPU
             </label>
-            <button id="btn-meta-predict" class="btn btn-amber" type="button">🧠 生成 5 维自进化预测</button>
-            <button id="btn-meta-predict-all" class="btn btn-secondary" type="button">🌐 一键全自选预测入库</button>
-            <button id="btn-meta-evolve" class="btn btn-primary" type="button">⚡ 结算残差并每日进化</button>
+            <button id="btn-meta-predict" class="btn btn-amber" type="button">生成 5 维自进化预测</button>
+            <button id="btn-meta-predict-all" class="btn btn-secondary" type="button">一键全自选预测入库</button>
+            <button id="btn-meta-evolve" class="btn btn-primary" type="button">结算残差并每日进化</button>
             <button id="btn-meta-export" class="btn btn-secondary" type="button">📦 导出 A800 训练集</button>
           </div>
           <span id="meta-status" class="muted">Meta-Alpha 在线多专家融合权重（Hedge + 偏差校准 + 传闻信用衰减）就绪</span>
@@ -1083,7 +1068,7 @@
         <!-- Left: 5-D Current Weights & History Chart -->
         <div style="display:flex;flex-direction:column;gap:14px;">
           <div class="card">
-            <h3>🧬 当前 5 维自适应融合权重与最新拆解</h3>
+            <h3>当前 5 维自适应融合权重与最新拆解</h3>
             <div id="meta-latest-result" class="risk-banner">点击上方「生成 5 维自进化预测」，系统将冻结当下 5 维特征入库并计算胜率。</div>
             <div id="meta-dim-bars"></div>
           </div>
@@ -1096,7 +1081,7 @@
 
           <div class="card">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
-              <h3 style="margin:0;">📈 自进化准确率与进步曲线（检验每日是否越进化越准）</h3>
+              <h3 style="margin:0;">自进化准确率趋势</h3>
               <div id="meta-acc-summary" class="muted" style="font-size:12px;">等待已结算进化样本...</div>
             </div>
             <div id="meta-accuracy-chart" class="alpha-chart-box"></div>
@@ -1107,8 +1092,8 @@
         <div style="display:flex;flex-direction:column;gap:14px;">
           <div class="card">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-              <h3 style="margin:0;">📰 会议 / 宏观政策 / 小作文投喂（带时间半衰期衰减）</h3>
-              <button id="btn-ev-auto" class="btn btn-amber btn-xs" type="button">🤖 AI 自动全网搜集政策/小作文</button>
+              <h3 style="margin:0;">事件录入 · 会议、宏观政策与市场消息</h3>
+              <button id="btn-ev-auto" class="btn btn-amber btn-xs" type="button">AI 自动全网搜集政策/小作文</button>
             </div>
             <div class="paper-form-grid">
               <select id="ev-type">
@@ -1155,12 +1140,12 @@
   <div id="modal-data" class="glass-modal-backdrop hidden">
     <div class="glass-modal">
       <div class="modal-head">
-        <h3>📊 数据源、模型引擎与每日闭环中心</h3>
+        <h3>数据源、模型引擎与每日闭环中心</h3>
         <button id="btn-close-data" class="btn btn-secondary btn-xs" type="button">✕ 关闭</button>
       </div>
       <div id="data-modal-cards" class="modal-grid"></div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;">
-        <button id="btn-modal-sync" class="btn btn-secondary" type="button">🔄 同步核心行情池</button>
+        <button id="btn-modal-sync" class="btn btn-secondary" type="button">同步核心行情池</button>
         <button id="btn-modal-daily" class="btn btn-primary" type="button">🌙 前往执行每日复盘进化</button>
       </div>
     </div>
@@ -1170,24 +1155,24 @@
   <div id="modal-settings" class="glass-modal-backdrop hidden">
     <div class="glass-modal glass-modal-wide">
       <div class="modal-head">
-        <h3>⚙️ 系统控制、盘后定时闭环、热备份与大模型配置</h3>
+        <h3>系统控制、盘后定时闭环、热备份与大模型配置</h3>
         <button id="btn-close-settings" class="btn btn-secondary btn-xs" type="button">✕ 关闭</button>
       </div>
 
       <div class="settings-section">
         <div class="settings-section-head">
-          <strong>🌌 界面与星云动效控制</strong>
+          <strong>界面与星云动效控制</strong>
         </div>
         <div class="setting-row">
           <div>
-            <strong>🌌 全屏星尘微粒背景</strong>
+            <strong>全屏星尘微粒背景</strong>
             <div class="muted">低负载 Canvas 星空微粒漂浮氛围</div>
           </div>
           <input id="opt-stardust" type="checkbox" checked />
         </div>
         <div class="setting-row">
           <div>
-            <strong>✨ 星云流光脉冲粒子</strong>
+            <strong>星云流光脉冲粒子</strong>
             <div class="muted">贝塞尔曲线连接线上的实时流动数据光点</div>
           </div>
           <input id="opt-particles" type="checkbox" checked />
@@ -1208,14 +1193,14 @@
         </div>
         <div class="setting-row">
           <div>
-            <strong>🎨 卡片风格</strong>
-            <div class="muted">幻彩通透（推荐）/ 冰晶半透 / 多彩霓虹 / 黑金实色</div>
+            <strong>卡片风格</strong>
+            <div class="muted">星际蓝 / 冰晶半透 / 多彩霓虹 / 暗夜黑金</div>
           </div>
           <select id="opt-card-style">
-            <option value="aurora" selected>🌌 幻彩通透（视频同款推荐）</option>
-            <option value="glass">💎 冰晶半透</option>
-            <option value="neon">🔮 多彩霓虹</option>
-            <option value="obsidian">🖤 暗夜黑金</option>
+            <option value="aurora" selected>星际蓝</option>
+            <option value="glass">冰晶半透</option>
+            <option value="neon">多彩霓虹</option>
+            <option value="obsidian">暗夜黑金</option>
           </select>
         </div>
       </div>
@@ -1262,7 +1247,7 @@
 
       <div class="settings-section">
         <div class="settings-section-head">
-          <strong>🔑 大模型引擎与 API Key 可视化配置</strong>
+          <strong>大模型引擎与 API Key 可视化配置</strong>
           <span class="muted">服务端仅回传脱敏前缀 · 密码框留空则保持原 Key 不变</span>
         </div>
         <div class="llm-form-grid">
@@ -1332,15 +1317,15 @@
   <aside id="ai-drawer" class="ai-drawer" aria-label="随身 AI 研判助手">
     <div class="drawer-head">
       <div>
-        <strong>🤖 AI 随身研判助手</strong>
+        <strong>AI 随身研判助手</strong>
         <div id="drawer-symbol-hint" class="muted">当前标的：--</div>
       </div>
       <button id="btn-close-ai" class="btn btn-secondary btn-xs" type="button">✕</button>
     </div>
     <div class="chat-quick-row">
-      <button class="chip-sm drawer-quick-btn" data-q="用最通俗的大白话帮我分析当前标的技术形态与短期机会风险。" type="button">✨ 速览机会风险</button>
-      <button class="chip-sm drawer-quick-btn" data-q="根据当前K线走势，明天重点看哪个支撑位和压力位？" type="button">🎯 关键支撑压力</button>
-      <button class="chip-sm drawer-quick-btn" data-q="如何结合现在的成交量、外围风向和Kronos预测制定止损？" type="button">🛡️ 止损纪律</button>
+      <button class="chip-sm drawer-quick-btn" data-q="用最通俗的大白话帮我分析当前标的技术形态与短期机会风险。" type="button">速览机会风险</button>
+      <button class="chip-sm drawer-quick-btn" data-q="根据当前K线走势，明天重点看哪个支撑位和压力位？" type="button">关键支撑压力</button>
+      <button class="chip-sm drawer-quick-btn" data-q="如何结合现在的成交量、外围风向和Kronos预测制定止损？" type="button">止损纪律</button>
     </div>
     <div id="drawer-chat-messages" class="drawer-messages">
       <div class="muted" style="font-size:12px;">随时在这里呼出提问，我会结合当前加载的股票、Kronos 预测和最新 AI 研判直接作答。</div>
@@ -1355,7 +1340,7 @@
   <div id="qh-dialog-backdrop" class="qh-dialog-backdrop hidden" role="dialog" aria-modal="true">
     <div class="qh-dialog">
       <div class="qh-dialog-head">
-        <span id="qh-dialog-icon" class="qh-dialog-icon info">✨</span>
+        <span id="qh-dialog-icon" class="qh-dialog-icon info"></span>
         <h3 id="qh-dialog-title" class="qh-dialog-title">系统提示</h3>
         <button id="qh-dialog-close" class="qh-dialog-close" type="button" aria-label="关闭">✕</button>
       </div>
@@ -1368,7 +1353,7 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261214d"></script>
-  <script src="/static/nebula_ui.js?v=20261214d"></script>
+  <script src="/static/app.js?v=nebula3"></script>
+  <script src="/static/nebula_ui.js?v=nebula3"></script>
 </body>
 </html>

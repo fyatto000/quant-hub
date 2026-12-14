@@ -322,7 +322,8 @@ async function loadHealth() {
     const data = await res.json();
     state.healthData = data;
     if (data.cuda_available) {
-      pill.textContent = `GPU 就绪 · ${data.gpu_name}`;
+      pill.textContent = "GPU 在线";
+      pill.title = data.gpu_name;
       pill.classList.remove("offline");
     } else {
       pill.textContent = "CPU 模式运行";
@@ -362,7 +363,7 @@ async function loadGlobalMarkets(manual = false) {
   const btn = $("btn-refresh-global");
   if (btn) {
     btn.disabled = true;
-    btn.textContent = "外围风向 ⏳";
+    btn.setAttribute("aria-busy", "true");
   }
   try {
     const res = await fetch("/api/market/global");
@@ -386,7 +387,7 @@ async function loadGlobalMarkets(manual = false) {
   } finally {
     if (btn) {
       btn.disabled = false;
-      btn.textContent = "外围风向 🔄";
+      btn.removeAttribute("aria-busy");
     }
   }
 }
@@ -978,6 +979,13 @@ function renderWatchlist() {
       </span>`;
     })
     .join("");
+  revealCurrentChip();
+}
+
+function revealCurrentChip() {
+  const bar = $("watchlist-bar");
+  const active = bar?.querySelector(".chip-item.active");
+  if (active && bar.clientWidth) bar.scrollLeft = active.offsetLeft - (bar.clientWidth-active.offsetWidth)/2;
 }
 
 function syncLinkedSymbolInputs() {
@@ -1026,7 +1034,7 @@ async function preloadWatchlistHistory() {
     return !hit || Date.now() - hit.ts >= ttl;
   });
   if (!pending.length) {
-    if (badge) badge.textContent = `⚡ 已预热 ${items.length}/${items.length} 支自选`;
+    if (badge) badge.textContent = `已加载 ${items.length}/${items.length} 支自选`;
     return;
   }
 
@@ -1035,8 +1043,8 @@ async function preloadWatchlistHistory() {
     if (!badge) return;
     badge.textContent =
       doneCount >= items.length
-        ? `⚡ 全部 ${items.length} 支自选已预热，秒切就绪`
-        : `⚡ 后台预加载自选 ${doneCount}/${items.length}...`;
+        ? `已加载 ${items.length} 只`
+        : `加载中 ${doneCount}/${items.length}`;
   };
   updateBadge();
 
@@ -1054,6 +1062,7 @@ async function preloadWatchlistHistory() {
           if (data.canonical_key) state.historyCache.set(data.canonical_key.toUpperCase(), entry);
           if (data.symbol) state.historyCache.set(data.symbol.toUpperCase(), entry);
           if (w.code) state.historyCache.set(w.code.toUpperCase(), entry);
+          window.nebulaUI?.updateQuote(w.canonical_key);
         }
       } catch {
         // ignore single preload timeout
@@ -1141,7 +1150,7 @@ function updateLiveToggleUI() {
   const btn = $("btn-live-toggle");
   if (!btn) return;
   if (!state.liveRefreshEnabled) {
-    btn.textContent = "⏸ 盘中自动刷新: 关";
+    btn.textContent = "盘中自动刷新: 关";
     btn.style.borderColor = "";
     btn.style.color = "";
     return;
@@ -1181,9 +1190,9 @@ function applyLoadedSymbolData(data, { fromCache = false, silentLive = false } =
   const last = state.histBars[state.histBars.length - 1];
   updateCloseKpi();
   const srcLabel = data.data_source ? ` · 数据源 ${data.data_source}` : "";
-  const cacheHint = fromCache ? " · ⚡秒切缓存" : "";
+  const cacheHint = fromCache ? " · 缓存" : "";
   const nowStr = new Date().toTimeString().slice(0, 8);
-  const liveHint = silentLive ? ` · 🟢 ${nowStr} 实时更新` : "";
+  const liveHint = silentLive ? ` · ${nowStr} 实时更新` : "";
   $("active-meta").textContent = `前复权日线 · ${state.histBars.length} 个交易日 (截至 ${last?.date || "--"})${srcLabel}${cacheHint}${liveHint}`;
   renderChart({ preserveZoom: silentLive });
   if (!state.dashFocusSymbol || state.dashFocusSymbol === data.canonical_key) {
@@ -1195,7 +1204,7 @@ function applyLoadedSymbolData(data, { fromCache = false, silentLive = false } =
       display_index: state.displayIndex,
     };
   }
-  if (!silentLive && $("tab-nebula")?.classList.contains("active")) {
+  if ($("tab-nebula")?.classList.contains("active")) {
     window.nebulaUI?.refresh();
   }
   if ($("tab-dashboard")?.classList.contains("active")) {
@@ -1244,7 +1253,7 @@ async function refreshActiveSymbolLive({ manual = false } = {}) {
     state.liveRefreshInFlight = false;
     if (manual && btn) {
       btn.disabled = false;
-      btn.textContent = "🔄 刷新";
+      btn.textContent = "刷新";
     }
   }
 }
@@ -1275,6 +1284,8 @@ async function loadSymbol(symbol, opts = {}) {
     if (isFresh) return;
   } else {
     state.symbolLoading = true;
+    state.loadingKey = sym;
+    window.nebulaUI?.refresh();
     $("active-meta").textContent = force ? "正在强制拉取最新日线..." : "正在加载前复权历史日线...";
     renderWatchlist();
     updateWatchButton();
@@ -1311,7 +1322,7 @@ async function runKronosForecast() {
   const predLen = Number($("pred-len").value);
   const sampleCount = Number($("sample-count").value);
   btn.disabled = true;
-  btn.textContent = "⏳ RTX 4060 推理中...";
+  btn.textContent = `${state.healthData?.cuda_available ? "GPU" : "CPU"} 推理中…`;
   $("active-meta").textContent = `正在使用 Kronos-base 对 ${state.canonicalKey} 做 ${sampleCount} 条蒙特卡洛采样...`;
 
   try {
@@ -1361,7 +1372,7 @@ async function runKronosForecast() {
     const lockBtn = $("btn-lock-kronos");
     lockBtn.classList.remove("hidden");
     lockBtn.disabled = false;
-    lockBtn.textContent = "📌 锁定到复盘库";
+    lockBtn.textContent = "锁定到复盘库";
     $("pred-table-wrap").classList.remove("hidden");
     renderChart();
     window.nebulaUI?.refresh();
@@ -1369,7 +1380,7 @@ async function runKronosForecast() {
     $("active-meta").textContent = `Kronos 预测失败: ${err.message}`;
   } finally {
     btn.disabled = false;
-    btn.textContent = "⚡ Kronos GPU 预测";
+    btn.textContent = "Kronos GPU 预测";
   }
 }
 
@@ -1441,7 +1452,7 @@ async function lockCurrentKronosForecast() {
     });
     if (cancelled) {
       lockBtn.disabled = false;
-      lockBtn.textContent = "📌 锁定到复盘库";
+      lockBtn.textContent = "锁定到复盘库";
       return;
     }
 
@@ -1449,7 +1460,7 @@ async function lockCurrentKronosForecast() {
     await loadReviewDashboard();
   } catch (err) {
     lockBtn.disabled = false;
-    lockBtn.textContent = "📌 锁定到复盘库";
+    lockBtn.textContent = "锁定到复盘库";
     await showNoticeModal(err.message, { title: "锁定未通过", type: "warn" });
   }
 }
@@ -1504,7 +1515,7 @@ async function lockTaChartPrediction() {
       rationale: `TradingAgents AI 研判 (${horizonDays}日推演): 预期 ${expRet !== null ? fmtPct(expRet) : "--"} · ${summaryNote}`,
     });
     if (cancelled) {
-      if (btn) btn.textContent = "📌 锁定 AI 研判入库";
+      if (btn) btn.textContent = "锁定 AI 研判入库";
       return;
     }
     if (btn) {
@@ -1513,7 +1524,7 @@ async function lockTaChartPrediction() {
     await loadReviewDashboard();
   } catch (err) {
     await showNoticeModal(err.message, { title: "AI 研判锁定失败", type: "warn" });
-    if (btn) btn.textContent = "📌 锁定 AI 研判入库";
+    if (btn) btn.textContent = "锁定 AI 研判入库";
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -1530,7 +1541,7 @@ async function batchForecastWatchlist() {
     ? "已勾选「覆盖今日旧Kronos」：将强制拉取当前最新价格重新计算，并覆盖更新今日已入库的同周期 Kronos 记录（不影响 AI 研判记录）。"
     : "未勾选覆盖：已有同标的同周期 Kronos 记录将自动跳过不重复（如需用尾盘价重算覆盖，请先勾选旁边的「覆盖今日旧Kronos」）。";
   const ok = await showConfirmModal(
-    `将为全部 ${count} 支自选标的依次执行 RTX 4060 Kronos GPU 多周期预测（1 天 / 3 天 / 5 天），并自动锁定入复盘库。\n\n${modeHint}\n\n预计耗时约 15~35 秒，是否立即启动？`,
+    `将为全部 ${count} 支自选标的依次执行 Kronos GPU 多周期预测（1 天 / 3 天 / 5 天），并自动锁定入复盘库。\n\n${modeHint}\n\n预计耗时约 15~35 秒，是否立即启动？`,
     {
       title: overwrite ? "⚡ 全自选 1/3/5 天重新预测并覆盖入库" : "⚡ 一键全自选 1/3/5 天批量预测入库",
       type: "info",
@@ -1568,7 +1579,7 @@ async function batchForecastWatchlist() {
       `• 已有同周期跳过：${data.skipped_duplicate_count} 条` +
       (data.error_count ? `\n• 失败标的：${data.error_count} 只` : "");
     if (statusEl) {
-      statusEl.textContent = `⚡ 全自选批量预测完成：新入库 ${data.locked_count} 条，覆盖更新 ${data.overwritten_count} 条，跳过重复 ${data.skipped_duplicate_count} 条（${data.elapsed_s}s）`;
+      statusEl.textContent = `全自选批量预测完成：新入库 ${data.locked_count} 条，覆盖更新 ${data.overwritten_count} 条，跳过重复 ${data.skipped_duplicate_count} 条（${data.elapsed_s}s）`;
     }
     await showNoticeModal(summaryMsg, { title: "全自选 1/3/5 天入库完成", type: "ok" });
   } catch (err) {
@@ -1577,7 +1588,7 @@ async function batchForecastWatchlist() {
   } finally {
     if (btn) {
       btn.disabled = false;
-      btn.textContent = "⚡ 全自选1/3/5天入库";
+      btn.textContent = "全自选1/3/5天入库";
     }
   }
 }
@@ -1618,7 +1629,7 @@ function renderTaChart(extracted, snapshot = state.taSnapshot) {
   const sVal = (v) => Number((Number(v) * scale).toFixed(decimals));
   const titleEl = $("ta-chart-title");
   if (titleEl && snapKey) {
-    titleEl.textContent = `📊 TradingAgents AI 研判推演与关键位图 · ${snapName} (${snapKey})`;
+    titleEl.textContent = `TradingAgents AI 研判推演与关键位图 · ${snapName} (${snapKey})`;
   }
   const chart = ensureTaChart();
   requestAnimationFrame(() => chart.resize());
@@ -1749,7 +1760,7 @@ function renderTaChart(extracted, snapshot = state.taSnapshot) {
 
   const banner = $("ta-next-day-banner");
   if (extracted.next_day_bias) {
-    banner.innerHTML = `<strong>📅 次日研判倾向：</strong>${escapeHtml(extracted.next_day_bias)}`;
+    banner.innerHTML = `<strong>次日研判倾向：</strong>${escapeHtml(extracted.next_day_bias)}`;
     banner.classList.remove("hidden");
   }
 }
@@ -1760,7 +1771,7 @@ function renderPlainSummary(extracted) {
   if (!pts.length && !extracted?.next_day_bias) return;
   const items = pts.map((p) => `<li>${escapeHtml(p)}</li>`).join("");
   box.innerHTML =
-    `<strong>💡 一分钟看懂 AI 研判（大白话提炼）：</strong>` +
+    `<strong>一分钟看懂 AI 研判（大白话提炼）：</strong>` +
     (extracted.next_day_bias ? `<div style="margin-top:4px;"><b>明日焦点：</b>${escapeHtml(extracted.next_day_bias)}</div>` : "") +
     (items ? `<ul>${items}</ul>` : "");
   box.classList.remove("hidden");
@@ -1783,7 +1794,7 @@ async function extractTaVisualization(reportText, snapshot = null) {
   snap.reportText = reportText;
   $("ta-chart-wrap").classList.remove("hidden");
   if ($("ta-chart-title") && snap.canonicalKey) {
-    $("ta-chart-title").textContent = `📊 TradingAgents AI 研判推演与关键位图 · ${snap.name || snap.canonicalKey} (${snap.canonicalKey})`;
+    $("ta-chart-title").textContent = `TradingAgents AI 研判推演与关键位图 · ${snap.name || snap.canonicalKey} (${snap.canonicalKey})`;
   }
   $("ta-chart-meta").textContent = "正在提炼 TradingAgents 研判关键位与 5 日推演路径...";
 
@@ -1838,7 +1849,7 @@ function showTaChart() {
     extractTaVisualization(state.lastAgentReport);
   } else {
     if ($("ta-chart-title")) {
-      $("ta-chart-title").textContent = "📊 TradingAgents AI 研判推演与关键位图";
+      $("ta-chart-title").textContent = "TradingAgents AI 研判推演与关键位图";
     }
     $("ta-chart-meta").textContent = "请先点击右侧「▶ 开始 AI 研判」生成研判报告，完成后点击「📊 显示 AI 研判K线图」即可随时在左下方显示。";
   }
@@ -1949,7 +1960,7 @@ function renderSearchDropdown(dropdown, items, queryText) {
   const aiFooter =
     cleanQ.length >= 2
       ? `<div class="search-item search-ai-trigger" data-ai-q="${escapeHtml(cleanQ)}" style="background:rgba(216,179,106,0.1);border-top:1px solid rgba(216,179,106,0.3);">
-          <span style="color:var(--gold-bright);"><b>🤖 让 DeepSeek AI 深度联想「${escapeHtml(cleanQ)}」同类股票 / ETF</b></span>
+          <span style="color:var(--gold-bright);"><b>让 DeepSeek AI 深度联想「${escapeHtml(cleanQ)}」同类股票 / ETF</b></span>
           <span class="muted">AI搜同类</span>
         </div>`
       : "";
@@ -2373,6 +2384,17 @@ function openReviewDrilldown(title, records) {
   box.classList.remove("hidden");
 }
 
+function emptyChart(chart, message) {
+  chart.setOption({
+    animation: false,
+    title: {
+      text: message, top: "middle", left: "center",
+      textStyle: {color:"#8ba3c6", fontSize:12, fontWeight:400}
+    },
+    series: []
+  }, true);
+}
+
 function renderReviewAnalytics(data) {
   const analytics = data?.analytics || {};
   const trend = analytics.daily_trend || [];
@@ -2461,7 +2483,7 @@ function renderReviewAnalytics(data) {
         openReviewDrilldown(`目标日 ${entry.date} 预测明细（当日胜率 ${entry.win_rate_pct}% · ${entry.hits}/${entry.settled}）`, rows);
       });
     } else {
-      trendCh.clear();
+      emptyChart(trendCh, "首批预测结算后显示胜率走势");
     }
   }
 
@@ -2471,7 +2493,7 @@ function renderReviewAnalytics(data) {
     const pieData = [
       { name: "命中", value: breakdown.hits || 0, itemStyle: { color: "#34d399" } },
       { name: "失误", value: breakdown.misses || 0, itemStyle: { color: "#f87171" } },
-      { name: "待结算", value: breakdown.pending || 0, itemStyle: { color: "#f5c542" } },
+      { name: "待结算", value: breakdown.pending || 0, itemStyle: { color: "#649fff" } },
     ].filter((x) => x.value > 0);
     if (pieData.length) {
       pieCh.setOption(
@@ -2485,13 +2507,18 @@ function renderReviewAnalytics(data) {
             borderColor: "rgba(216,179,106,0.45)",
             textStyle: { color: "#edf0f5", fontSize: 11 },
           },
-          legend: { bottom: 0, textStyle: { color: "#9aa4b4", fontSize: 10 } },
+          legend: {
+            bottom: 0, itemWidth: 10, itemHeight: 10, icon: "circle",
+            textStyle: { color: "#b4c7e1", fontSize: 11 },
+            formatter: name => name + "  " + pieData.find(d => d.name === name).value
+          },
           series: [
             {
               type: "pie",
-              radius: ["44%", "70%"],
-              center: ["50%", "45%"],
-              label: { color: "#e6edf7", fontSize: 11, formatter: "{b}\n{d}%" },
+              radius: ["52%", "68%"],
+              center: ["50%", "43%"],
+              label: { show: false },
+              emphasis: { label: { show: true, position: "center", color: "#dceaff", formatter: "{b}\n{d}%" } },
               data: pieData,
             },
           ],
@@ -2510,7 +2537,7 @@ function renderReviewAnalytics(data) {
         }
       });
     } else {
-      pieCh.clear();
+      emptyChart(pieCh, "暂无已锁定的预测");
     }
   }
 
@@ -2579,7 +2606,7 @@ function renderReviewAnalytics(data) {
         openReviewDrilldown(`${it.label} 正确率明细 (${it.wr}% · ${it.hits}/${it.settled})`, matched);
       });
     } else {
-      barCh.clear();
+      emptyChart(barCh, "暂无已结算的预测可供对比");
     }
   }
 }
@@ -2741,7 +2768,7 @@ async function settlePredictions() {
     await showNoticeModal(`结算失败: ${err.message}`, { title: "结算失败", type: "err" });
   } finally {
     btn.disabled = false;
-    btn.textContent = "🔄 立即结算到期预测";
+    btn.textContent = "立即结算到期预测";
   }
 }
 
@@ -2870,7 +2897,7 @@ async function syncQuantPool() {
     statusEl.textContent = `同步失败: ${err.message}`;
   } finally {
     btn.disabled = false;
-    btn.textContent = "🔄 同步行情池";
+    btn.textContent = "同步行情池";
   }
 }
 
@@ -2937,7 +2964,7 @@ async function runQuantScreen() {
           fusionBits.push(`5层退出(${escapeHtml(parity.rebalance_mode)}) 硬止损${parity.stop_loss_triggers ?? 0} · 移动止盈${parity.trailing_stop_triggers ?? 0} · 深缓冲换仓${parity.buffer_rotations ?? 0} · 滞涨清理${parity.dead_money_exits ?? 0} · 换手 ${bt.avg_turnover_pct ?? "--"}%`);
         }
         const fusionHtml = fusionBits.length
-          ? `<div class="muted" style="margin-top:2px;">🧬 ${fusionBits.join(" · ")}</div>`
+          ? `<div class="muted" style="margin-top:2px;">${fusionBits.join(" · ")}</div>`
           : "";
         gateEl.innerHTML = `<div><span class="gate-badge grade-${escapeHtml(g.grade)}">质检 ${escapeHtml(g.grade)} 级 · ${g.passed ? "通过防过拟合验证 ✓" : "待加强稳健性"}</span> <span style="margin-left:6px;">Vault1 样本内 IC <b>${bt.is_rank_ic ?? "--"}</b> → Vault2 样本外 IC <b>${bt.oos_rank_ic ?? "--"}</b> → Vault3 留出终审 IC <b>${bt.holdout_rank_ic ?? "--"}</b> (超额 <b>${fmtPct(bt.holdout_excess_ann_return_pct)}</b>)</span>${reasonTxt}</div>
         <div class="muted">排列检验 p=<b>${bt.perm_p_value ?? "--"}</b> · 缩水夏普 DSR=<b>${bt.dsr_prob !== undefined ? `${(bt.dsr_prob * 100).toFixed(1)}%` : "--"}</b> (已按 ${bt.n_trials ?? 1} 次试错校正)</div>${fusionHtml}`;
@@ -2977,7 +3004,7 @@ async function runQuantScreen() {
     statusEl.textContent = `筛选回测失败: ${err.message}`;
   } finally {
     btn.disabled = false;
-    btn.textContent = "🏆 量化选股与回测";
+    btn.textContent = "量化选股与回测";
   }
 }
 
@@ -3166,7 +3193,7 @@ async function loadStorageStats() {
       }
     }
     if (s.parquet_exists) {
-      pill.textContent = `⚡ ${s.engine} · ${s.symbol_count} 标 · ${s.parquet_kb} KB (压缩 ${s.compression_ratio}x)${fundText}`;
+      pill.textContent = `${s.engine} · ${s.symbol_count} 标 · ${s.parquet_kb} KB (压缩 ${s.compression_ratio}x)${fundText}`;
     } else {
       pill.textContent = `📁 ${s.engine} · ${s.csv_count} CSV${fundText}`;
     }
@@ -3250,7 +3277,7 @@ async function syncFundamentals() {
     if (statusEl) statusEl.textContent = `基本面同步失败: ${err.message}`;
   } finally {
     btn.disabled = false;
-    btn.textContent = "📊 同步基本面";
+    btn.textContent = "同步基本面";
   }
 }
 
@@ -3378,7 +3405,7 @@ async function runConditionScreen() {
     if (!res.ok) throw new Error(data.detail || "多条件筛选失败");
     state.condLoaded = true;
     if (badge) {
-      badge.textContent = `⚡ ${data.engine} · ${data.elapsed_ms} ms · 扫描 ${data.scanned_count} 标命中 ${data.matched_count} 标`;
+      badge.textContent = `${data.engine} · ${data.elapsed_ms} ms · 扫描 ${data.scanned_count} 标命中 ${data.matched_count} 标`;
     }
     const items = data.items || [];
     tbody.innerHTML = items.length
@@ -3433,7 +3460,7 @@ async function runConditionScreen() {
   } finally {
     if (btn) {
       btn.disabled = false;
-      btn.textContent = "⚡ 极速筛选";
+      btn.textContent = "极速筛选";
     }
   }
 }
@@ -3531,7 +3558,7 @@ async function runRdEvolution() {
       } else if (ev.type === "rd_hypothesis") {
         appendLog(`💡 <b>[${escapeHtml(ev.name)}] ${escapeHtml(ev.title)}</b><br><span class="muted">${escapeHtml(ev.hypothesis)}</span>`);
       } else if (ev.type === "rd_code") {
-        appendLog(`<details><summary>📝 生成 Python 因子代码（点击展开）</summary><pre class="factor-code-pre">${escapeHtml(ev.code)}</pre></details>`);
+        appendLog(`<details><summary>生成 Python 因子代码（点击展开）</summary><pre class="factor-code-pre">${escapeHtml(ev.code)}</pre></details>`);
       } else if (ev.type === "rd_repair") {
         appendLog(`🛠️ 第 ${ev.attempt} 次自动修复中：${escapeHtml(ev.error)}`, "warn");
       } else if (ev.type === "rd_decision") {
@@ -3614,7 +3641,7 @@ async function runDailyEvolve() {
       } else if (ev.type === "rd_hypothesis") {
         appendLog(`💡 <b>[${escapeHtml(ev.name)}] ${escapeHtml(ev.title)}</b><br><span class="muted">${escapeHtml(ev.hypothesis)}</span>`);
       } else if (ev.type === "rd_code") {
-        appendLog(`<details><summary>📝 生成 Python 因子代码（点击展开）</summary><pre class="factor-code-pre">${escapeHtml(ev.code)}</pre></details>`);
+        appendLog(`<details><summary>生成 Python 因子代码（点击展开）</summary><pre class="factor-code-pre">${escapeHtml(ev.code)}</pre></details>`);
       } else if (ev.type === "rd_repair") {
         appendLog(`🛠️ 第 ${ev.attempt} 次自动修复中：${escapeHtml(ev.error)}`, "warn");
       } else if (ev.type === "rd_decision") {
@@ -3951,7 +3978,7 @@ function renderPaperAutoPlan(plan) {
     ? `<div class="muted" style="margin-top:6px;line-height:1.5;color:#cbd5e1;">ℹ️ ${noTradeReasons.map((r) => escapeHtml(r)).join("<br/>ℹ️ ")}</div>`
     : "";
   const holdHtml = holdDiags.length
-    ? `<details style="margin-top:6px;font-size:11px;color:#9aa4b4;"><summary style="cursor:pointer;color:var(--gold-bright);">📋 查看 ${holdDiags.length} 只持仓逐只保留诊断</summary><div style="margin-top:4px;display:flex;flex-direction:column;gap:3px;">${holdDiags
+    ? `<details style="margin-top:6px;font-size:11px;color:#9aa4b4;"><summary style="cursor:pointer;color:var(--gold-bright);">查看 ${holdDiags.length} 只持仓逐只保留诊断</summary><div style="margin-top:4px;display:flex;flex-direction:column;gap:3px;">${holdDiags
         .map(
           (h) =>
             `<div>• <b>${escapeHtml(h.name)}</b> (${escapeHtml(h.symbol)})：${escapeHtml(h.reason)}</div>`,
@@ -3963,7 +3990,7 @@ function renderPaperAutoPlan(plan) {
     ? `<div class="muted" style="margin-top:6px;color:#fbbf24;">🔒 T+1 冻结待执行：${skipped.map((x) => `${escapeHtml(x.name)}(${x.total_qty}股)`).join("、")}</div>`
     : "";
   const chaseHtml = antiChase.length
-    ? `<div class="muted" style="margin-top:4px;">🛡️ 情绪高潮防追高已过滤：${escapeHtml(antiChase.join("、"))}</div>`
+    ? `<div class="muted" style="margin-top:4px;">情绪高潮防追高已过滤：${escapeHtml(antiChase.join("、"))}</div>`
     : "";
 
   box.innerHTML = warnHtml + prereqHtml + headerHtml + sellHtml + buyHtml + reasonHtml + holdHtml + t1Html + chaseHtml;
@@ -4292,7 +4319,7 @@ async function runTechnicalRadar() {
     if (!res.ok) throw new Error(data.detail || "技术雷达扫描失败");
     state.radarLoaded = true;
     if (badge) {
-      badge.textContent = `⚡ ${data.engine} · ${data.elapsed_ms} ms · 扫描 ${data.scanned_count} 标 · 异动 ${data.anomaly_count} (高危 ${data.high_count})`;
+      badge.textContent = `${data.engine} · ${data.elapsed_ms} ms · 扫描 ${data.scanned_count} 标 · 异动 ${data.anomaly_count} (高危 ${data.high_count})`;
     }
     const items = data.items || [];
     listEl.innerHTML = items.length
@@ -4333,7 +4360,7 @@ async function runTechnicalRadar() {
   } finally {
     if (btn) {
       btn.disabled = false;
-      btn.textContent = "📡 扫描技术异动";
+      btn.textContent = "扫描技术异动";
     }
   }
 }
@@ -4471,7 +4498,7 @@ function renderSentimentDashboard(data) {
         yAxis: { scale: true, splitLine: { lineStyle: { color: "rgba(255,255,255,0.05)" } }, axisLabel: { color: "#8a92a0", fontSize: 10 } },
         series: [
           { name: "情绪温度", type: "line", smooth: true, data: hist.map((h) => h.sentiment_score), lineStyle: { width: 2.2, color: "#d8b36a" }, itemStyle: { color: "#f2d594" } },
-          { name: "量能5日比(x100)", type: "bar", data: hist.map((h) => Math.round((h.turnover_ma5_ratio || 1) * 100)), itemStyle: { color: "rgba(96,165,250,0.45)" } },
+          { name: "量能5日比(x100)", type: "bar", barMaxWidth: 26, data: hist.map((h) => Math.round((h.turnover_ma5_ratio || 1) * 100)), itemStyle: { color: "rgba(96,165,250,0.45)" } },
         ],
       },
       true,
@@ -4503,7 +4530,7 @@ async function refreshSentiment() {
     if (res.ok) renderSentimentDashboard(await res.json());
   } finally {
     btn.disabled = false;
-    btn.textContent = "🔄 采集今日盘后情绪";
+    btn.textContent = "采集今日盘后情绪";
   }
 }
 
@@ -4742,7 +4769,7 @@ function renderMetaOverview(data) {
   if (lessonsBox) {
     const lessons = data.recent_lessons || [];
     lessonsBox.innerHTML = lessons.length
-      ? `<div style="font-weight:700;color:var(--gold-bright);margin-bottom:4px;">📝 最近结算与失误归因总结（自动修正对应维度权重）</div>` +
+      ? `<div style="font-weight:700;color:var(--gold-bright);margin-bottom:4px;">最近结算与失误归因总结（自动修正对应维度权重）</div>` +
         lessons
           .slice(0, 5)
           .map(
@@ -4929,7 +4956,7 @@ async function autoFetchEvents() {
     await showNoticeModal(`AI 自动搜集失败: ${err.message}`, { title: "搜集异常", type: "err" });
   } finally {
     btn.disabled = false;
-    btn.textContent = "🤖 AI 自动全网搜集政策/小作文";
+    btn.textContent = "AI 自动全网搜集政策/小作文";
   }
 }
 
@@ -4946,6 +4973,7 @@ function switchTab(tabId) {
     renderDashboard();
   }
   if (tabId === "workbench") {
+    revealCurrentChip();
     requestAnimationFrame(() => {
       state.chart?.resize();
       if (state.histBars.length) renderChart();
@@ -5593,7 +5621,7 @@ function renderBentoWidgetHtml(wid) {
       : `<option value="${escapeHtml(activeSym)}">${escapeHtml(focus.name || activeSym)}</option>`;
 
     return {
-      title: `📈 自选 30 日趋势 · ${escapeHtml(focus.name || activeSym)}`,
+      title: `自选 30 日趋势 · ${escapeHtml(focus.name || activeSym)}`,
       body: `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;">
           <label style="display:inline-flex;align-items:center;gap:5px;color:var(--muted);">选择自选
             <select id="dash-focus-select" class="bento-select">${optsHtml}</select>
@@ -5609,13 +5637,13 @@ function renderBentoWidgetHtml(wid) {
   if (wid === "w-chart-sentiment") {
     const lat = state.sentimentData?.latest || {};
     return {
-      title: `🌡️ 情绪温度与量能趋势 (${escapeHtml(lat.trade_date || "--")})`,
+      title: `情绪温度与量能趋势 (${escapeHtml(lat.trade_date || "--")})`,
       body: `<div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
           <span class="badge-pill badge-candidate">${escapeHtml(lat.cycle_stage || "待采集")}</span>
           <span>温度 <b style="color:var(--gold-bright);">${lat.sentiment_score ?? "--"}°</b> · 5日量比 <b>${lat.turnover_ma5_ratio ?? 1.0}x</b></span>
         </div>
         <div id="dash-chart-sentiment" class="bento-chart-box"></div>`,
-      foot: `<button class="btn btn-amber btn-xs" data-dash-act="refresh-sent" type="button">🔄 刷新今日情绪</button>
+      foot: `<button class="btn btn-amber btn-xs" data-dash-act="refresh-sent" type="button">刷新今日情绪</button>
         <button class="btn btn-secondary btn-xs" data-dash-act="go-tab" data-tab="alpha" type="button">情绪梯队明细 →</button>`,
     };
   }
@@ -5625,7 +5653,7 @@ function renderBentoWidgetHtml(wid) {
     const sum = snap.summary || {};
     const eq = Number(sum.total_equity || 0).toLocaleString("zh-CN", { maximumFractionDigits: 0 });
     return {
-      title: "💰 模拟盘资产净值趋势",
+      title: "模拟盘资产净值趋势",
       body: `<div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
           <span>总净值 <b>¥${eq}</b></span>
           <span>累计收益 <b class="${(sum.total_return_pct || 0) >= 0 ? "up" : "down"}">${fmtPct(sum.total_return_pct)}</b></span>
@@ -5639,7 +5667,7 @@ function renderBentoWidgetHtml(wid) {
   if (wid === "w-chart-meta") {
     const w = state.metaOverview?.latest_weights || {};
     return {
-      title: "🧠 5 维权重在线演变曲线",
+      title: "5 维权重在线演变曲线",
       body: `<div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
           <span class="muted">已演化样本 ${w.settled_samples ?? 0} 笔</span>
           <span>胜率 <b style="color:var(--gold-bright);">${w.cumulative_hit_rate ?? "--"}%</b></span>
@@ -5664,7 +5692,7 @@ function renderBentoWidgetHtml(wid) {
           .join("")
       : `<div class="muted">暂无自选标的，可在右上角搜索并加入自选。</div>`;
     return {
-      title: `⭐ 我的自选速览 (${list.length})`,
+      title: `我的自选速览 (${list.length})`,
       body: `<div class="bento-list">${rowsHtml}</div>`,
       foot: `<span class="muted">当前聚焦：${escapeHtml(state.name || state.canonicalKey)}</span>
         <button class="btn btn-primary btn-xs" data-dash-act="go-tab" data-tab="workbench" type="button">进入工作台 →</button>`,
@@ -5682,14 +5710,14 @@ function renderBentoWidgetHtml(wid) {
           .join("")
       : `<span class="muted">点击右侧采集当日盘后情绪梯队</span>`;
     return {
-      title: `🔥 今日情绪周期与资金 (${escapeHtml(lat.trade_date || "--")})`,
+      title: `今日情绪周期与资金 (${escapeHtml(lat.trade_date || "--")})`,
       body: `<div class="bento-kpi-row">
           <div class="bento-kpi-box"><div class="k">周期阶段 / 温度</div><div class="v" style="color:var(--gold-bright);">${escapeHtml(lat.cycle_stage || "待采集")} · ${lat.sentiment_score ?? "--"}°</div></div>
           <div class="bento-kpi-box"><div class="k">涨跌停 / 连板高标</div><div class="v">${lat.limit_up_count ?? 0}/${lat.limit_down_count ?? 0} · ${lat.max_lbc ?? 0}板</div></div>
           <div class="bento-kpi-box"><div class="k">炸板率 / 5日量比</div><div class="v">${lat.broken_rate_pct ?? 0}% · ${lat.turnover_ma5_ratio ?? 1.0}x</div></div>
         </div>
         <div class="sector-wrap">${secHtml}</div>`,
-      foot: `<button class="btn btn-amber btn-xs" data-dash-act="refresh-sent" type="button">🔄 采集今日情绪</button>
+      foot: `<button class="btn btn-amber btn-xs" data-dash-act="refresh-sent" type="button">采集今日情绪</button>
         <button class="btn btn-secondary btn-xs" data-dash-act="go-tab" data-tab="alpha" type="button">完整梯队 →</button>`,
     };
   }
@@ -5715,7 +5743,7 @@ function renderBentoWidgetHtml(wid) {
       })
       .join("");
     return {
-      title: "🧠 专属 5 维自进化权重",
+      title: "专属 5 维自进化权重",
       body: `${barsHtml}
         <div class="muted">累计演化 ${w.settled_samples ?? 0} 笔 · 胜率 ${w.cumulative_hit_rate ?? "--"}% · 偏差校准 ${w.bias_correction ?? 0}% · 传闻可信 ${w.rumor_reliability ?? 0.85}</div>`,
       foot: `<span class="muted">政策事件 ${(ov.events || []).length} 条 · 预测 ${(ov.forecasts || []).length} 笔</span>
@@ -5740,7 +5768,7 @@ function renderBentoWidgetHtml(wid) {
           .join("")
       : `<div class="muted">当前模拟盘空仓，可在工作台或模拟盘页下单。</div>`;
     return {
-      title: `💼 A 股 T+1 模拟盘总览 (${escapeHtml(acc.name || "主账户")})`,
+      title: `A 股 T+1 模拟盘总览 (${escapeHtml(acc.name || "主账户")})`,
       body: `<div class="bento-kpi-row">
           <div class="bento-kpi-box"><div class="k">总资产</div><div class="v">¥${Number(sum.total_equity || 0).toLocaleString("zh-CN", { maximumFractionDigits: 0 })}</div></div>
           <div class="bento-kpi-box"><div class="k">累计收益</div><div class="v ${(sum.total_return_pct || 0) >= 0 ? "up" : "down"}">${fmtPct(sum.total_return_pct)}</div></div>
@@ -5766,9 +5794,9 @@ function renderBentoWidgetHtml(wid) {
           .join("")
       : `<div class="muted">尚未执行今日多因子选股打分，点击下方按钮立刻生成 Top 10。</div>`;
     return {
-      title: `🏆 多因子精选 Top 榜 (${picks.length})`,
+      title: `多因子精选 Top 榜 (${picks.length})`,
       body: `<div class="bento-list">${rowsHtml}</div>`,
-      foot: `<button class="btn btn-amber btn-xs" data-dash-act="run-quant" type="button">🏆 立即跑多因子精选</button>
+      foot: `<button class="btn btn-amber btn-xs" data-dash-act="run-quant" type="button">立即跑多因子精选</button>
         <button class="btn btn-secondary btn-xs" data-dash-act="go-tab" data-tab="quant" type="button">选股与 RD-Agent →</button>`,
     };
   }
@@ -5789,7 +5817,7 @@ function renderBentoWidgetHtml(wid) {
         .join("")
     : `<div class="muted">暂无监控预警触发（当前启用规则 ${rules.filter((r) => r.enabled).length}/${rules.length} 条）。</div>`;
   return {
-    title: "🎯 预测复盘与监控预警",
+    title: "预测复盘与监控预警",
     body: `<div class="bento-kpi-row">
         <div class="bento-kpi-box"><div class="k">已结 / 待结</div><div class="v">${rev.settled_count ?? 0} / ${rev.pending_count ?? 0}</div></div>
         <div class="bento-kpi-box"><div class="k">复盘胜率</div><div class="v" style="color:var(--gold-bright);">${rev.win_rate_pct ?? "--"}%</div></div>
@@ -5798,13 +5826,14 @@ function renderBentoWidgetHtml(wid) {
       <div class="bento-list">${alertHtml}</div>`,
     foot: `<div style="display:flex;gap:6px;">
         <button class="btn btn-amber btn-xs" data-dash-act="settle-review" type="button">⚖️ 结算到期预测</button>
-        <button class="btn btn-secondary btn-xs" data-dash-act="scan-monitor" type="button">🔔 扫描预警</button>
+        <button class="btn btn-secondary btn-xs" data-dash-act="scan-monitor" type="button">扫描预警</button>
       </div>
       <button class="btn btn-secondary btn-xs" data-dash-act="go-tab" data-tab="review" type="button">错题本与台账 →</button>`,
   };
 }
 
 function renderDashboardCharts() {
+  if (!$("tab-dashboard")?.classList.contains("active")) return;
   if (!window.echarts) return;
 
   // 1. Focus symbol 30d close + MA5/MA20
@@ -5821,7 +5850,8 @@ function renderDashboardCharts() {
     const dec = focus.display_index && state.showIndexScale ? 2 : rawDec;
     const ch = window.echarts.init(focusEl);
     state.dashCharts.focus = ch;
-    if (bars.length) {
+    if (bars.length < 1) emptyChart(ch, "尚无可用行情");
+    else {
       const ma5 = calcMA(bars, 5);
       const ma20 = calcMA(bars, 20);
       const closes = bars.map((b) => Number((b.close * scale).toFixed(dec)));
@@ -5862,7 +5892,8 @@ function renderDashboardCharts() {
     const hist = state.sentimentData?.history || [];
     const ch = window.echarts.init(sentEl);
     state.dashCharts.sentiment = ch;
-    if (hist.length) {
+    if (hist.length < 1) emptyChart(ch, "采集市场情绪后显示趋势");
+    else {
       ch.setOption({
         backgroundColor: "transparent",
         animation: false,
@@ -5872,7 +5903,7 @@ function renderDashboardCharts() {
         yAxis: { scale: true, splitLine: { lineStyle: { color: "rgba(255,255,255,0.05)" } }, axisLabel: { color: "#8a92a0", fontSize: 10 } },
         series: [
           { name: "情绪温度", type: "line", smooth: true, data: hist.map((h) => h.sentiment_score), lineStyle: { width: 2.2, color: "#fb7185" }, itemStyle: { color: "#fda4af" } },
-          { name: "量能5日比(x100)", type: "bar", data: hist.map((h) => Math.round((h.turnover_ma5_ratio || 1) * 100)), itemStyle: { color: "rgba(96,165,250,0.42)" } },
+          { name: "量能5日比(x100)", type: "bar", barMaxWidth: 26, data: hist.map((h) => Math.round((h.turnover_ma5_ratio || 1) * 100)), itemStyle: { color: "rgba(96,165,250,0.42)" } },
         ],
       });
     }
@@ -5884,7 +5915,8 @@ function renderDashboardCharts() {
     const navHist = state.paperSnapshot?.nav_history || [];
     const ch = window.echarts.init(navEl);
     state.dashCharts.nav = ch;
-    if (navHist.length) {
+    if (navHist.length < 2) emptyChart(ch, "积累两日净值后显示趋势");
+    else {
       ch.setOption({
         backgroundColor: "transparent",
         animation: false,
@@ -5918,7 +5950,8 @@ function renderDashboardCharts() {
     const wHist = state.metaOverview?.weight_history || [];
     const ch = window.echarts.init(metaEl);
     state.dashCharts.meta = ch;
-    if (wHist.length) {
+    if (wHist.length < 2) emptyChart(ch, "记录两次权重后显示演变曲线");
+    else {
       ch.setOption({
         backgroundColor: "transparent",
         animation: false,
@@ -5938,6 +5971,12 @@ function renderDashboardCharts() {
     }
   }
 }
+
+const DASH_ICONS = {
+  "w-chart-focus": "line", "w-chart-sentiment": "sentiment", "w-chart-nav": "paper",
+  "w-chart-meta": "alpha", "w-watchlist": "watchlist", "w-sentiment": "sentiment",
+  "w-meta": "factors", "w-paper": "paper", "w-picks": "quant", "w-review": "review"
+};
 
 function renderDashboard() {
   const grid = $("bento-grid");
@@ -5962,7 +6001,7 @@ function renderDashboard() {
       const card = renderBentoWidgetHtml(wid);
       return `<article class="bento-card" data-wid="${wid}" draggable="true">
         <div class="bento-head">
-          <div class="bento-title">${card.title}</div>
+          <div class="bento-title">${Atlas.icon(DASH_ICONS[wid] || "line")}${card.title}</div>
           <span class="bento-drag-handle" title="按住拖拽调整卡片顺序">⠿</span>
         </div>
         <div class="bento-body">${card.body}</div>
@@ -5995,7 +6034,7 @@ async function refreshDashboardAll() {
   } finally {
     if (btn) {
       btn.disabled = false;
-      btn.textContent = "🔄 刷新全部卡片";
+      btn.textContent = "刷新全部卡片";
     }
   }
 }
