@@ -614,8 +614,10 @@ def _row_to_dict(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     ld_st = int(d.get("limit_down_st") or 0)
     d["limit_up_st"] = lu_st
     d["limit_down_st"] = ld_st
-    d["limit_up_all"] = lu + lu_st
-    d["limit_down_all"] = ld + ld_st
+    d["limit_up_nonst"] = max(0, lu - lu_st)
+    d["limit_down_nonst"] = max(0, ld - ld_st)
+    d["limit_up_all"] = lu
+    d["limit_down_all"] = ld
     return d
 
 
@@ -797,53 +799,80 @@ def fetch_and_save_daily_sentiment(
         if tv_snap.get("source"):
             sources.append(str(tv_snap["source"]))
 
-    # Reconcile All-A (non-ST + ST) limit-up & limit-down counts cleanly
-    lu_nonst: int | None = int(len(zt_df)) if isinstance(zt_df, pd.DataFrame) else None
-    ld_nonst: int | None = int(len(dt_df)) if isinstance(dt_df, pd.DataFrame) else None
-    lu_st: int | None = None
-    ld_st: int | None = None
+    # Reconcile All-A (non-ST + ST) limit-up & limit-down via exact 6-digit code set union across sources.
+    # This eliminates single-source blind spots (e.g. EastMoney omitting ST/002197/603119, TradingView missing new IPO 603448).
+    def _extract_df_codes(df_obj: pd.DataFrame | None) -> set[str]:
+        if not isinstance(df_obj, pd.DataFrame) or df_obj.empty or "代码" not in df_obj.columns:
+            return set()
+        return {str(c).strip().zfill(6) for c in df_obj["代码"].dropna().tolist() if str(c).strip()}
+
+    lu_nonst_codes: set[str] = _extract_df_codes(zt_df)
+    ld_nonst_codes: set[str] = _extract_df_codes(dt_df)
+    lu_st_codes: set[str] = set()
+    ld_st_codes: set[str] = set()
+
+    has_lu_ns_src = isinstance(zt_df, pd.DataFrame)
+    has_ld_ns_src = isinstance(dt_df, pd.DataFrame)
+    lu_nonst_fallback: int | None = None
+    ld_nonst_fallback: int | None = None
+    lu_st_fallback: int | None = None
+    ld_st_fallback: int | None = None
 
     if spot_limits is not None:
-        if lu_nonst is None:
-            lu_nonst = spot_limits["lu_nonst"]
-        if ld_nonst is None:
-            ld_nonst = spot_limits["ld_nonst"]
-        lu_st = spot_limits["lu_st"]
-        ld_st = spot_limits["ld_st"]
+        lu_nonst_fallback = max(lu_nonst_fallback or 0, int(spot_limits["lu_nonst"]))
+        ld_nonst_fallback = max(ld_nonst_fallback or 0, int(spot_limits["ld_nonst"]))
+        lu_st_fallback = max(lu_st_fallback or 0, int(spot_limits["lu_st"]))
+        ld_st_fallback = max(ld_st_fallback or 0, int(spot_limits["ld_st"]))
     if isinstance(em_direct, dict) and em_direct.get("has_limits"):
-        if lu_nonst is None:
-            lu_nonst = int(em_direct["lu_nonst"])
-        if ld_nonst is None:
-            ld_nonst = int(em_direct["ld_nonst"])
-        if lu_st is None:
-            lu_st = int(em_direct["lu_st"])
-        if ld_st is None:
-            ld_st = int(em_direct["ld_st"])
+        lu_nonst_fallback = max(lu_nonst_fallback or 0, int(em_direct["lu_nonst"]))
+        ld_nonst_fallback = max(ld_nonst_fallback or 0, int(em_direct["ld_nonst"]))
+        lu_st_fallback = max(lu_st_fallback or 0, int(em_direct["lu_st"]))
+        ld_st_fallback = max(ld_st_fallback or 0, int(em_direct["ld_st"]))
         sources.append("东财全A涨跌停扫描(含ST)")
     if isinstance(sina_direct, dict) and sina_direct.get("has_limits"):
-        if lu_nonst is None:
-            lu_nonst = int(sina_direct["lu_nonst"])
-        if ld_nonst is None:
-            ld_nonst = int(sina_direct["ld_nonst"])
-        if lu_st is None:
-            lu_st = int(sina_direct["lu_st"])
-        if ld_st is None:
-            ld_st = int(sina_direct["ld_st"])
+        lu_nonst_fallback = max(lu_nonst_fallback or 0, int(sina_direct["lu_nonst"]))
+        ld_nonst_fallback = max(ld_nonst_fallback or 0, int(sina_direct["ld_nonst"]))
+        lu_st_fallback = max(lu_st_fallback or 0, int(sina_direct["lu_st"]))
+        ld_st_fallback = max(ld_st_fallback or 0, int(sina_direct["ld_st"]))
         sources.append("新浪全A涨跌停扫描(含ST)")
     if tv_same_day:
-        if "limit_up_nonst" in tv_snap and lu_nonst is None:
-            lu_nonst = int(tv_snap["limit_up_nonst"])
-        if "limit_down_nonst" in tv_snap and ld_nonst is None:
-            ld_nonst = int(tv_snap["limit_down_nonst"])
-        if lu_st is None and "limit_up_st" in tv_snap:
-            lu_st = int(tv_snap["limit_up_st"])
-        if ld_st is None and "limit_down_st" in tv_snap:
-            ld_st = int(tv_snap["limit_down_st"])
+        tv_lu_ns_c = tv_snap.get("limit_up_nonst_codes") or []
+        tv_ld_ns_c = tv_snap.get("limit_down_nonst_codes") or []
+        tv_lu_st_c = tv_snap.get("limit_up_st_codes") or []
+        tv_ld_st_c = tv_snap.get("limit_down_st_codes") or []
+        if tv_lu_ns_c or "limit_up_nonst" in tv_snap:
+            lu_nonst_codes.update(str(c).strip().zfill(6) for c in tv_lu_ns_c)
+            has_lu_ns_src = True
+            lu_nonst_fallback = max(lu_nonst_fallback or 0, int(tv_snap.get("limit_up_nonst") or 0))
+        if tv_ld_ns_c or "limit_down_nonst" in tv_snap:
+            ld_nonst_codes.update(str(c).strip().zfill(6) for c in tv_ld_ns_c)
+            has_ld_ns_src = True
+            ld_nonst_fallback = max(ld_nonst_fallback or 0, int(tv_snap.get("limit_down_nonst") or 0))
+        if tv_lu_st_c or "limit_up_st" in tv_snap:
+            lu_st_codes.update(str(c).strip().zfill(6) for c in tv_lu_st_c)
+            lu_st_fallback = max(lu_st_fallback or 0, int(tv_snap.get("limit_up_st") or 0))
+        if tv_ld_st_c or "limit_down_st" in tv_snap:
+            ld_st_codes.update(str(c).strip().zfill(6) for c in tv_ld_st_c)
+            ld_st_fallback = max(ld_st_fallback or 0, int(tv_snap.get("limit_down_st") or 0))
         if ("limit_up_st" in tv_snap or "limit_down_st" in tv_snap) and "TradingView全A涨跌停(含ST)" not in sources:
             sources.append("TradingView全A涨跌停(含ST)")
 
-    # Mainstream A-share sentiment standard: limit_up_count / limit_down_count track non-ST (matching EastMoney/THS),
-    # while limit_up_st / limit_down_st are stored alongside so both non-ST and All-A(incl. ST) are visible.
+    # Remove any ST code from non-ST set in case of overlap
+    lu_nonst_codes -= lu_st_codes
+    ld_nonst_codes -= ld_st_codes
+
+    lu_nonst: int | None = len(lu_nonst_codes) if has_lu_ns_src else lu_nonst_fallback
+    ld_nonst: int | None = len(ld_nonst_codes) if has_ld_ns_src else ld_nonst_fallback
+    if lu_nonst is not None and lu_nonst_fallback is not None and not lu_nonst_codes:
+        lu_nonst = max(lu_nonst, lu_nonst_fallback)
+    if ld_nonst is not None and ld_nonst_fallback is not None and not ld_nonst_codes:
+        ld_nonst = max(ld_nonst, ld_nonst_fallback)
+
+    lu_st: int | None = len(lu_st_codes) if lu_st_codes else lu_st_fallback
+    ld_st: int | None = len(ld_st_codes) if ld_st_codes else ld_st_fallback
+
+    # Headline limit_up_count / limit_down_count = All-A incl. ST (matches mainstream apps e.g. 52/16),
+    # while limit_up_st / limit_down_st store the exact ST breakdown alongside.
     limit_up_count = 0
     limit_down_count = 0
     limit_up_st_val = int(lu_st) if lu_st is not None else 0
@@ -851,20 +880,20 @@ def fetch_and_save_daily_sentiment(
     has_fresh_lu = False
     has_fresh_ld = False
     if lu_nonst is not None:
-        limit_up_count = int(lu_nonst)
+        limit_up_count = int(lu_nonst) + limit_up_st_val
         has_fresh_lu = True
-    elif tv_same_day and int(tv_snap.get("limit_up_nonst") or 0) > 0:
-        limit_up_count = int(tv_snap["limit_up_nonst"])
+    elif tv_same_day and int(tv_snap.get("limit_up_count") or 0) > 0:
+        limit_up_count = int(tv_snap["limit_up_count"])
         has_fresh_lu = True
 
     if ld_nonst is not None:
-        limit_down_count = int(ld_nonst)
+        limit_down_count = int(ld_nonst) + limit_down_st_val
         has_fresh_ld = True
-    elif tv_same_day and "limit_down_nonst" in tv_snap:
-        limit_down_count = int(tv_snap["limit_down_nonst"])
+    elif tv_same_day and int(tv_snap.get("limit_down_count") or 0) > 0:
+        limit_down_count = int(tv_snap["limit_down_count"])
         has_fresh_ld = True
 
-    lu_broken_base = limit_up_count
+    lu_broken_base = int(lu_nonst) if lu_nonst is not None else max(0, limit_up_count - limit_up_st_val)
     total_touched = lu_broken_base + broken_count
     broken_rate_pct = round((broken_count / total_touched) * 100.0, 2) if total_touched > 0 else 0.0
 
@@ -961,11 +990,11 @@ def fetch_and_save_daily_sentiment(
     # Fallback estimate only if limit-up pool was unreachable AND no prior record existed for target_date
     note_parts: list[str] = []
     if has_fresh_lu and has_fresh_ld:
-        all_lu = limit_up_count + limit_up_st_val
-        all_ld = limit_down_count + limit_down_st_val
+        ns_lu = max(0, limit_up_count - limit_up_st_val)
+        ns_ld = max(0, limit_down_count - limit_down_st_val)
         note_parts.append(
-            f"非ST主口径：涨停 {limit_up_count}家 / 跌停 {limit_down_count}家"
-            f"（另 ST涨停 {limit_up_st_val} · ST跌停 {limit_down_st_val}，含ST全A共 {all_lu}/{all_ld}）"
+            f"全A含ST精确并集：涨停 {limit_up_count}家(非ST {ns_lu} / ST {limit_up_st_val}) · "
+            f"跌停 {limit_down_count}家(非ST {ns_ld} / ST {limit_down_st_val})"
         )
     if preserved_parts:
         note_parts.append(f"部分超时接口（{'/'.join(preserved_parts)}）已沿用当日有效缓存")
@@ -981,9 +1010,11 @@ def fetch_and_save_daily_sentiment(
         max_lbc = 4 if avg_idx_chg > 0.8 else 3
         note = "部分东财连板接口受网络模式影响未返回明细，已自动采用指数成交额+行业ETF宽度代理评估情绪"
 
+    # Down-weight delisting-risk ST limit-downs when scoring broad market temperature so a broad rally isn't misread as panic
+    eff_ld_for_score = max(0, limit_down_count - limit_down_st_val) + int(round(limit_down_st_val * 0.35))
     sentiment_score, cycle_stage, capital_flow_score, sentiment_norm_score = _classify_sentiment_cycle(
         limit_up_count=limit_up_count,
-        limit_down_count=limit_down_count,
+        limit_down_count=eff_ld_for_score,
         broken_rate_pct=broken_rate_pct,
         max_lbc=max_lbc,
         advance_ratio_pct=advance_ratio_pct,

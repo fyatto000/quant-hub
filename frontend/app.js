@@ -4406,10 +4406,10 @@ function renderSentimentDashboard(data) {
     const ld = lat.limit_down_count ?? 0;
     const luSt = lat.limit_up_st ?? 0;
     const ldSt = lat.limit_down_st ?? 0;
-    const allLu = lat.limit_up_all ?? (lu + luSt);
-    const allLd = lat.limit_down_all ?? (ld + ldSt);
+    const nsLu = lat.limit_up_nonst ?? Math.max(0, lu - luSt);
+    const nsLd = lat.limit_down_nonst ?? Math.max(0, ld - ldSt);
     const stSub = (luSt > 0 || ldSt > 0)
-      ? `<div class="muted" style="font-size:11px;font-weight:400;margin-top:2px;">含ST ${allLu}/${allLd} (ST涨${luSt}·跌${ldSt})</div>`
+      ? `<div class="muted" style="font-size:11px;font-weight:400;margin-top:2px;">非ST ${nsLu}/${nsLd} · ST ${luSt}/${ldSt}</div>`
       : "";
     $("s-zt-dt").innerHTML = `<span class="up">${lu}</span> / <span class="down">${ld}</span>${stSub}`;
   }

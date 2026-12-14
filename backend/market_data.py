@@ -1908,10 +1908,10 @@ def _fetch_tradingview_market_turnover(
     sz_sums = [0.0, 0.0, 0.0]
     adv_0 = 0
     dec_0 = 0
-    lu_nonst = 0
-    lu_st = 0
-    ld_nonst = 0
-    ld_st = 0
+    lu_nonst_codes: list[str] = []
+    lu_st_codes: list[str] = []
+    ld_nonst_codes: list[str] = []
+    ld_st_codes: list[str] = []
     for item in rows:
         d = item.get("d") or []
         if len(d) < 5:
@@ -1958,14 +1958,19 @@ def _fetch_tradingview_market_turnover(
                 hit_dn = fchg <= -thr
             if hit_up:
                 if is_st:
-                    lu_st += 1
+                    lu_st_codes.append(code)
                 else:
-                    lu_nonst += 1
+                    lu_nonst_codes.append(code)
             elif hit_dn:
                 if is_st:
-                    ld_st += 1
+                    ld_st_codes.append(code)
                 else:
-                    ld_nonst += 1
+                    ld_nonst_codes.append(code)
+
+    lu_nonst = len(lu_nonst_codes)
+    lu_st = len(lu_st_codes)
+    ld_nonst = len(ld_nonst_codes)
+    ld_st = len(ld_st_codes)
 
     out: dict[str, dict[str, Any]] = {}
     for k, dt_str in enumerate(lag_dates[:3]):
@@ -1982,6 +1987,10 @@ def _fetch_tradingview_market_turnover(
                 "limit_up_st": lu_st if k == 0 else 0,
                 "limit_down_nonst": ld_nonst if k == 0 else 0,
                 "limit_down_st": ld_st if k == 0 else 0,
+                "limit_up_nonst_codes": lu_nonst_codes if k == 0 else [],
+                "limit_up_st_codes": lu_st_codes if k == 0 else [],
+                "limit_down_nonst_codes": ld_nonst_codes if k == 0 else [],
+                "limit_down_st_codes": ld_st_codes if k == 0 else [],
                 "source": "TradingView全A汇总",
             }
     return out
@@ -2229,6 +2238,16 @@ def get_market_turnover_map(
                         combined[opt_k] = int(t_rec[opt_k])
                     elif opt_k in ex_rec:
                         combined[opt_k] = int(ex_rec[opt_k])
+                for code_k in (
+                    "limit_up_nonst_codes",
+                    "limit_up_st_codes",
+                    "limit_down_nonst_codes",
+                    "limit_down_st_codes",
+                ):
+                    if code_k in t_rec:
+                        combined[code_k] = list(t_rec[code_k])
+                    elif code_k in ex_rec:
+                        combined[code_k] = list(ex_rec[code_k])
                 fetched[dt_str] = combined
 
             if fetched:
