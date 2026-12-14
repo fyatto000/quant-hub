@@ -1,5 +1,6 @@
 (() => {
   const PREFS_KEY = "quant_hub_ui_prefs_v1";
+  const DEFAULT_NEBULA_ZOOM = 0.85;
   const HUB_ACCENTS = {
     watchlist: "#ffd38a",
     sentiment: "#fb7185",
@@ -24,9 +25,10 @@
     alphaSub: "weights",
     workbenchSub: "focus",
     orientation: "horizontal", // horizontal | vertical
-    zoom: 1.0,
+    zoom: DEFAULT_NEBULA_ZOOM,
     tx: 0,
     ty: 0,
+    userTransformed: false,
     panning: false,
     panStartX: 0,
     panStartY: 0,
@@ -116,17 +118,50 @@
     if (lbl) lbl.textContent = `${Math.round(uiState.zoom * 100)}%`;
   }
 
+  function getDefaultZoom() {
+    return window.innerWidth <= 900 ? 1.0 : DEFAULT_NEBULA_ZOOM;
+  }
+
+  function applyDefaultViewport() {
+    const vp = el("nebula-viewport");
+    const z = getDefaultZoom();
+    uiState.zoom = z;
+    if (vp && z !== 1.0 && vp.clientWidth > 0 && vp.clientHeight > 0) {
+      uiState.tx = Math.round((vp.clientWidth * (1 - z)) / 2);
+      uiState.ty = Math.round((vp.clientHeight * (1 - z)) / 2);
+    } else {
+      uiState.tx = 0;
+      uiState.ty = 0;
+    }
+    applyStageTransform();
+  }
+
+  function setZoomCentered(nextZoom) {
+    const vp = el("nebula-viewport");
+    const oldZ = uiState.zoom || 1;
+    const clamped = Math.min(1.45, Math.max(0.65, Number(nextZoom.toFixed(2))));
+    if (vp && window.innerWidth > 900 && vp.clientWidth > 0 && vp.clientHeight > 0) {
+      const cx = vp.clientWidth / 2;
+      const cy = vp.clientHeight / 2;
+      const ratio = clamped / oldZ;
+      uiState.tx = Math.round(cx - (cx - uiState.tx) * ratio);
+      uiState.ty = Math.round(cy - (cy - uiState.ty) * ratio);
+    }
+    uiState.zoom = clamped;
+    uiState.userTransformed = true;
+    applyStageTransform();
+    scheduleDraw();
+  }
+
   function resetViewport() {
-    uiState.zoom = 1.0;
-    uiState.tx = 0;
-    uiState.ty = 0;
+    uiState.userTransformed = false;
     document.querySelectorAll(".nebula-hub-node, .nebula-node-card, .nebula-detail-card").forEach((n) => {
       n.dataset.dx = "0";
       n.dataset.dy = "0";
       n.style.transform = "";
       n.style.translate = "";
     });
-    applyStageTransform();
+    applyDefaultViewport();
     scheduleDraw();
   }
 
@@ -945,6 +980,7 @@
       if (uiState.panning) {
         uiState.tx = uiState.panOrigX + (e.clientX - uiState.panStartX);
         uiState.ty = uiState.panOrigY + (e.clientY - uiState.panStartY);
+        uiState.userTransformed = true;
         applyStageTransform();
       }
     });
@@ -968,22 +1004,16 @@
         if (window.innerWidth <= 900 || e.target.closest(".nebula-col, .nebula-hub-col") || uiState.orientation === "vertical") return; // allow scrolling inside tall lists
         e.preventDefault();
         const delta = e.deltaY < 0 ? 0.08 : -0.08;
-        uiState.zoom = Math.min(1.45, Math.max(0.65, Number((uiState.zoom + delta).toFixed(2))));
-        applyStageTransform();
-        scheduleDraw();
+        setZoomCentered(uiState.zoom + delta);
       },
       { passive: false },
     );
 
     el("btn-zoom-in")?.addEventListener("click", () => {
-      uiState.zoom = Math.min(1.45, Number((uiState.zoom + 0.1).toFixed(2)));
-      applyStageTransform();
-      scheduleDraw();
+      setZoomCentered(uiState.zoom + 0.1);
     });
     el("btn-zoom-out")?.addEventListener("click", () => {
-      uiState.zoom = Math.max(0.65, Number((uiState.zoom - 0.1).toFixed(2)));
-      applyStageTransform();
-      scheduleDraw();
+      setZoomCentered(uiState.zoom - 0.1);
     });
     el("btn-nebula-reset")?.addEventListener("click", resetViewport);
     el("nebula-style-quick")?.addEventListener("change", (e) => {
@@ -1231,8 +1261,16 @@
     });
     bindNebulaCanvasInteractions();
     bindOverlays();
+    applyDefaultViewport();
+    window.addEventListener("resize", () => {
+      if (!uiState.userTransformed) applyDefaultViewport();
+    });
     refresh();
-    requestAnimationFrame(animateFlowDots);
+    requestAnimationFrame(() => {
+      if (!uiState.userTransformed) applyDefaultViewport();
+      scheduleDraw();
+      animateFlowDots();
+    });
   }
 
   window.nebulaUI = { init, refresh, scheduleDraw, updateQuote };
