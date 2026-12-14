@@ -883,7 +883,7 @@ function renderChart({ preserveZoom = false } = {}) {
       tooltip: {
         trigger: "axis",
         axisPointer: { type: "cross" },
-        backgroundColor: "rgba(14, 16, 21, 0.94)",
+        backgroundColor: "rgba(15, 14, 13, 0.94)",
         borderColor: "rgba(216, 179, 106, 0.45)",
         textStyle: { color: "#edf0f5", fontSize: 12 },
         formatter: (params) => buildKlineTooltip(params, hist, pred, decimals, "Kronos 预测", scale, rawDecimals),
@@ -1752,7 +1752,7 @@ function renderTaChart(extracted, snapshot = state.taSnapshot) {
           markLine: { symbol: "none", silent: true, data: levelLines },
           markArea: {
             silent: true,
-            itemStyle: { color: "rgba(139, 92, 246, 0.08)" },
+            itemStyle: { color: "rgba(246, 203, 133, 0.08)" },
             data: [[{ xAxis: pred[0].date }, { xAxis: pred[pred.length - 1].date }]],
           },
         },
@@ -2341,9 +2341,9 @@ function engineBadgeHtml(sourceEngine, engineFamily) {
     return `<span title="${titleAttr}" style="display:inline-block;padding:1px 6px;border-radius:999px;font-size:11px;background:rgba(216,179,106,0.18);color:#f2d594;border:1px solid rgba(216,179,106,0.45);">AI研判</span>`;
   }
   if (fam === "kronos") {
-    return `<span title="${titleAttr}" style="display:inline-block;padding:1px 6px;border-radius:999px;font-size:11px;background:rgba(96,165,250,0.16);color:#93c5fd;border:1px solid rgba(96,165,250,0.38);">Kronos</span>`;
+    return `<span title="${titleAttr}" style="display:inline-block;padding:1px 6px;border-radius:999px;font-size:11px;background:rgba(250, 207, 135,0.16);color:#ffe4a1;border:1px solid rgba(250, 207, 135,0.38);">Kronos</span>`;
   }
-  return `<span title="${titleAttr}" style="display:inline-block;padding:1px 6px;border-radius:999px;font-size:11px;background:rgba(148,163,184,0.16);color:#cbd5e1;border:1px solid rgba(148,163,184,0.35);">手动</span>`;
+  return `<span title="${titleAttr}" style="display:inline-block;padding:1px 6px;border-radius:999px;font-size:11px;background:rgba(184, 177, 162,0.16);color:#cbd5e1;border:1px solid rgba(184, 177, 162,0.35);">手动</span>`;
 }
 
 function ensureReviewChart(key, elId) {
@@ -2428,7 +2428,7 @@ function renderReviewAnalytics(data) {
           animation: false,
           tooltip: {
             trigger: "axis",
-            backgroundColor: "rgba(14,16,21,0.95)",
+            backgroundColor: "rgba(15, 14, 13,0.95)",
             borderColor: "rgba(216,179,106,0.45)",
             textStyle: { color: "#edf0f5", fontSize: 11 },
           },
@@ -2465,7 +2465,7 @@ function renderReviewAnalytics(data) {
               yAxisIndex: 1,
               barMaxWidth: 18,
               data: trend.map((d) => d.settled),
-              itemStyle: { color: "rgba(96, 165, 250, 0.28)", borderRadius: [3, 3, 0, 0] },
+              itemStyle: { color: "rgba(250, 207, 135, 0.28)", borderRadius: [3, 3, 0, 0] },
             },
             {
               name: "当日正确率(%)",
@@ -2519,7 +2519,7 @@ function renderReviewAnalytics(data) {
           tooltip: {
             trigger: "item",
             formatter: "{b}: {c} 条 ({d}%)",
-            backgroundColor: "rgba(14,16,21,0.95)",
+            backgroundColor: "rgba(15, 14, 13,0.95)",
             borderColor: "rgba(216,179,106,0.45)",
             textStyle: { color: "#edf0f5", fontSize: 11 },
           },
@@ -2583,7 +2583,7 @@ function renderReviewAnalytics(data) {
           animation: false,
           tooltip: {
             trigger: "axis",
-            backgroundColor: "rgba(14,16,21,0.95)",
+            backgroundColor: "rgba(15, 14, 13,0.95)",
             borderColor: "rgba(216,179,106,0.45)",
             textStyle: { color: "#edf0f5", fontSize: 11 },
             formatter: (ps) => {
@@ -3711,7 +3711,7 @@ function renderPaperNavChart(navRows) {
       animation: false,
       tooltip: {
         trigger: "axis",
-        backgroundColor: "rgba(14,16,21,0.95)",
+        backgroundColor: "rgba(15, 14, 13,0.95)",
         borderColor: "rgba(216,179,106,0.45)",
         textStyle: { color: "#edf0f5", fontSize: 12 },
       },
@@ -4567,8 +4567,8 @@ function renderSentimentDashboard(data) {
     $("sent-source").textContent = `${lat.trade_date || "--"} · 数据源：${lat.data_source || "--"}${lat.note ? ` · ${lat.note}` : ""}`;
   }
   if ($("s-zt-dt")) {
-    const lu = lat.limit_up_count ?? 0;
-    const ld = lat.limit_down_count ?? 0;
+    const lu = lat.limit_up_count ?? "--";
+    const ld = lat.limit_down_count ?? "--";
     const luSt = lat.limit_up_st ?? 0;
     const ldSt = lat.limit_down_st ?? 0;
     const nsLu = lat.limit_up_nonst ?? Math.max(0, lu - luSt);
@@ -4629,14 +4629,14 @@ function renderSentimentDashboard(data) {
       {
         backgroundColor: "transparent",
         animation: false,
-        tooltip: { trigger: "axis", backgroundColor: "rgba(14,16,21,0.95)", borderColor: "rgba(216,179,106,0.45)", textStyle: { color: "#edf0f5", fontSize: 12 } },
+        tooltip: { trigger: "axis", backgroundColor: "rgba(15, 14, 13,0.95)", borderColor: "rgba(216,179,106,0.45)", textStyle: { color: "#edf0f5", fontSize: 12 } },
         legend: { top: 0, textStyle: { color: "#8a92a0", fontSize: 11 }, data: ["情绪温度", "量能5日比(x100)"] },
         grid: { left: 42, right: 20, top: 28, bottom: 24 },
         xAxis: { type: "category", data: hist.map((h) => h.trade_date), axisLabel: { color: "#8a92a0", fontSize: 10 } },
         yAxis: { scale: true, splitLine: { lineStyle: { color: "rgba(255,255,255,0.05)" } }, axisLabel: { color: "#8a92a0", fontSize: 10 } },
         series: [
           { name: "情绪温度", type: "line", smooth: true, data: hist.map((h) => h.sentiment_score), lineStyle: { width: 2.2, color: "#d8b36a" }, itemStyle: { color: "#f2d594" } },
-          { name: "量能5日比(x100)", type: "bar", barMaxWidth: 26, data: hist.map((h) => Math.round((h.turnover_ma5_ratio || 1) * 100)), itemStyle: { color: "rgba(96,165,250,0.45)" } },
+          { name: "量能5日比(x100)", type: "bar", barMaxWidth: 26, data: hist.map((h) => Math.round((h.turnover_ma5_ratio || 1) * 100)), itemStyle: { color: "rgba(250, 207, 135,0.45)" } },
         ],
       },
       true,
@@ -4655,20 +4655,32 @@ async function loadSentimentLatest() {
   }
 }
 
+let sentimentNoticeTimer;
 async function refreshSentiment() {
-  const btn = $("btn-sent-refresh");
-  btn.disabled = true;
-  btn.textContent = "⏳ 采集中...";
+  if (document.body.classList.contains("collecting")) return;
+  const notice = $("sentiment-notice");
+  clearTimeout(sentimentNoticeTimer);
+  document.body.classList.add("collecting");
+  notice.hidden = false;
+  notice.textContent = "正在采集情绪，核对涨跌停明细…";
   try {
     const res = await fetch("/api/sentiment/refresh", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ force_refresh: true }),
     });
-    if (res.ok) renderSentimentDashboard(await res.json());
+    if (!res.ok) throw new Error(res.status === 503 ? "涨跌停明细暂不可用，请稍后重新采集。" : "HTTP " + res.status);
+    const data = await res.json();
+    renderSentimentDashboard(data);
+    const lat = data.latest;
+    const result = lat.used_cache ? "已保留收盘记录" : lat.limits_reconciled ? "双源已核对" : "数据源不完整，待核对";
+    notice.textContent = `${lat.trade_date} · 涨停 ${lat.limit_up_count} / 跌停 ${lat.limit_down_count} · ${result}`;
+  } catch (err) {
+    notice.hidden = true;
+    showNoticeModal("采集失败，已保留当前展示数据。" + err.message);
   } finally {
-    btn.disabled = false;
-    btn.textContent = "采集今日盘后情绪";
+    document.body.classList.remove("collecting");
+    sentimentNoticeTimer = setTimeout(() => { notice.hidden = true; }, 4500);
   }
 }
 
@@ -4725,7 +4737,7 @@ function renderMetaOverview(data) {
         animation: false,
         tooltip: {
           trigger: "axis",
-          backgroundColor: "rgba(14,16,21,0.95)",
+          backgroundColor: "rgba(15, 14, 13,0.95)",
           borderColor: "rgba(216,179,106,0.45)",
           textStyle: { color: "#edf0f5", fontSize: 11 },
         },
@@ -4780,7 +4792,7 @@ function renderMetaOverview(data) {
           animation: false,
           tooltip: {
             trigger: "axis",
-            backgroundColor: "rgba(14,16,21,0.95)",
+            backgroundColor: "rgba(15, 14, 13,0.95)",
             borderColor: "rgba(216,179,106,0.45)",
             textStyle: { color: "#edf0f5", fontSize: 11 },
           },
@@ -4813,7 +4825,7 @@ function renderMetaOverview(data) {
               yAxisIndex: 1,
               barMaxWidth: 18,
               data: accSeries.map((d) => d.settled),
-              itemStyle: { color: "rgba(96, 165, 250, 0.25)", borderRadius: [3, 3, 0, 0] },
+              itemStyle: { color: "rgba(250, 207, 135, 0.25)", borderRadius: [3, 3, 0, 0] },
             },
             {
               name: "累计正确率(%)",
@@ -6044,7 +6056,7 @@ function renderBentoWidgetHtml(wid) {
       title: `今日情绪周期与资金 (${escapeHtml(lat.trade_date || "--")})`,
       body: `<div class="bento-kpi-row">
           <div class="bento-kpi-box"><div class="k">周期阶段 / 温度</div><div class="v" style="color:var(--gold-bright);">${escapeHtml(lat.cycle_stage || "待采集")} · ${lat.sentiment_score ?? "--"}°</div></div>
-          <div class="bento-kpi-box"><div class="k">涨跌停 / 连板高标</div><div class="v">${lat.limit_up_count ?? 0}/${lat.limit_down_count ?? 0} · ${lat.max_lbc ?? 0}板</div></div>
+          <div class="bento-kpi-box"><div class="k">涨跌停 / 连板高标</div><div class="v">${lat.limit_up_count ?? "--"}/${lat.limit_down_count ?? "--"} · ${lat.max_lbc ?? 0}板</div></div>
           <div class="bento-kpi-box"><div class="k">炸板率 / 5日量比</div><div class="v">${lat.broken_rate_pct ?? 0}% · ${lat.turnover_ma5_ratio ?? 1.0}x</div></div>
         </div>
         <div class="sector-wrap">${secHtml}</div>`,
@@ -6191,7 +6203,7 @@ function renderDashboardCharts() {
       ch.setOption({
         backgroundColor: "transparent",
         animation: false,
-        tooltip: { trigger: "axis", backgroundColor: "rgba(14,16,21,0.94)", borderColor: "rgba(216,179,106,0.45)", textStyle: { color: "#edf0f5", fontSize: 11 } },
+        tooltip: { trigger: "axis", backgroundColor: "rgba(15, 14, 13,0.94)", borderColor: "rgba(216,179,106,0.45)", textStyle: { color: "#edf0f5", fontSize: 11 } },
         grid: { left: 46, right: 12, top: 14, bottom: 22 },
         xAxis: { type: "category", data: bars.map((b) => b.date.slice(5)), axisLabel: { color: "#8a92a0", fontSize: 10 } },
         yAxis: { scale: true, splitLine: { lineStyle: { color: "rgba(255,255,255,0.05)" } }, axisLabel: { color: "#8a92a0", fontSize: 10 } },
@@ -6228,13 +6240,13 @@ function renderDashboardCharts() {
       ch.setOption({
         backgroundColor: "transparent",
         animation: false,
-        tooltip: { trigger: "axis", backgroundColor: "rgba(14,16,21,0.94)", borderColor: "rgba(251,113,133,0.45)", textStyle: { color: "#edf0f5", fontSize: 11 } },
+        tooltip: { trigger: "axis", backgroundColor: "rgba(15, 14, 13,0.94)", borderColor: "rgba(251,113,133,0.45)", textStyle: { color: "#edf0f5", fontSize: 11 } },
         grid: { left: 36, right: 12, top: 14, bottom: 22 },
         xAxis: { type: "category", data: hist.map((h) => String(h.trade_date || "").slice(5)), axisLabel: { color: "#8a92a0", fontSize: 10 } },
         yAxis: { scale: true, splitLine: { lineStyle: { color: "rgba(255,255,255,0.05)" } }, axisLabel: { color: "#8a92a0", fontSize: 10 } },
         series: [
           { name: "情绪温度", type: "line", smooth: true, data: hist.map((h) => h.sentiment_score), lineStyle: { width: 2.2, color: "#fb7185" }, itemStyle: { color: "#fda4af" } },
-          { name: "量能5日比(x100)", type: "bar", barMaxWidth: 26, data: hist.map((h) => Math.round((h.turnover_ma5_ratio || 1) * 100)), itemStyle: { color: "rgba(96,165,250,0.42)" } },
+          { name: "量能5日比(x100)", type: "bar", barMaxWidth: 26, data: hist.map((h) => Math.round((h.turnover_ma5_ratio || 1) * 100)), itemStyle: { color: "rgba(250, 207, 135,0.42)" } },
         ],
       });
     }
@@ -6251,7 +6263,7 @@ function renderDashboardCharts() {
       ch.setOption({
         backgroundColor: "transparent",
         animation: false,
-        tooltip: { trigger: "axis", backgroundColor: "rgba(14,16,21,0.94)", borderColor: "rgba(96,165,250,0.45)", textStyle: { color: "#edf0f5", fontSize: 11 } },
+        tooltip: { trigger: "axis", backgroundColor: "rgba(15, 14, 13,0.94)", borderColor: "rgba(250, 207, 135,0.45)", textStyle: { color: "#edf0f5", fontSize: 11 } },
         grid: { left: 54, right: 12, top: 14, bottom: 22 },
         xAxis: { type: "category", data: navHist.map((r) => String(r.nav_date || "").slice(5)), axisLabel: { color: "#8a92a0", fontSize: 10 } },
         yAxis: { scale: true, splitLine: { lineStyle: { color: "rgba(255,255,255,0.05)" } }, axisLabel: { color: "#8a92a0", fontSize: 10 } },
@@ -6261,11 +6273,11 @@ function renderDashboardCharts() {
             type: "line",
             smooth: true,
             data: navHist.map((r) => r.total_equity),
-            lineStyle: { width: 2.2, color: "#60a5fa" },
-            itemStyle: { color: "#93c5fd" },
+            lineStyle: { width: 2.2, color: "#e2b966" },
+            itemStyle: { color: "#fff1bc" },
             areaStyle: {
               color: new window.echarts.graphic.LinearGradient(0, 0, 0, 1, [
-                { offset: 0, color: "rgba(96,165,250,0.28)" },
+                { offset: 0, color: "rgba(250, 207, 135,0.28)" },
                 { offset: 1, color: "rgba(0,0,0,0)" },
               ]),
             },
@@ -6286,7 +6298,7 @@ function renderDashboardCharts() {
       ch.setOption({
         backgroundColor: "transparent",
         animation: false,
-        tooltip: { trigger: "axis", backgroundColor: "rgba(14,16,21,0.94)", borderColor: "rgba(167,139,250,0.45)", textStyle: { color: "#edf0f5", fontSize: 11 } },
+        tooltip: { trigger: "axis", backgroundColor: "rgba(15, 14, 13,0.94)", borderColor: "rgba(250, 207, 135,0.45)", textStyle: { color: "#edf0f5", fontSize: 11 } },
         legend: { top: 0, textStyle: { color: "#8a92a0", fontSize: 9 }, data: ["量价", "资金", "情绪", "外围", "政策"] },
         grid: { left: 36, right: 12, top: 24, bottom: 22 },
         xAxis: { type: "category", data: wHist.map((r, i) => `${String(r.trade_date || "").slice(5)}#${i}`), axisLabel: { color: "#8a92a0", fontSize: 9 } },

@@ -45,117 +45,106 @@ window.Atlas = (() => {
     return () => ((seed = (Math.imul(1664525, seed) + 1013904223) >>> 0) / 4294967296);
   }
 
-  // Bake the fine particles once. Only the outer orbits move.
+  // Render the two halves of the disk on opposite sides of the dark limb.
+  // The high-resolution texture is cached on the canvas, with orbits moving in CSS.
   function paintCore(canvas) {
-    const rnd = random(431);
-    const tau = 2 * Math.PI;
+    const rnd = random(431), tau = Math.PI * 2;
     canvas.width = canvas.height = 960;
     const c = canvas.getContext('2d');
     c.translate(480,480);
     c.scale(3,3);
-    c.globalCompositeOperation = 'lighter';
-    function halo(x,y,r,color) {
+    c.rotate(-.32);
+    function glow(x,y,r,color) {
       const g = c.createRadialGradient(x,y,0,x,y,r);
       g.addColorStop(0,color);
-      g.addColorStop(1,'rgba(0,0,0,0)');
-      c.fillStyle = g;
-      c.fillRect(x-r,y-r,2*r,2*r);
+      g.addColorStop(1,'#fb9b2100');
+      c.fillStyle=g;
+      c.fillRect(x-r,y-r,r*2,r*2);
     }
-    function dot(x,y,r,fill) {
-      c.fillStyle=fill;
-      c.beginPath();
-      c.arc(x,y,r,0,tau);
-      c.fill();
+    function ray(x,y,k) {
+      glow(x,y,17*k,'#ff9a27bd');
+      glow(x,y,5*k,'#ffe3a4');
+      c.fillStyle='#fff5d5';
+      c.fillRect(x-k,y-k,k*2,k*2);
+      c.fillRect(x-10*k,y-.2,20*k,.4);
+      c.fillRect(x-.2,y-5*k,.4,10*k);
     }
-    function star(x,y,k) {
-      halo(x,y,10*k,'#398bfa');
-      halo(x,y,4*k,'#60dcff');
-      dot(x,y,k,'white');
-      c.fillStyle='#b4eaffae';
-      c.fillRect(x-k*6,y-.2,k*12,.4);
-      c.fillRect(x-.2,y-k*4,.4,k*8);
-    }
-    halo(0,0,149,'#13328c');
-    halo(28,25,88,'#381579');
-    halo(-24,-18,79,'#044577');
-    for(let i=0;i<2000;i++){
-      const a=rnd()*tau, r=54+Math.pow(rnd(),1.7)*96;
-      dot(Math.cos(a)*r,Math.sin(a)*r,rnd()**5*.72+.09,'#569fff69');
-    }
-    // Inclined accretion disk with a few sharp streaks.
-    c.save();
-    c.rotate(-.37);
-    for(let i=0;i<42;i++){
-      const r=68+rnd()*77, start=rnd()*tau;
-      c.beginPath();
-      c.ellipse(0,0,r,r*(.24+.06*rnd()),0,start,start+(.18+rnd())*Math.PI);
-      c.lineWidth=i%8 ? .26 : .62;
-      c.strokeStyle=i%6 ? '#6f94ff5e' : '#98eaffaa';
-      c.stroke();
-    }
-    for(let i=0;i<5800;i++){
-      const a=rnd()*tau, r=64+rnd()**1.45*85;
-      dot(Math.cos(a)*r,Math.sin(a)*r*.27+(rnd()-.5)*rnd()*18,.12+rnd()**3*.64,i%3?'#4289ff6b':'#9d88fe8f');
-    }
-    star(-102,-20,1.3);
-    star(88,22,1.1);
-    c.restore();
-
-    // Project a rippling spherical lattice, lighting the limb more than the centre.
-    c.globalCompositeOperation='source-over';
-    const sphere=c.createRadialGradient(-16,-17,0,0,0,64);
-    ['#09256a','#102364','#0b3275','#2547a7','#65caff'].forEach((s,i)=>sphere.addColorStop([0,.42,.78,.965,1][i],s));
-    dot(0,0,63,sphere);
     c.globalCompositeOperation='lighter';
-    c.save();
-    c.rotate(.35);
-    for (let i=0;i<114;i++) {
-      const lat=(i/113-.5)*Math.PI;
-      const m=Math.cos(lat);
-      c.beginPath();
-      for(let j=0;j<=190;j++) {
-        const a=j/190*tau;
-        const r=62+1.6*Math.sin(6*a+lat*9)+1.5*Math.sin(lat*17+a*4);
-        const x=r*m*Math.cos(a);
-        const y=r*(Math.sin(lat)*.95 + .31*m*Math.sin(a)) + 4*m*Math.sin(3*a+5*lat);
-        c.lineTo(x,y);
-        if (rnd()<.54) {
-          c.fillStyle = y<8?'#51cbff9b':'#9484ffac';
-          const b=rnd()**3*.85+.18;
-          c.fillRect(x+rnd(),y+rnd(),b,b);
-        }
+    glow(0,0,153,'#a0500a92');
+    glow(0,-23,97,'#cd781f8a');
+    for(let i=0;i<2800;i++){
+      const a=tau*rnd(), r=54+104*rnd()**1.7;
+      const k=.15+.74*rnd()**5;
+      c.fillStyle=i%5?'#ffca765a':'#fff2bfc0';
+      c.fillRect(Math.cos(a)*r,Math.sin(a)*r,k,k);
+    }
+    function disk(front) {
+      const side=front?0:Math.PI;
+      for(let i=0;i<165;i++){
+        const r=60+91*rnd()**1.7, a=side+Math.PI*rnd()*.6;
+        c.beginPath();
+        c.ellipse(0,0,r,r*(.16+.055*rnd()),0,a,Math.min(a+.2+rnd()*2.5,side+Math.PI));
+        c.lineWidth=.08+.3*rnd();
+        c.strokeStyle=i%5?'#f594204d':'#ffd98b92';
+        c.stroke();
       }
-      c.strokeStyle=i%4?'#58a4ff32':'#68a1ff74';
-      c.lineWidth=.32;
+      for(let i=0;i<8600;i++){
+        const a=side+rnd()*Math.PI, r=58+rnd()**1.35*94;
+        const k=.14+rnd()**5*.67;
+        const spread=(rnd()-.5)*rnd()**3*31;
+        c.fillStyle=i%4?'#ffad4670':'#ffe7acac';
+        c.fillRect(Math.cos(a)*r,Math.sin(a)*r*.187+spread,k,k);
+      }
+    }
+    disk(false);
+    for(let i=0;i<110;i++){
+      const a=rnd()*tau;
+      c.beginPath();
+      c.arc(0,0,53+16*rnd()**3,a,a+.12+rnd()*2.4);
+      c.lineWidth=.16+rnd()*.8;
+      c.strokeStyle=i%5?'#ff9a233b':'#ffe8b665';
       c.stroke();
     }
-    c.restore();
-    for(let i=0;i<8;i++){
-      c.beginPath(); c.arc(0,0,63+i*.56,-3.65,-.51);
-      c.lineWidth=.5; c.strokeStyle='#198eff52'; c.stroke();
+    c.globalCompositeOperation='source-over';
+    const limb=c.createRadialGradient(1,1,0,0,0,54);
+    for(const [t,color] of [[0,'#010102'],[.74,'#050505'],[.91,'#1a1008'],[.985,'#ac6116'],[1,'#fff6c7']]){
+      limb.addColorStop(t,color);
     }
-    halo(-40,-40,23,'#029ac6');
-    star(-44,-45,1.45);
-    halo(46,37,28,'#673ad9');
-    c.save(); c.rotate(-.37);
-    for(let i=0;i<2800;i++){
-      const a=rnd()*Math.PI, r=69+rnd()**2*46;
-      dot(Math.cos(a)*r, Math.sin(a)*r*.27+(rnd()-.5)*6,.12+rnd()**3*.53,'#73c1ff85');
-    }
-    c.restore();
-    star(61,0,1.5);
-    star(-71,46,.85);
-    star(41,-81,.75);
+    c.beginPath();
+    c.arc(0,0,54,0,tau);
+    c.fillStyle=limb;
+    c.fill();
+    c.globalCompositeOperation='lighter';
+    disk(true);
+    glow(-52,-13,22,'#ffae498a');
+    glow(49,17,25,'#ff982a7a');
+    ray(-53,-13,1.36);
+    ray(52,16,1.14);
+    ray(111,-17,.76);
+    ray(-77,61,.67);
+    ray(23,-81,.73);
   }
 
   function stars(canvas) {
     const rnd = random(167);
     const w=canvas.width=window.innerWidth, h=canvas.height=window.innerHeight;
     const c=canvas.getContext('2d');
-    for(let i=0;i<w*h/550;i++) {
-      const x=rnd()*w,y=rnd()*h,r=.28+rnd()**4*1.34;
-      c.fillStyle='rgba(162,202,255,'+((1-x/w*.8)*rnd()*.86)+')';
+    for(let i=0;i<w*h/630;i++) {
+      const x=rnd()*w,y=rnd()*h,r=.35+rnd()**5*1.35;
+      c.fillStyle='rgba(255,222,167,'+(rnd()*.56)+')';
       c.fillRect(x,y,r,r);
+    }
+    // Fine folded strands remain visible through the frosted panels.
+    c.globalCompositeOperation='lighter';
+    for(let i=0;i<122;i++){
+      const t=i/121;
+      c.beginPath();
+      c.moveTo(-20,h*(.89-.26*t));
+      c.bezierCurveTo(.19*w,h*(.96-.16*t),.17*w,h*(.22+.51*t),.52*w,h*(.51+.09*t));
+      c.bezierCurveTo(.72*w,h*(.63-.22*t),.8*w,h*(.05+.5*t),w+20,h*(.27-.17*t));
+      c.strokeStyle=i%9?'#fdb35c0c':'#ffe1aa1c';
+      c.lineWidth=.3+rnd()*.55;
+      c.stroke();
     }
   }
 
@@ -174,14 +163,15 @@ window.Atlas = (() => {
   function plot(bars, digits) {
     const data=bars.slice(-period);
     const dates=data.map(b=>b.date);
-    const blue='#62c6ff', muted='#8096b7', green='#2addb4', red='#ff657e';
+    const gold='#ffd38a', muted='#b7b0a1', green='#2addb4', red='#ff657e';
     chart.setOption({
-      animation:false,
+      animation:!matchMedia('(prefers-reduced-motion: reduce)').matches,
+      animationDuration:460,animationEasing:'cubicOut',
       grid:[{left:5,right:52,top:14,bottom:65},{left:5,right:52,height:31,bottom:23}],
       axisPointer:{link:[{xAxisIndex:'all'}]},
       tooltip:{
-        trigger:'axis',confine:true,backgroundColor:'#0d1930',borderColor:'#2e4563',
-        textStyle:{color:'#e9f4ff',fontSize:12},
+        trigger:'axis',confine:true,backgroundColor:'#201f1d',borderColor:'#413f3b',
+        textStyle:{color:'#fff5e0',fontSize:12},
         formatter:items=>{
           const b=data[items[0].dataIndex];
           return [b.date, '开盘  '+b.open.toFixed(digits)+'    收盘  '+b.close.toFixed(digits),
@@ -195,18 +185,18 @@ window.Atlas = (() => {
           color:muted,fontSize:10,align:'left',formatter:v=>v.slice(5).replace('-','/')}
       })),
       yAxis:[{scale:true,splitNumber:3,position:'right',axisLabel:{fontSize:10,color:muted,formatter:n=>n.toFixed(digits===3 ? 3 : Math.abs(n)>=1000 ? 0 : 2)},
-        splitLine:{lineStyle:{color:'#203049',type:'dashed'}}},
+        splitLine:{lineStyle:{color:'#302f2c',type:'dashed'}}},
         {gridIndex:1,show:false}],
       series:[candle ? {
         type:'candlestick',data:data.map(b=>[b.open,b.close,b.low,b.high]),
         itemStyle:{color:red,color0:green,borderColor:red,borderColor0:green}
       } : {
         type:'line',showSymbol:false,data:data.map(b=>b.close),smooth:.09,
-        lineStyle:{width:2,color:blue,shadowColor:'#168cff99',shadowBlur:7},
-        itemStyle:{color:blue},
+        lineStyle:{width:2,color:gold,shadowColor:'#ffd38a99',shadowBlur:7},
+        itemStyle:{color:gold},
         areaStyle:{color:new echarts.graphic.LinearGradient(0,0,0,1,[
-          {offset:0,color:'#2aaeff85'},{offset:1,color:'#3166ff03'}])},
-        markPoint:{symbol:'circle',symbolSize:7,itemStyle:{color:'#d9fbff',borderColor:blue,borderWidth:2,shadowColor:blue,shadowBlur:10},
+          {offset:0,color:'#ffd38a85'},{offset:1,color:'#ffd38a03'}])},
+        markPoint:{symbol:'circle',symbolSize:7,itemStyle:{color:'#fff5e0',borderColor:gold,borderWidth:2,shadowColor:gold,shadowBlur:10},
           data:[{coord:[data.length-1,data.at(-1).close]}]}
       },{
         type:'bar',xAxisIndex:1,yAxisIndex:1,

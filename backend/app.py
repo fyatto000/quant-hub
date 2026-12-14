@@ -87,7 +87,7 @@ from .review_db import (
     remove_watchlist_item,
     settle_due_predictions,
 )
-from .sentiment_service import fetch_and_save_daily_sentiment, get_latest_sentiment, init_sentiment_db
+from .sentiment_service import LimitsUnavailable, fetch_and_save_daily_sentiment, get_latest_sentiment, init_sentiment_db
 from .system_ops import (
     BACKUP_DIR,
     create_db_backup,
@@ -1096,10 +1096,13 @@ def sentiment_latest(limit: int = Query(14, ge=1, le=60)):
 @app.post("/api/sentiment/refresh")
 def sentiment_refresh(req: SentimentRefreshRequest | None = None):
     payload = req or SentimentRefreshRequest()
-    latest = fetch_and_save_daily_sentiment(
-        trade_date=payload.trade_date,
-        force_refresh=payload.force_refresh,
-    )
+    try:
+        latest = fetch_and_save_daily_sentiment(
+            trade_date=payload.trade_date,
+            force_refresh=payload.force_refresh,
+        )
+    except LimitsUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     overview = get_latest_sentiment(limit_days=14)
     return {"latest": latest, "history": overview["history"]}
 

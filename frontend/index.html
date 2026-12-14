@@ -4,18 +4,21 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Quant-Hub · 星云量化工作台</title>
-  <link rel="icon" href="/static/mark.svg" />
-  <link rel="stylesheet" href="/static/style.css?v=nebula3" />
-  <link rel="stylesheet" href="/static/terminal.css?v=nebula3" />
-  <script src="/static/atlas.js?v=nebula3" defer></script>
+  <link rel="icon" href="/static/mark.svg?v=eclipse2" />
+  <link rel="stylesheet" href="/static/style.css?v=eclipse2" />
+  <link rel="stylesheet" href="/static/terminal.css?v=eclipse2" />
+  <link rel="stylesheet" href="/static/liquid.css?v=eclipse2" />
+  <script src="/static/motion.js?v=eclipse2" defer></script>
+  <script src="/static/atlas.js?v=eclipse2" defer></script>
   <script src="/static/vendor/echarts.min.js"></script>
   <script src="/static/vendor/marked.umd.js"></script>
 </head>
 <body>
+  <div id="sentiment-notice" role="status" hidden></div>
   <canvas id="bg-stardust"></canvas>
 
   <header class="topbar">
-    <div class="brand"><img src="/static/mark.svg" alt="" width="36" height="36">Quant<span>Hub</span></div>
+    <div class="brand"><img src="/static/mark.svg?v=eclipse2" alt="" width="36" height="36">Quant<span>Hub</span></div>
     <nav class="tabs" aria-label="主导航">
       <button class="tab active" data-tab="nebula" type="button">
         <span class="tab-zh">星云图谱</span>
@@ -102,10 +105,10 @@
           <button id="btn-zoom-in" aria-label="放大" data-glyph="plus" type="button"></button>
           <button id="btn-nebula-reset" type="button" title="复位视角" aria-label="复位视角" data-glyph="fit"></button>
           <select id="nebula-style-quick" aria-label="卡片风格" title="切换卡片风格">
-            <option value="aurora">星际蓝</option>
-            <option value="glass">冰晶</option>
-            <option value="neon">霓虹</option>
-            <option value="obsidian">黑金</option>
+            <option value="aurora">流金玻璃</option>
+            <option value="glass">烟晶玻璃</option>
+            <option value="neon">鎏金棱镜</option>
+            <option value="obsidian">曜石黑金</option>
           </select>
         </div>
         <span id="market-time" title="北京时间"></span>
@@ -1259,13 +1262,13 @@
         <div class="setting-row">
           <div>
             <strong>卡片风格</strong>
-            <div class="muted">星际蓝 / 冰晶半透 / 多彩霓虹 / 暗夜黑金</div>
+            <div class="muted">流金玻璃 / 烟晶玻璃 / 鎏金棱镜 / 曜石黑金</div>
           </div>
           <select id="opt-card-style">
-            <option value="aurora" selected>星际蓝</option>
-            <option value="glass">冰晶半透</option>
-            <option value="neon">多彩霓虹</option>
-            <option value="obsidian">暗夜黑金</option>
+            <option value="aurora" selected>流金玻璃</option>
+            <option value="glass">烟晶玻璃</option>
+            <option value="neon">鎏金棱镜</option>
+            <option value="obsidian">曜石黑金</option>
           </select>
         </div>
       </div>
@@ -1418,7 +1421,7 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=nebula3"></script>
-  <script src="/static/nebula_ui.js?v=nebula3"></script>
+  <script src="/static/app.js?v=eclipse2"></script>
+  <script src="/static/nebula_ui.js?v=eclipse2"></script>
 </body>
 </html>

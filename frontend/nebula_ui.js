@@ -1,15 +1,15 @@
 (() => {
   const PREFS_KEY = "quant_hub_ui_prefs_v1";
   const HUB_ACCENTS = {
-    watchlist: "#56caff",
+    watchlist: "#ffd38a",
     sentiment: "#fb7185",
-    alpha: "#a78bfa",
-    factors: "#38bdf8",
+    alpha: "#facf87",
+    factors: "#f8cd86",
     quant: "#fbbf24",
     review: "#34d399",
-    paper: "#60a5fa",
+    paper: "#facf87",
     monitor: "#fb923c",
-    workbench: "#e2e8f0",
+    workbench: "#f0e6d3",
   };
   const uiState = {
     activeHub: "watchlist",
@@ -247,7 +247,9 @@
         const isAct = c === activeCol2El;
         const rect = c.getBoundingClientRect(), bounds = c.parentElement.getBoundingClientRect();
         if (!vertical && !isAct && (rect.bottom < bounds.top || rect.top > bounds.bottom)) return;
-        addEdge(hOut, getStagePoint(c, dstSide), isAct ? "active" : "soft");
+        if (uiState.activeHub !== "watchlist" || isAct || vertical) {
+          addEdge(hOut, getStagePoint(c, dstSide), isAct ? "active" : "soft");
+        }
       });
     }
 
@@ -396,6 +398,7 @@
     const col2 = el("nebula-col-2");
     const col3 = el("nebula-col-3");
     if (!q || !col2 || !col3) return;
+    col2.classList.toggle("quotes", uiState.activeHub === "watchlist" && q.state.watchlist?.length > 0);
     Atlas.closeChart();
     const accent = HUB_ACCENTS[uiState.activeHub] || "#f2d594";
     el("nebula-stage")?.style.setProperty("--hub-accent", accent);
@@ -724,14 +727,14 @@
       const lat = s.sentimentData?.latest || {};
       const ladder = lat.lbc_ladder || [];
       const secs = [...(lat.top_sectors || []).slice(0, 5), ...(lat.bottom_sectors || []).slice(0, 3)];
-      const sentSig = `sent:${lat.sentiment_score ?? ""}:${lat.limit_up_count ?? 0}:${secs.length}:${lat.advance_ratio_pct ?? ""}`;
+      const sentSig = `sent:${lat.sentiment_score ?? ""}:${lat.limit_up_count ?? "--"}:${lat.limit_down_count ?? "--"}:${lat.fetched_at}:${secs.length}:${lat.advance_ratio_pct ?? ""}`;
       setCol2IfChanged(
         col2,
         sentSig,
         () => `
         <div class="nebula-node-card ${uiState.sentimentSub === "cycle" ? "active" : ""}" data-act="select-sub" data-field="sentimentSub" data-val="cycle">
           <div class="node-head"><div class="node-title">情绪周期：${esc(lat.cycle_stage || "待采集")} (${lat.sentiment_score ?? "--"}°)</div><span class="drag-grip">⠿</span></div>
-          <div class="node-sub">涨停 ${lat.limit_up_count ?? 0} / 跌停 ${lat.limit_down_count ?? 0} · 最高 ${lat.max_lbc ?? 0}板 · 炸板率 ${lat.broken_rate_pct ?? 0}%</div>
+          <div class="node-sub">涨停 ${lat.limit_up_count ?? "--"} / 跌停 ${lat.limit_down_count ?? "--"} · 最高 ${lat.max_lbc ?? 0}板 · 炸板率 ${lat.broken_rate_pct ?? 0}%</div>
         </div>
         <div class="nebula-node-card ${uiState.sentimentSub === "breadth" ? "active" : ""}" data-act="select-sub" data-field="sentimentSub" data-val="breadth">
           <div class="node-head"><div class="node-title">全市场量能与宽度</div><span class="drag-grip">⠿</span></div>
@@ -769,13 +772,29 @@
         const ladderHtml = ladder.length
           ? ladder.slice(0, 5).map((l) => `<div class="ladder-row"><span><b>${l.boards}连板</b> (${l.count}只)</span><span class="muted">${esc((l.leaders || []).slice(0, 3).join(" · "))}</span></div>`).join("")
           : `<div class="muted" style="margin-top:6px;">暂无连板个股明细（点击下方按钮进入看板采集）</div>`;
-        col3.innerHTML = `<div class="nebula-detail-card">
-          <div class="node-title" style="font-size:15px;color:#fff6e0;">${esc(lat.cycle_stage || "修复启动")} · 温度 ${lat.sentiment_score ?? "--"}°</div>
-          <div class="node-sub" style="margin-bottom:8px;">涨停 ${lat.limit_up_count ?? 0} / 跌停 ${lat.limit_down_count ?? 0} · 最高 ${lat.max_lbc ?? 0} 连板 · 炸板率 ${lat.broken_rate_pct ?? 0}%</div>
+        const up = lat.limit_up_count, down = lat.limit_down_count;
+        const total = up + down;
+        const share = total ? up * 100 / total : 50;
+        const status = lat.used_cache ? "保留收盘记录" : lat.limits_reconciled ? "双源已核对" : "待核对";
+        col3.innerHTML = `<div class="nebula-detail-card sentiment-detail">
+          <div class="sent-head">
+            <strong>${esc(lat.cycle_stage || "待采集")} · ${lat.sentiment_score ?? "--"}°</strong>
+            <span title="${esc(lat.note || "")}">${esc(lat.trade_date || "")} · ${status}</span>
+          </div>
+          <div class="limit-pair">
+            <span>涨停 <b class="up">${up ?? "--"}</b></span>
+            <span><b class="down">${down ?? "--"}</b> 跌停</span>
+          </div>
+          ${total ? `<div class="limit-share" aria-hidden="true" style="--share:${share}%"></div>` : ""}
+          <div class="limit-split">
+            <span>非 ST ${lat.limit_up_nonst ?? "--"}　ST ${lat.limit_up_st ?? "--"}</span>
+            <span>非 ST ${lat.limit_down_nonst ?? "--"}　ST ${lat.limit_down_st ?? "--"}</span>
+          </div>
+          <div class="sent-head"><b>连板梯队</b><span>最高 ${lat.max_lbc ?? "--"} 板　炸板率 ${lat.broken_rate_pct ?? "--"}%</span></div>
           ${ladderHtml}
           <div class="detail-actions">
             <button class="btn btn-amber btn-xs" data-act="refresh-sentiment-now" type="button">采集今日情绪</button>
-            <button class="btn btn-primary btn-xs" data-act="go-alpha" type="button">进入自进化看板 →</button>
+            <button class="btn btn-secondary btn-xs" data-act="go-alpha" type="button">进入自进化看板 →</button>
           </div>
         </div>`;
       }
@@ -973,13 +992,6 @@
       savePrefs();
       applyCardStyle();
       scheduleDraw();
-    });
-    el("nebula-layout")?.addEventListener("pointermove", (e) => {
-      const card = e.target.closest(".nebula-hub-node, .nebula-node-card, .nebula-detail-card");
-      if (!card) return;
-      const rect = card.getBoundingClientRect();
-      card.style.setProperty("--mx", `${(e.clientX - rect.left).toFixed(0)}px`);
-      card.style.setProperty("--my", `${(e.clientY - rect.top).toFixed(0)}px`);
     });
     el("btn-nebula-orient")?.addEventListener("click", () => {
       const layout = el("nebula-layout");
