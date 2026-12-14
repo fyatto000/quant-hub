@@ -354,6 +354,14 @@ def settle_due_predictions(horizon_days: int | None = None) -> dict[str, Any]:
     pending_total = int(pending_meta["cnt"]) if pending_meta else 0
     settled_today_count = int(settled_today_row["cnt"]) if settled_today_row else 0
 
+    if settled_items:
+        try:
+            from .evolution_hub import refresh_statistical_rules
+
+            refresh_statistical_rules()
+        except Exception:
+            pass
+
     return {
         "horizon_filter": horizon_days,
         "settled_count": len(settled_items),

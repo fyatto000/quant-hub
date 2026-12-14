@@ -168,6 +168,20 @@ class KronosService:
             for _, r in recent.iterrows()
         ]
 
+        raw_exp_ret = round((med_final / last_close - 1.0) * 100.0, 2)
+        calibration: dict[str, Any] | None = None
+        try:
+            from .evolution_hub import calibrate_kronos_prediction
+
+            calibration = calibrate_kronos_prediction(
+                symbol=parsed.canonical_key,
+                horizon_days=pred_len,
+                raw_expected_return_pct=raw_exp_ret,
+                raw_up_probability=round(up_prob, 4),
+            )
+        except Exception:
+            calibration = None
+
         return {
             "symbol": parsed.code,
             "canonical_key": parsed.canonical_key,
@@ -183,9 +197,10 @@ class KronosService:
             "pred_len": pred_len,
             "sample_count": sample_count,
             "up_probability": round(up_prob, 4),
-            "expected_return_pct": round((med_final / last_close - 1.0) * 100.0, 2),
+            "expected_return_pct": raw_exp_ret,
             "p10_return_pct": round((p10_final / last_close - 1.0) * 100.0, 2),
             "p90_return_pct": round((p90_final / last_close - 1.0) * 100.0, 2),
+            "calibration": calibration,
             "predicted_bars": predicted_bars,
             "band": {
                 "dates": pred_dates,
@@ -287,6 +302,18 @@ class KronosService:
                 f"Kronos-base GPU 批量预测 ({sample_count}条采样 · {h}日周期): "
                 f"上涨概率 {up_prob * 100:.1f}%, 中位预期 {med_ret:+.2f}%, P10~P90 {p10_ret:+.2f}%~{p90_ret:+.2f}%。"
             )
+            h_cal: dict[str, Any] | None = None
+            try:
+                from .evolution_hub import calibrate_kronos_prediction
+
+                h_cal = calibrate_kronos_prediction(
+                    symbol=parsed.canonical_key,
+                    horizon_days=h,
+                    raw_expected_return_pct=med_ret,
+                    raw_up_probability=round(up_prob, 4),
+                )
+            except Exception:
+                h_cal = None
             horizon_results.append(
                 {
                     "horizon_days": h,
@@ -300,6 +327,7 @@ class KronosService:
                     "support_price": sup,
                     "resistance_price": res_p,
                     "rationale": rationale,
+                    "calibration": h_cal,
                 }
             )
 

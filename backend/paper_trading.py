@@ -1028,6 +1028,22 @@ def run_auto_quant_rebalance(
     if not top_picks:
         raise ValueError("量化选股池暂无有效评分结果，请先在「选股因子」页点击「🔄 同步行情池」")
 
+    meta_gate: dict[str, Any] = {"active": False, "symbol_signals": {}}
+    try:
+        from .evolution_hub import get_meta_alpha_trade_gate
+
+        meta_gate = get_meta_alpha_trade_gate(
+            symbols=[p["canonical_key"] for p in top_picks]
+        )
+        if meta_gate.get("active"):
+            cap_delta = float(meta_gate.get("cap_delta_pct") or 0.0)
+            if cap_delta < 0:
+                target_total_pct = max(20.0, target_total_pct + cap_delta)
+            if meta_gate.get("note"):
+                regime_note = f"{regime_note} · {meta_gate['note']}"
+    except Exception:
+        meta_gate = {"active": False, "symbol_signals": {}}
+
     top_rank_keys = {p["canonical_key"]: p for p in top_picks[: max(6, top_n + 2)]}
 
     sell_plan: list[dict[str, Any]] = []
@@ -1183,6 +1199,8 @@ def run_auto_quant_rebalance(
 
     candidates: list[dict[str, Any]] = []
     anti_chase_skipped: list[str] = []
+    meta_gate_skipped: list[str] = []
+    sym_meta_sigs: dict[str, Any] = meta_gate.get("symbol_signals") or {}
     for pick in top_picks:
         sym = pick["canonical_key"]
         parsed_pick = parse_symbol(sym)
@@ -1193,6 +1211,12 @@ def run_auto_quant_rebalance(
         ret5 = float(pick.get("ret_5d_pct") or 0.0)
         if anti_chase_enabled and ret5 > policy.anti_chase_5d_pct:
             anti_chase_skipped.append(f"{pick['name']}({sym}, 5日{ret5:+.1f}%)")
+            continue
+        msig = sym_meta_sigs.get(sym)
+        if meta_gate.get("active") and msig and msig.get("gate_action") == "veto_buy":
+            meta_gate_skipped.append(
+                f"{pick['name']}({sym}, Meta-Alpha 5维强看空 {float(msig.get('expected_return_pct') or 0):+.2f}%)"
+            )
             continue
         existing = pos_by_sym.get(sym)
         existing_mv = 0.0 if (not existing or sym in sold_full_syms) else float(existing["market_value"])
@@ -1217,7 +1241,9 @@ def run_auto_quant_rebalance(
         existing = pos_by_sym.get(sym)
         existing_mv = 0.0 if (not existing or sym in sold_full_syms) else float(existing["market_value"])
         single_cap_left = max(0.0, equity * (max_single_pct * 0.92 / 100.0) - existing_mv)
-        alloc = min(rem_budget / max(1, slots - idx), single_cap_left)
+        msig = sym_meta_sigs.get(sym)
+        boost_mult = 1.15 if (meta_gate.get("active") and msig and msig.get("gate_action") == "boost_buy") else 1.0
+        alloc = min((rem_budget / max(1, slots - idx)) * boost_mult, rem_budget, single_cap_left)
         if alloc < max(min_order_notional, px * 1.002):
             continue
 
@@ -1234,6 +1260,11 @@ def run_auto_quant_rebalance(
         eff_tp_buy = min(policy.take_profit_pct, policy.etf_take_profit_pct) if parsed_pick.is_etf else policy.take_profit_pct
         sl_px = round(px * (1.0 - eff_stop_buy / 100.0), dec)
         tp_px = round(px * (1.0 + eff_tp_buy / 100.0), dec)
+        meta_tag = (
+            f" · Meta-Alpha 5维共振看多({float(msig.get('expected_return_pct') or 0):+.1f}%)"
+            if boost_mult > 1.0 and msig
+            else ""
+        )
         buy_plan.append(
             {
                 "symbol": sym,
@@ -1246,7 +1277,7 @@ def run_auto_quant_rebalance(
                 "ret_5d_pct": pick.get("ret_5d_pct"),
                 "stop_loss_price": sl_px,
                 "take_profit_price": tp_px,
-                "reason": f"多因子排名 #{pick['rank']}（评分 {pick['score']} · 5日 {float(pick.get('ret_5d_pct') or 0):+.2f}%）",
+                "reason": f"多因子排名 #{pick['rank']}（评分 {pick['score']} · 5日 {float(pick.get('ret_5d_pct') or 0):+.2f}%{meta_tag}）",
             }
         )
 
@@ -1316,6 +1347,8 @@ def run_auto_quant_rebalance(
         "target_total_pct": round(target_total_pct, 1),
         "regime_note": regime_note,
         "anti_chase_skipped": anti_chase_skipped,
+        "meta_gate": {k: v for k, v in meta_gate.items() if k != "symbol_signals"},
+        "meta_gate_skipped": meta_gate_skipped,
         "sell_plan": sell_plan,
         "buy_plan": buy_plan,
         "skipped_t1": skipped_t1,

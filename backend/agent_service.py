@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 from collections.abc import AsyncIterator
 from typing import Any
@@ -28,12 +29,24 @@ async def stream_trading_agent(
         yield _sse({"type": "error", "message": f"TradingAgents 入口不存在: {TRADING_AGENTS_CLI}"})
         return
 
+    enriched_prompt = prompt
+    try:
+        from .evolution_hub import build_trading_agent_evolution_brief
+
+        m_sym = re.search(r"(XSHG|XSHE):\d{6}", prompt)
+        hint_sym = m_sym.group(0) if m_sym else None
+        ev_brief = await asyncio.to_thread(build_trading_agent_evolution_brief, hint_sym)
+        if ev_brief:
+            enriched_prompt = f"{ev_brief}\n\n{prompt}"
+    except Exception:
+        pass
+
     env = {**os.environ, "QUANT_HUB_URL": f"http://{HOST}:{PORT}"}
     args = [
         "node",
         str(TRADING_AGENTS_CLI),
         "-p",
-        prompt,
+        enriched_prompt,
         "--json",
         "--limit",
         f"question.time={time_limit}",
@@ -318,6 +331,14 @@ async def chat_with_report(
     ]
     if kronos_summary:
         ctx_parts.append(f"【Kronos GPU 模型预测】{kronos_summary}")
+    try:
+        from .evolution_hub import build_trading_agent_evolution_brief
+
+        ev_brief = build_trading_agent_evolution_brief(symbol=symbol)
+        if ev_brief:
+            ctx_parts.append(ev_brief)
+    except Exception:
+        pass
     if report_text:
         ctx_parts.append(f"【TradingAgents 研判报告】\n{report_text[:7000]}")
     else:
