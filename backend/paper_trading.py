@@ -342,6 +342,13 @@ def get_account_snapshot(account_id: int) -> dict[str, Any]:
                 (account_id,),
             ).fetchall()
         ]
+        all_passed_orders = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM paper_orders WHERE account_id = ? AND risk_status = 'passed' ORDER BY id ASC",
+                (account_id,),
+            ).fetchall()
+        ]
         order_rows = [
             dict(r)
             for r in conn.execute(
@@ -437,10 +444,140 @@ def get_account_snapshot(account_id: int) -> dict[str, Any]:
     summary["profit_loss_pct_ratio"] = profit_loss_pct_ratio
     summary["profit_factor"] = round(total_profit_amt / total_loss_amt, 2) if total_loss_amt > 0 else None
     summary["avg_planned_rr"] = round(sum(planned_rrs) / len(planned_rrs), 2) if planned_rrs else None
+
+    # Build per-symbol realized + unrealized PnL ledger (including 0-share completely cleared stocks)
+    pos_by_key = {p["canonical_key"]: p for p in pos_rows}
+    ledger_state: dict[str, dict[str, Any]] = {}
+    for o in all_passed_orders:
+        sym = str(o["canonical_key"])
+        st = ledger_state.get(sym)
+        if st is None:
+            is_etf_s = parse_symbol(sym).is_etf
+            st = {
+                "canonical_key": sym,
+                "code": sym.split(":")[-1],
+                "name": str(o.get("name") or sym),
+                "price_decimals": 3 if is_etf_s else 2,
+                "open_qty": 0,
+                "open_cost_basis": 0.0,
+                "realized_pnl": 0.0,
+                "total_buy_qty": 0,
+                "total_sell_qty": 0,
+                "total_buy_amount": 0.0,
+                "total_sell_amount": 0.0,
+                "total_fees": 0.0,
+                "buy_count": 0,
+                "sell_count": 0,
+                "first_trade_date": str(o.get("trade_date") or ""),
+                "last_trade_date": str(o.get("trade_date") or ""),
+                "last_sell_price": None,
+            }
+            ledger_state[sym] = st
+        o_name = str(o.get("name") or "").strip()
+        if o_name and not o_name.isdigit():
+            st["name"] = o_name
+        qty_o = int(o.get("qty") or 0)
+        fee_o = float(o.get("fee") or 0.0) + float(o.get("tax") or 0.0)
+        st["total_fees"] += fee_o
+        st["last_trade_date"] = str(o.get("trade_date") or st["last_trade_date"])
+        if str(o.get("side") or "") == "buy":
+            buy_cost = abs(float(o.get("net_amount") or 0.0))
+            st["open_qty"] += qty_o
+            st["open_cost_basis"] += buy_cost
+            st["total_buy_qty"] += qty_o
+            st["total_buy_amount"] += buy_cost
+            st["buy_count"] += 1
+        elif str(o.get("side") or "") == "sell":
+            proceeds = float(o.get("net_amount") or 0.0)
+            avg_c = (st["open_cost_basis"] / st["open_qty"]) if st["open_qty"] > 0 else 0.0
+            matched_qty = min(st["open_qty"], qty_o)
+            sold_cost = avg_c * matched_qty
+            st["realized_pnl"] += proceeds - sold_cost
+            st["open_qty"] = max(0, st["open_qty"] - qty_o)
+            st["open_cost_basis"] = max(0.0, st["open_cost_basis"] - sold_cost) if st["open_qty"] > 0 else 0.0
+            st["total_sell_qty"] += qty_o
+            st["total_sell_amount"] += proceeds
+            st["sell_count"] += 1
+            st["last_sell_price"] = float(o.get("fill_price") or 0.0)
+
+    symbol_pnl_ledger: list[dict[str, Any]] = []
+    closed_positions: list[dict[str, Any]] = []
+    realized_total = 0.0
+    closed_win_cnt = 0
+    closed_loss_cnt = 0
+    closed_profit_amt = 0.0
+    closed_loss_amt = 0.0
+
+    for sym, st in ledger_state.items():
+        cur_p = pos_by_key.get(sym)
+        is_holding = cur_p is not None and int(cur_p.get("total_qty") or 0) > 0
+        dec = int(st["price_decimals"])
+        realized_val = round(float(st["realized_pnl"]), 2)
+        unrealized_val = round(float(cur_p["unrealized_pnl"]), 2) if is_holding else 0.0
+        total_pnl_val = round(realized_val + unrealized_val, 2)
+        buy_amt = round(float(st["total_buy_amount"]), 2)
+        sell_amt = round(float(st["total_sell_amount"]), 2)
+        ret_pct = round((total_pnl_val / buy_amt) * 100.0, 2) if buy_amt > 0 else 0.0
+        avg_buy_px = round(buy_amt / st["total_buy_qty"], dec) if st["total_buy_qty"] > 0 else 0.0
+        avg_sell_px = round(sell_amt / st["total_sell_qty"], dec) if st["total_sell_qty"] > 0 else None
+
+        rec = {
+            "canonical_key": sym,
+            "code": st["code"],
+            "name": (cur_p["name"] if is_holding and cur_p.get("name") else st["name"]),
+            "status": "holding" if is_holding else "closed",
+            "holding_qty": int(cur_p["total_qty"]) if is_holding else 0,
+            "last_price": float(cur_p["last_price"]) if is_holding else st["last_sell_price"],
+            "price_decimals": dec,
+            "avg_buy_price": avg_buy_px,
+            "avg_sell_price": avg_sell_px,
+            "total_buy_qty": int(st["total_buy_qty"]),
+            "total_sell_qty": int(st["total_sell_qty"]),
+            "total_buy_amount": buy_amt,
+            "total_sell_amount": sell_amt,
+            "total_fees": round(float(st["total_fees"]), 2),
+            "buy_count": int(st["buy_count"]),
+            "sell_count": int(st["sell_count"]),
+            "realized_pnl": realized_val,
+            "unrealized_pnl": unrealized_val,
+            "total_pnl": total_pnl_val,
+            "return_pct": ret_pct,
+            "first_trade_date": st["first_trade_date"],
+            "last_trade_date": st["last_trade_date"],
+        }
+        symbol_pnl_ledger.append(rec)
+        realized_total += realized_val
+        if not is_holding and st["sell_count"] > 0:
+            closed_positions.append(rec)
+            if realized_val > 0:
+                closed_win_cnt += 1
+                closed_profit_amt += realized_val
+            elif realized_val < 0:
+                closed_loss_cnt += 1
+                closed_loss_amt += abs(realized_val)
+
+    closed_positions.sort(key=lambda x: (x["last_trade_date"], x["realized_pnl"]), reverse=True)
+    symbol_pnl_ledger.sort(key=lambda x: x["total_pnl"], reverse=True)
+
+    summary["realized_pnl"] = round(realized_total, 2)
+    summary["closed_positions_count"] = len(closed_positions)
+    summary["closed_win_count"] = closed_win_cnt
+    summary["closed_loss_count"] = closed_loss_cnt
+    summary["closed_win_rate_pct"] = (
+        round(closed_win_cnt / (closed_win_cnt + closed_loss_cnt) * 100.0, 1)
+        if (closed_win_cnt + closed_loss_cnt) > 0
+        else None
+    )
+    summary["closed_profit_amount"] = round(closed_profit_amt, 2)
+    summary["closed_loss_amount"] = round(closed_loss_amt, 2)
+    summary["all_traded_symbols_count"] = len(symbol_pnl_ledger)
+
     return {
         "account": dict(acc),
         "summary": summary,
         "positions": pos_rows,
+        "closed_positions": closed_positions,
+        "symbol_pnl_ledger": symbol_pnl_ledger,
         "orders": order_rows,
         "nav_history": nav_rows,
     }
@@ -891,6 +1028,22 @@ def run_auto_quant_rebalance(
     if not top_picks:
         raise ValueError("量化选股池暂无有效评分结果，请先在「选股因子」页点击「🔄 同步行情池」")
 
+    meta_gate: dict[str, Any] = {"active": False, "symbol_signals": {}}
+    try:
+        from .evolution_hub import get_meta_alpha_trade_gate
+
+        meta_gate = get_meta_alpha_trade_gate(
+            symbols=[p["canonical_key"] for p in top_picks]
+        )
+        if meta_gate.get("active"):
+            cap_delta = float(meta_gate.get("cap_delta_pct") or 0.0)
+            if cap_delta < 0:
+                target_total_pct = max(20.0, target_total_pct + cap_delta)
+            if meta_gate.get("note"):
+                regime_note = f"{regime_note} · {meta_gate['note']}"
+    except Exception:
+        meta_gate = {"active": False, "symbol_signals": {}}
+
     top_rank_keys = {p["canonical_key"]: p for p in top_picks[: max(6, top_n + 2)]}
 
     sell_plan: list[dict[str, Any]] = []
@@ -1046,6 +1199,8 @@ def run_auto_quant_rebalance(
 
     candidates: list[dict[str, Any]] = []
     anti_chase_skipped: list[str] = []
+    meta_gate_skipped: list[str] = []
+    sym_meta_sigs: dict[str, Any] = meta_gate.get("symbol_signals") or {}
     for pick in top_picks:
         sym = pick["canonical_key"]
         parsed_pick = parse_symbol(sym)
@@ -1056,6 +1211,12 @@ def run_auto_quant_rebalance(
         ret5 = float(pick.get("ret_5d_pct") or 0.0)
         if anti_chase_enabled and ret5 > policy.anti_chase_5d_pct:
             anti_chase_skipped.append(f"{pick['name']}({sym}, 5日{ret5:+.1f}%)")
+            continue
+        msig = sym_meta_sigs.get(sym)
+        if meta_gate.get("active") and msig and msig.get("gate_action") == "veto_buy":
+            meta_gate_skipped.append(
+                f"{pick['name']}({sym}, Meta-Alpha 5维强看空 {float(msig.get('expected_return_pct') or 0):+.2f}%)"
+            )
             continue
         existing = pos_by_sym.get(sym)
         existing_mv = 0.0 if (not existing or sym in sold_full_syms) else float(existing["market_value"])
@@ -1080,7 +1241,9 @@ def run_auto_quant_rebalance(
         existing = pos_by_sym.get(sym)
         existing_mv = 0.0 if (not existing or sym in sold_full_syms) else float(existing["market_value"])
         single_cap_left = max(0.0, equity * (max_single_pct * 0.92 / 100.0) - existing_mv)
-        alloc = min(rem_budget / max(1, slots - idx), single_cap_left)
+        msig = sym_meta_sigs.get(sym)
+        boost_mult = 1.15 if (meta_gate.get("active") and msig and msig.get("gate_action") == "boost_buy") else 1.0
+        alloc = min((rem_budget / max(1, slots - idx)) * boost_mult, rem_budget, single_cap_left)
         if alloc < max(min_order_notional, px * 1.002):
             continue
 
@@ -1097,6 +1260,11 @@ def run_auto_quant_rebalance(
         eff_tp_buy = min(policy.take_profit_pct, policy.etf_take_profit_pct) if parsed_pick.is_etf else policy.take_profit_pct
         sl_px = round(px * (1.0 - eff_stop_buy / 100.0), dec)
         tp_px = round(px * (1.0 + eff_tp_buy / 100.0), dec)
+        meta_tag = (
+            f" · Meta-Alpha 5维共振看多({float(msig.get('expected_return_pct') or 0):+.1f}%)"
+            if boost_mult > 1.0 and msig
+            else ""
+        )
         buy_plan.append(
             {
                 "symbol": sym,
@@ -1109,7 +1277,7 @@ def run_auto_quant_rebalance(
                 "ret_5d_pct": pick.get("ret_5d_pct"),
                 "stop_loss_price": sl_px,
                 "take_profit_price": tp_px,
-                "reason": f"多因子排名 #{pick['rank']}（评分 {pick['score']} · 5日 {float(pick.get('ret_5d_pct') or 0):+.2f}%）",
+                "reason": f"多因子排名 #{pick['rank']}（评分 {pick['score']} · 5日 {float(pick.get('ret_5d_pct') or 0):+.2f}%{meta_tag}）",
             }
         )
 
@@ -1179,6 +1347,8 @@ def run_auto_quant_rebalance(
         "target_total_pct": round(target_total_pct, 1),
         "regime_note": regime_note,
         "anti_chase_skipped": anti_chase_skipped,
+        "meta_gate": {k: v for k, v in meta_gate.items() if k != "symbol_signals"},
+        "meta_gate_skipped": meta_gate_skipped,
         "sell_plan": sell_plan,
         "buy_plan": buy_plan,
         "skipped_t1": skipped_t1,

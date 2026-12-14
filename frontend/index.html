@@ -199,10 +199,12 @@
             <div class="kpi">
               <div class="kpi-label">Kronos 上涨概率</div>
               <div class="kpi-val" id="kpi-up-prob">--</div>
+              <div class="muted" id="kpi-up-prob-cal" style="font-size:11px;margin-top:2px;"></div>
             </div>
             <div class="kpi">
               <div class="kpi-label">中位预期涨跌幅</div>
               <div class="kpi-val" id="kpi-exp-ret">--</div>
+              <div class="muted" id="kpi-exp-ret-cal" style="font-size:11px;margin-top:2px;"></div>
             </div>
             <div class="kpi">
               <div class="kpi-label">P10 ~ P90 区间</div>
@@ -780,12 +782,18 @@
 
       <div class="card" style="margin-bottom:14px;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
-          <h3 style="margin:0;">持仓与盈亏</h3>
+          <h3 style="margin:0;">持仓与已清仓盈亏</h3>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-            <select id="paper-pos-sort" title="持仓排序方式">
+            <div id="paper-pos-tabs" class="paper-qty-pills" role="tablist" aria-label="持仓盈亏视图切换">
+              <button class="chip-sm paper-view-tab active" data-view="holding" type="button">当前持仓 (<span id="p-cnt-holding">0</span>)</button>
+              <button class="chip-sm paper-view-tab" data-view="closed" type="button">已清仓盈亏 (<span id="p-cnt-closed">0</span>)</button>
+              <button class="chip-sm paper-view-tab" data-view="all" type="button">全部累计盈亏 (<span id="p-cnt-all">0</span>)</button>
+            </div>
+            <select id="paper-pos-sort" title="排序方式">
               <option value="pnl_desc" selected>按盈亏金额降序</option>
+              <option value="pnl_asc">按亏损金额降序(先看亏最多)</option>
               <option value="pct_desc">按收益率降序</option>
-              <option value="mv_desc">按持仓市值降序</option>
+              <option value="mv_desc">按投入/市值降序</option>
             </select>
             <button id="btn-paper-pos-refresh" class="btn btn-secondary btn-xs" type="button">刷新持仓现价</button>
           </div>
@@ -793,7 +801,7 @@
         <div id="paper-pos-summary-bar" class="paper-pos-summary"></div>
         <div class="table-scroll">
           <table class="data-table">
-            <thead>
+            <thead id="paper-positions-head">
               <tr>
                 <th>标的 / 仓位</th>
                 <th>买入均价 → 现价</th>
@@ -1129,6 +1137,63 @@
                 </thead>
                 <tbody id="meta-forecasts-body"></tbody>
               </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Closed-Loop 5-Engine Evolution Hub -->
+        <div id="ev-hub-card" class="card" style="margin-top:16px;">
+          <div class="section-head" style="flex-wrap:wrap;gap:8px;">
+            <div>
+              <h3 style="margin:0;">🧬 全系统闭环进化中枢（外挂残差校准 · 实盘盈亏归因 · 因子近40日IC · 策略铁律）</h3>
+              <div id="ev-hub-subtitle" class="muted" style="font-size:12px;margin-top:4px;">不改动冻结 Kronos 权重，通过 5 条真实闭环持续驱动选股因子、自动买卖与 AI 研判共同进化。</div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="btn-ev-hub-refresh" class="btn btn-secondary btn-xs" type="button">🔄 刷新全闭环诊断</button>
+              <button id="btn-ev-hub-reflexion" class="btn btn-amber btn-xs" type="button">🧠 AI 提炼策略铁律</button>
+            </div>
+          </div>
+
+          <div class="kpi-row" style="margin-top:12px;">
+            <div class="kpi">
+              <div class="kpi-label">Kronos 外挂残差校准</div>
+              <div class="kpi-val" id="ev-cal-kpi">--</div>
+              <div class="muted" id="ev-cal-sub" style="font-size:11px;margin-top:3px;">等待样本</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">模拟盘实盘盈亏归因</div>
+              <div class="kpi-val" id="ev-paper-kpi">--</div>
+              <div class="muted" id="ev-paper-sub" style="font-size:11px;margin-top:3px;">自动反哺 RD-Agent</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">Meta-Alpha 实盘/AI 联动</div>
+              <div class="kpi-val" id="ev-gate-kpi">--</div>
+              <div class="muted" id="ev-gate-sub" style="font-size:11px;margin-top:3px;">协同门控状态</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">活跃因子近40日滚动 IC</div>
+              <div class="kpi-val" id="ev-fac-kpi">--</div>
+              <div class="muted" id="ev-fac-sub" style="font-size:11px;margin-top:3px;">衰减因子自动休眠</div>
+            </div>
+          </div>
+
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px;margin-top:14px;">
+            <div style="background:rgba(255,255,255,0.02);border:1px solid rgba(255,255,255,0.07);border-radius:12px;padding:12px;">
+              <div style="font-weight:700;margin-bottom:8px;">💸 模拟盘真实亏损归因 & 因子近40日健康度</div>
+              <div id="ev-paper-attr-list" style="font-size:12px;display:flex;flex-direction:column;gap:6px;">
+                <div class="muted">加载中...</div>
+              </div>
+              <div id="ev-fac-health-list" style="margin-top:10px;padding-top:10px;border-top:1px solid rgba(255,255,255,0.07);font-size:12px;display:flex;flex-wrap:wrap;gap:6px;"></div>
+            </div>
+
+            <div style="background:rgba(255,255,255,0.02);border:1px solid rgba(255,255,255,0.07);border-radius:12px;padding:12px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                <div style="font-weight:700;">📜 生效策略铁律 (Reflexion · 自动注入 AI 研判)</div>
+                <span id="ev-rules-badge" class="badge-pill badge-active" style="font-size:11px;">0 条生效</span>
+              </div>
+              <div id="ev-rules-list" style="font-size:12px;display:flex;flex-direction:column;gap:8px;max-height:260px;overflow-y:auto;">
+                <div class="muted">加载中...</div>
+              </div>
             </div>
           </div>
         </div>

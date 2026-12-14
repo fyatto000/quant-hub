@@ -157,6 +157,7 @@ def _format_context_prompt(
     factors: list[dict[str, Any]],
     round_feedback: list[str],
     round_no: int,
+    paper_feedback: str = "",
 ) -> str:
     mistake_lines = [
         f"- #{m['id']} {m['symbol']}({m.get('name') or ''}) {m['base_date']}->{m['target_date']} 方向={m['direction']} 实际={m.get('actual_return_pct')}% | 教训: {m.get('error_note') or m.get('rationale', '')[:80]}"
@@ -179,6 +180,8 @@ def _format_context_prompt(
         f"用户研究偏好：{focus_note.strip() or '无特定偏好，请围绕低回撤、高RankIC、低相关性设计稳健因子'}",
         "\n【历史实盘错题本（请从失误教训中提炼风控/反转/量价灵感）】\n"
         + ("\n".join(mistake_lines) if mistake_lines else "- 暂无已结算错题，可重点结合量价微结构与波动调整趋势。"),
+        "\n【模拟盘真实成交盈亏归因（真金白银亏损教训，请重点研发能规避此类回撤的防追高/退潮识别因子）】\n"
+        + (paper_feedback if paper_feedback else "- 暂无实盘清仓亏损样本"),
         "\n【当前已入库活跃因子（严禁与它们高度同质，需争取最大相关性 < 0.85）】\n"
         + ("\n".join(active_lines) if active_lines else "- 暂无"),
         "\n【近期淘汰/候选因子及失败诊断（请吸取教训，勿重复同类低效思路）】\n"
@@ -301,6 +304,13 @@ async def stream_rd_evolution(
         active_matrices = await asyncio.to_thread(_precompute_active)
         review_sum = await asyncio.to_thread(get_review_summary, limit=15)
         mistakes = review_sum.get("mistakes", [])
+        paper_feedback = ""
+        try:
+            from .evolution_hub import build_rd_agent_paper_feedback_text
+
+            paper_feedback = await asyncio.to_thread(build_rd_agent_paper_feedback_text)
+        except Exception:
+            paper_feedback = ""
         all_factors_snapshot = await asyncio.to_thread(list_factors)
         round_feedback: list[str] = []
         round_results: list[dict[str, Any]] = []
@@ -321,6 +331,7 @@ async def stream_rd_evolution(
                 factors=all_factors_snapshot,
                 round_feedback=round_feedback,
                 round_no=rno,
+                paper_feedback=paper_feedback,
             )
 
             try:
@@ -597,6 +608,31 @@ async def stream_daily_evolve(
                 "latest_date": sync_res.get("latest_date"),
             }
         )
+
+        yield _sse({"type": "rd_status", "message": "正在执行全闭环进化巡检（Kronos 残差校准 + 模拟盘实盘归因 + 活跃因子近40日滚动IC健康审计）..."})
+        try:
+            from .evolution_hub import audit_active_factors_rolling_ic, refresh_statistical_rules
+
+            await asyncio.to_thread(refresh_statistical_rules)
+            f_audit = await asyncio.to_thread(
+                audit_active_factors_rolling_ic,
+                pool_id=pool_id,
+                rebalance_days=rebalance_days,
+                auto_hibernate=True,
+            )
+            hib = f_audit.get("hibernated") or []
+            hib_txt = f"，自动休眠 {len(hib)} 个衰减非种子因子" if hib else ""
+            yield _sse(
+                {
+                    "type": "rd_status",
+                    "message": (
+                        f"闭环巡检完成：活跃因子近40日健康 {f_audit.get('healthy_count', 0)} / 观察 {f_audit.get('watch_count', 0)} / "
+                        f"衰减 {f_audit.get('decaying_count', 0)}{hib_txt}，已更新 Kronos 校准与实盘亏损归因。"
+                    ),
+                }
+            )
+        except Exception:
+            pass
 
         wr = summary.get("win_rate_pct")
         wr_text = f"{wr}%" if wr is not None else "暂无"

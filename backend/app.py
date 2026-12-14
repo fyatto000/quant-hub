@@ -1187,12 +1187,55 @@ def meta_evolve(req: MetaEvolveRequest | None = None):
         price_overrides=payload.price_overrides,
         force_settle_ids=payload.force_settle_ids,
     )
+    try:
+        from .evolution_hub import refresh_statistical_rules
+
+        refresh_statistical_rules()
+    except Exception:
+        pass
     return {**res, "overview": get_meta_overview()}
 
 
 @app.post("/api/meta/export-a800")
 def meta_export_a800():
     return export_a800_dataset()
+
+
+class EvolutionRuleToggleRequest(BaseModel):
+    active: bool
+
+
+class EvolutionReflexionRequest(BaseModel):
+    llm_model: str = "deepseek-flash"
+
+
+@app.get("/api/evolution/hub")
+def evolution_hub_overview(refresh: bool = False):
+    from .evolution_hub import get_evolution_hub_overview
+
+    return get_evolution_hub_overview(refresh=refresh)
+
+
+@app.post("/api/evolution/reflexion")
+async def evolution_hub_reflexion(req: EvolutionReflexionRequest | None = None):
+    from .evolution_hub import run_llm_reflexion
+
+    payload = req or EvolutionReflexionRequest()
+    try:
+        return await run_llm_reflexion(llm_model=payload.llm_model)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.patch("/api/evolution/rules/{rule_id}")
+def evolution_hub_toggle_rule(rule_id: int, req: EvolutionRuleToggleRequest):
+    from .evolution_hub import toggle_evolution_rule
+
+    try:
+        rule = toggle_evolution_rule(rule_id, active=req.active)
+        return {"ok": True, "rule": rule}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 class SchedulerConfigRequest(BaseModel):
