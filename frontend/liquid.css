@@ -128,20 +128,10 @@ button:enabled:active,.nebula-node-card[data-act]:active {scale:.956;translate:0
   .layout-horizontal .nebula-hub-node:is(:nth-child(4),:nth-child(6)) {left:.72vw}
 }
 @media(min-width:901px) {
-  .layout-horizontal .quotes {
-    background:var(--surface);box-shadow:var(--rim);border:1px solid var(--outline);border-radius:20px;
-    padding:5px 6px;gap:0;backdrop-filter:blur(19px) saturate(1.35);
-  }
-  .layout-horizontal .quotes .quote-row {
-    height:calc(var(--hub-height) + var(--gap) * .78);border-radius:13px;
-    backdrop-filter:none;-webkit-backdrop-filter:none;
-  }
-  .quotes .quote-row:not(.active,:hover) {
-    background:linear-gradient(var(--border),var(--border)) center bottom / 90% 1px no-repeat;
-    border-color:transparent;box-shadow:none;
-  }
-  .quotes .quote-row:not(.active)::before {display:none}
-  .quotes .quote-row:hover:not(.active) {background:#ffeabc0b}
+  /* Individual quote cards sit directly on the sky, on the same rhythm as the hubs. */
+  .layout-horizontal .quote-row {border-radius:14px}
+  .layout-horizontal .quote-row:not(.active)::before {display:none}
+  .layout-horizontal .quote-row:hover {translate:0 -1px}
   .nebula-viewport:not(.panning) .nebula-stage {transition:transform .32s var(--ease)}
 }
 @media(max-width:1180px) {

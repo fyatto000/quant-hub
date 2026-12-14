@@ -221,10 +221,64 @@ input::placeholder,textarea::placeholder {color:#aea799}
 .layout-vertical .micro {width:46px}
 
 /* Research, review and trading pages */
+/* Keep the diagnostics visible beside sentiment at the top of the evolution tab. */
+.alpha-overview {
+  display:grid;
+  grid-template-columns:minmax(0,1.16fr) minmax(0,1fr);
+  gap:16px;
+  margin-bottom:14px;
+}
+.alpha-overview > .card {min-width:0;container-type:inline-size}
+.alpha-overview .pane-header > div:first-child {flex:1 1 290px}
+.alpha-overview .pane-header button {flex:none}
+.alpha-overview .title-row {flex-wrap:wrap;gap:5px 10px}
+.alpha-overview .alpha-grid {grid-template-columns:minmax(0,1.08fr) minmax(0,1fr)}
+.alpha-overview .alpha-grid > div {min-width:0}
+.alpha-overview .kpi-row-5 {grid-template-columns:repeat(5,minmax(0,1fr))}
+.alpha-overview .kpi-val {font-size:clamp(15px,2.15cqi,20px);overflow-wrap:anywhere}
+.alpha-overview .kpi {padding:9px 10px}
+.alpha-overview .ladder-row {flex-wrap:wrap;gap:3px 8px}
+#sent-ladder {max-height:210px;overflow-y:auto;margin-bottom:8px}
+.hub-shortcut {display:none;text-decoration:none}
+#ev-hub-card {scroll-margin-top:12px}
+.hub-topics {color:var(--gold);font-size:12px}
+.evolution-diagnostics {
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:12px;
+  margin-top:14px;
+  overflow-wrap:anywhere;
+}
+.evolution-diagnostics .badge-pill {max-width:100%;white-space:normal}
+.evolution-diagnostics :is(#ev-rules-badge,.btn-ev-rule-toggle) {flex:none}
+@container (max-width: 715px) {
+  .alpha-overview .kpi-row {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .alpha-overview .kpi-row-5 {grid-template-columns:repeat(6,minmax(0,1fr))}
+  .alpha-overview .kpi-row-5 .kpi {grid-column:span 2}
+  .alpha-overview .kpi-row-5 .kpi:nth-child(n+4) {grid-column:span 3}
+}
+@container (max-width: 535px) {
+  .alpha-overview .alpha-grid {grid-template-columns:minmax(0,1fr)}
+  .alpha-overview .kpi-row-5 {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .alpha-overview .kpi-row-5 .kpi:nth-child(n) {grid-column:auto}
+  .alpha-overview .kpi-row-5 .kpi:last-child {grid-column:span 2}
+}
+@container (max-width: 490px) {
+  .evolution-diagnostics {grid-template-columns:minmax(0,1fr)}
+}
+@media(max-width:1100px) {
+  .alpha-overview {grid-template-columns:minmax(0,1fr)}
+  .hub-shortcut {display:inline-flex;align-items:center}
+  #sent-ladder {max-height:140px}
+}
 .workbench-watchbar {background:#1f1e1cdd; padding:12px 15px}
 .workbench-watchbar .strip-label {font-size:14px; font-weight:600}
-.watchlist {position:relative; width:100%; flex-wrap:nowrap; padding:1px 0 5px; overflow:auto;scrollbar-color:#7e6844 transparent}
-.chip-item {flex:none;background:#252422; border-radius:7px}
+.watchlist {position:relative; width:100%; flex-wrap:nowrap; padding:9px 5px 7px; overflow-x:auto; overflow-y:hidden; scrollbar-width:thin; scrollbar-color:#7e6844 transparent}
+.chip-item {flex:none;background:#252422;border-radius:7px;white-space:nowrap}
+.watchlist:focus-visible {outline:1px solid var(--gold);outline-offset:2px;border-radius:8px}
+/* Keep both buttons on the same moving surface as the chip. */
+.watchlist .chip-item button:enabled:is(:hover,:active) {translate:none}
+.watchlist .chip-item:focus-within {border-color:var(--gold-border)}
 .chip-item.active {background:#373632}
 #watchlist-preload-badge {margin-right:auto}
 #active-meta {margin-top:6px}

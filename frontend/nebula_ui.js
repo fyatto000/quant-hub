@@ -398,7 +398,6 @@
     const col2 = el("nebula-col-2");
     const col3 = el("nebula-col-3");
     if (!q || !col2 || !col3) return;
-    col2.classList.toggle("quotes", uiState.activeHub === "watchlist" && q.state.watchlist?.length > 0);
     Atlas.closeChart();
     const accent = HUB_ACCENTS[uiState.activeHub] || "#f2d594";
     el("nebula-stage")?.style.setProperty("--hub-accent", accent);
