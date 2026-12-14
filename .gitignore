@@ -1,0 +1,24 @@
+# Virtual environment & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Local SQLite database, WAL logs, exports & OHLCV/Parquet market data
+data/
+
+# Pretrained weights (downloaded on first run or copied locally)
+models/
+
+# Secrets, env & logs
+.env
+.env.*
+*.log
+
+# OS / IDE artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

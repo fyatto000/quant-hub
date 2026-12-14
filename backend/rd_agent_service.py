@@ -1,0 +1,621 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import re
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import httpx
+import numpy as np
+import pandas as pd
+
+from .backtest_engine import (
+    _build_panel,
+    _compute_factor_matrix,
+    compute_max_factor_corr,
+    evaluate_factor_with_matrix,
+)
+from .factor_engine import (
+    FactorExecutionError,
+    FactorSecurityError,
+    LookaheadBiasError,
+    get_active_factors,
+    list_factors,
+    save_factor,
+    save_rd_run,
+)
+from .quant_universe import POOLS, load_pool_frames, sync_pool_data
+from .review_db import get_review_summary, settle_due_predictions
+from .validation_gate import evaluate_validation_gate
+
+DEEPSEEK_API_URL = "https://api.deepseek.com/v1/chat/completions"
+_ACTIVE_EVOLVE_TASK: str | None = None
+
+
+def _sse(payload: dict[str, Any]) -> str:
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _read_deepseek_key() -> str:
+    cred_path = Path.home() / ".tauric" / "tradingagents" / "credentials.json"
+    if not cred_path.exists():
+        raise RuntimeError(f"未找到凭据文件 {cred_path}，请先配置 DeepSeek API Key")
+    data = json.loads(cred_path.read_text(encoding="utf-8"))
+    key = data.get("deepseek") if isinstance(data, dict) else None
+    if not isinstance(key, str) or not key.strip():
+        raise RuntimeError("credentials.json 中尚未配置 deepseek 密钥")
+    return key.strip()
+
+
+def _compute_factor_health(cand_mat: pd.DataFrame) -> dict[str, Any]:
+    """VibeQuant-style deterministic Critic checks on OOS factor distribution & turnover."""
+    if cand_mat is None or cand_mat.empty:
+        return {
+            "nan_ratio_pct": 100.0,
+            "abs_skewness": None,
+            "rank_autocorr_5d": None,
+            "health_warnings": ["因子输出矩阵为空"],
+        }
+    oos_slice = cand_mat.iloc[int(len(cand_mat) * 0.55) :]
+    arr = oos_slice.to_numpy(dtype="float64")
+    total_cells = max(1, arr.size)
+    finite_mask = np.isfinite(arr)
+    nan_ratio_pct = round((1.0 - float(np.sum(finite_mask)) / total_cells) * 100.0, 2)
+
+    skews: list[float] = []
+    for row in arr[::2]:
+        v = row[np.isfinite(row)]
+        if len(v) >= 8 and float(np.std(v)) > 1e-12:
+            m = float(np.mean(v))
+            s = float(np.std(v))
+            skews.append(abs(float(np.mean(((v - m) / s) ** 3))))
+    abs_skewness = round(float(np.mean(skews)), 2) if skews else None
+
+    ranked = oos_slice.rank(axis=1, pct=True)
+    ac_vals: list[float] = []
+    if len(ranked) > 6:
+        for i in range(5, len(ranked), 3):
+            cur = ranked.iloc[i]
+            prev = ranked.iloc[i - 5]
+            both = cur.notna() & prev.notna()
+            if int(both.sum()) >= 6:
+                c_val = float(cur[both].corr(prev[both]))
+                if math.isfinite(c_val):
+                    ac_vals.append(c_val)
+    rank_autocorr_5d = round(float(np.mean(ac_vals)), 3) if ac_vals else None
+
+    warnings: list[str] = []
+    if nan_ratio_pct > 35.0:
+        warnings.append(f"样本外缺失率偏高 ({nan_ratio_pct:.1f}%)")
+    if abs_skewness is not None and abs_skewness > 6.0:
+        warnings.append(f"截面偏度极端 (|skew|={abs_skewness:.2f}，建议加 np.clip/log1p 抗极端值)")
+    if rank_autocorr_5d is not None and rank_autocorr_5d < 0.15:
+        warnings.append(f"5日秩自相关偏低 ({rank_autocorr_5d:.2f}，信号翻转快/换手偏高)")
+    if float(np.std(arr[finite_mask])) < 1e-10 if np.any(finite_mask) else True:
+        warnings.append("有效因子值近似常量，缺乏截面区分度")
+
+    return {
+        "nan_ratio_pct": nan_ratio_pct,
+        "abs_skewness": abs_skewness,
+        "rank_autocorr_5d": rank_autocorr_5d,
+        "health_warnings": warnings,
+    }
+
+
+def _extract_json_obj(raw: str) -> dict[str, Any]:
+    text = raw.strip()
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+
+    m = re.search(r"\{.*\}", text, flags=re.DOTALL)
+    if not m:
+        raise ValueError(f"模型未返回有效的 JSON 对象: {text[:240]}")
+    parsed = json.loads(m.group(0))
+    if not isinstance(parsed, dict):
+        raise ValueError("模型返回的 JSON 不是对象格式")
+    return parsed
+
+
+async def _call_deepseek(
+    api_key: str,
+    llm_model: str,
+    messages: list[dict[str, str]],
+) -> dict[str, Any]:
+    async with httpx.AsyncClient(timeout=90.0) as client:
+        resp = await client.post(
+            DEEPSEEK_API_URL,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": llm_model,
+                "messages": messages,
+                "response_format": {"type": "json_object"},
+                "temperature": 0.4,
+            },
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+    content = payload["choices"][0]["message"]["content"]
+    return _extract_json_obj(content)
+
+
+def _format_context_prompt(
+    *,
+    pool_id: str,
+    rebalance_days: int,
+    focus_note: str,
+    mistakes: list[dict[str, Any]],
+    factors: list[dict[str, Any]],
+    round_feedback: list[str],
+    round_no: int,
+) -> str:
+    mistake_lines = [
+        f"- #{m['id']} {m['symbol']}({m.get('name') or ''}) {m['base_date']}->{m['target_date']} 方向={m['direction']} 实际={m.get('actual_return_pct')}% | 教训: {m.get('error_note') or m.get('rationale', '')[:80]}"
+        for m in mistakes[:6]
+    ]
+    active_lines = [
+        f"- {f['name']} ({f['title']}): OOS_RankIC={((f.get('metrics') or {}).get('oos_rank_ic'))}, ICIR={((f.get('metrics') or {}).get('oos_icir'))}, 超额年化={((f.get('metrics') or {}).get('oos_excess_ann_return_pct'))}%"
+        for f in factors
+        if f["status"] == "active"
+    ]
+    rejected_lines = [
+        f"- {f['name']} ({f['title']}): 状态={f['status']} | 诊断={f.get('feedback') or '无'}"
+        for f in factors
+        if f["status"] in ("rejected", "candidate")
+    ][:8]
+
+    parts = [
+        f"你正在执行 RD-Agent 第 {round_no} 轮 A股/ETF Alpha 因子研发。",
+        f"目标资产池：{POOLS[pool_id]['label']}，调仓持有周期：{rebalance_days} 个交易日。",
+        f"用户研究偏好：{focus_note.strip() or '无特定偏好，请围绕低回撤、高RankIC、低相关性设计稳健因子'}",
+        "\n【历史实盘错题本（请从失误教训中提炼风控/反转/量价灵感）】\n"
+        + ("\n".join(mistake_lines) if mistake_lines else "- 暂无已结算错题，可重点结合量价微结构与波动调整趋势。"),
+        "\n【当前已入库活跃因子（严禁与它们高度同质，需争取最大相关性 < 0.85）】\n"
+        + ("\n".join(active_lines) if active_lines else "- 暂无"),
+        "\n【近期淘汰/候选因子及失败诊断（请吸取教训，勿重复同类低效思路）】\n"
+        + ("\n".join(rejected_lines) if rejected_lines else "- 暂无"),
+    ]
+    if round_feedback:
+        parts.append("\n【本轮次前序实验反馈】\n" + "\n".join(round_feedback))
+
+    parts.append(
+        """
+【VibeQuant 机构级研究与防过拟合纪律】
+1. 经济学直觉优先：必须基于 Fama-French / AQR 风险溢价、行为金融过度反应、资金微结构或波动率收敛逻辑构建（禁止无意义的算式拼接）。
+2. 抗极端值与分布健康：A股存在涨跌停与极端放量，优先对比率型特征施加 `.clip(...)`、`np.log1p(...)` 或滚动排名 `.rolling(...).mean()` 平滑，避免截面偏度过大。
+3. 换手率与 T+1 适配：调仓周期为 5~10 日，鼓励 10~40 日平滑窗口或 EMA 阻尼，避免高频噪音引发高换手损耗。
+4. 简洁抗过拟合（Bailey & Lopez de Prado 准则）：核心自由参数不超过 3 个，严禁拟合魔法常数；避开与活跃库高相关（>=0.85）的同质因子。
+
+【严格编码与返回规范】
+请严格返回一个 JSON 对象，字段必须包含：
+- "name": 英文蛇形标识（如 "amihud_liq_mom_15"）
+- "title": 简短中文名称（15字以内）
+- "hypothesis": 金融经济学逻辑假设（说明为何能在未来5日产生正超额收益且避免过拟合）
+- "code": 完整 Python 函数代码字符串，必须满足以下硬约束：
+  1. 必须定义 `def compute_factor(df):` 并返回与 `df` 等长的一维 `pd.Series`（数值越大代表预期未来收益越高）。
+  2. 可用列仅限 `df['open']`, `df['high']`, `df['low']`, `df['close']`, `df['volume']`, `df['amount']`；环境中已预置 `pd` 和 `np`。
+  3. 严禁写任何 `import` 语句，严禁使用双下划线属性。
+  4. **严禁未来函数**：严禁 `.shift(-k)`、`.bfill()`、`fillna(method='bfill')`；**严禁对整列做全局 `df['close'].mean()` 或 `.std()`**，所有统计量必须使用 `.rolling(N, min_periods=...)`、`.ewm(span=N)`、`.pct_change(N)` 或正数 `.shift(k)`。
+  5. 注意除零保护（分母加 `+ 1e-8`）。
+"""
+    )
+    return "\n".join(parts)
+
+
+async def stream_rd_evolution(
+    pool_id: str = "etf_core",
+    rounds: int = 2,
+    llm_model: str = "deepseek-flash",
+    rebalance_days: int = 5,
+    focus_note: str = "",
+    _nested: bool = False,
+) -> AsyncIterator[str]:
+    global _ACTIVE_EVOLVE_TASK
+    rounds = max(1, min(rounds, 5))
+    if pool_id not in POOLS:
+        yield _sse({"type": "rd_error", "message": f"未知资产池: {pool_id}"})
+        return
+
+    acquired = False
+    if not _nested:
+        if _ACTIVE_EVOLVE_TASK:
+            yield _sse(
+                {
+                    "type": "rd_error",
+                    "message": f"已有任务「{_ACTIVE_EVOLVE_TASK}」正在运行，请等待其完成或停止后再试，避免并发冲突。",
+                }
+            )
+            return
+        _ACTIVE_EVOLVE_TASK = "RD-Agent 自动进化"
+        acquired = True
+
+    try:
+        try:
+            api_key = _read_deepseek_key()
+        except Exception as exc:
+            yield _sse({"type": "rd_error", "message": str(exc)})
+            return
+
+        yield _sse(
+            {
+                "type": "rd_started",
+                "pool_id": pool_id,
+                "pool_label": POOLS[pool_id]["label"],
+                "rounds": rounds,
+                "llm_model": llm_model,
+                "rebalance_days": rebalance_days,
+            }
+        )
+
+        if not _nested:
+            yield _sse({"type": "rd_status", "message": "正在自动结算到期复盘预测并刷新错题本..."})
+            try:
+                s_res = await asyncio.to_thread(settle_due_predictions)
+                if s_res.get("settled_count", 0) > 0:
+                    yield _sse({"type": "rd_status", "message": f"已先行结算 {s_res['settled_count']} 条到期预测并更新错题本"})
+            except Exception:
+                pass
+
+        yield _sse({"type": "rd_status", "message": f"正在异步加载 {POOLS[pool_id]['label']} 行情与构建验证面板..."})
+        frames, meta, sync_errors = await asyncio.to_thread(
+            load_pool_frames, pool_id=pool_id, lookback_days=480, force_refresh=False
+        )
+        if not _nested and frames:
+            try:
+                from .sentiment_service import _recent_trade_date_str
+
+                expected_td = _recent_trade_date_str()
+                pool_latest = max((str(v.get("last_date") or "") for v in meta.values()), default="")
+                if not pool_latest or pool_latest < expected_td:
+                    yield _sse({"type": "rd_status", "message": f"检测到行情池缓存({pool_latest or '旧'})落后于 {expected_td}，正在自动同步最新日线..."})
+                    frames, meta, sync_errors = await asyncio.to_thread(
+                        load_pool_frames, pool_id=pool_id, lookback_days=480, force_refresh=True
+                    )
+            except Exception:
+                pass
+        if len(frames) < 6:
+            yield _sse({"type": "rd_error", "message": f"有效行情标的不足 ({len(frames)})，请先同步行情池"})
+            return
+
+        panel = await asyncio.to_thread(_build_panel, frames, meta, rebalance_days=rebalance_days)
+        active_factors = await asyncio.to_thread(get_active_factors)
+
+        def _precompute_active() -> dict[str, Any]:
+            mats: dict[str, Any] = {}
+            for af in active_factors:
+                try:
+                    mats[af["name"]] = _compute_factor_matrix(af["code"], panel)
+                except Exception:
+                    continue
+            return mats
+
+        active_matrices = await asyncio.to_thread(_precompute_active)
+        review_sum = await asyncio.to_thread(get_review_summary, limit=15)
+        mistakes = review_sum.get("mistakes", [])
+        all_factors_snapshot = await asyncio.to_thread(list_factors)
+        round_feedback: list[str] = []
+        round_results: list[dict[str, Any]] = []
+        promoted_count = 0
+
+        system_msg = {
+            "role": "system",
+            "content": "你是精通微软 RD-Agent 与 Qlib 量化体系的资深 A股/ETF 多因子研究员，严格输出合法 JSON，不泄露任何未来函数。",
+        }
+
+        for rno in range(1, rounds + 1):
+            yield _sse({"type": "rd_round_start", "round": rno, "total_rounds": rounds})
+            user_prompt = _format_context_prompt(
+                pool_id=pool_id,
+                rebalance_days=rebalance_days,
+                focus_note=focus_note,
+                mistakes=mistakes,
+                factors=all_factors_snapshot,
+                round_feedback=round_feedback,
+                round_no=rno,
+            )
+
+            try:
+                proposal = await _call_deepseek(
+                    api_key,
+                    llm_model,
+                    [system_msg, {"role": "user", "content": user_prompt}],
+                )
+            except Exception as exc:
+                err_msg = f"第 {rno} 轮调用 {llm_model} 失败: {exc}"
+                yield _sse({"type": "rd_error", "message": err_msg})
+                round_feedback.append(err_msg)
+                continue
+
+            name = str(proposal.get("name") or f"rd_factor_r{rno}").strip()
+            title = str(proposal.get("title") or name).strip()
+            hypothesis = str(proposal.get("hypothesis") or "").strip()
+            code = str(proposal.get("code") or "").strip()
+
+            yield _sse(
+                {
+                    "type": "rd_hypothesis",
+                    "round": rno,
+                    "name": name,
+                    "title": title,
+                    "hypothesis": hypothesis,
+                }
+            )
+            yield _sse({"type": "rd_code", "round": rno, "name": name, "code": code})
+
+            # Evaluate with up to 2 LLM self-repair attempts on AST/lookahead/runtime errors
+            metrics: dict[str, Any] | None = None
+            cand_mat = None
+            last_err: str | None = None
+
+            for attempt in range(3):
+                try:
+                    metrics, cand_mat = await asyncio.to_thread(
+                        evaluate_factor_with_matrix,
+                        code,
+                        frames,
+                        meta,
+                        rebalance_days=rebalance_days,
+                        top_k=5,
+                        panel=panel,
+                        n_trials=max(1, len(all_factors_snapshot) + rno),
+                        n_perms=150,
+                    )
+                    last_err = None
+                    break
+                except (FactorSecurityError, LookaheadBiasError, FactorExecutionError, Exception) as exc:
+                    last_err = str(exc)
+                    if attempt >= 2:
+                        break
+                    yield _sse(
+                        {
+                            "type": "rd_repair",
+                            "round": rno,
+                            "attempt": attempt + 1,
+                            "error": last_err,
+                        }
+                    )
+                    repair_prompt = (
+                        f"你刚才编写的因子 `{name}` 未通过安全沙箱 / 防未来函数 / 回测验证：\n"
+                        f"错误信息：{last_err}\n\n"
+                        f"原代码：\n```python\n{code}\n```\n\n"
+                        "请修复该错误，确保仅使用严格因果滚动计算（禁止全局统计量、禁止 import、禁止负向 shift），并返回完整 JSON 对象（含 name, title, hypothesis, code）。"
+                    )
+                    try:
+                        repaired = await _call_deepseek(
+                            api_key,
+                            llm_model,
+                            [system_msg, {"role": "user", "content": repair_prompt}],
+                        )
+                        code = str(repaired.get("code") or code).strip()
+                        hypothesis = str(repaired.get("hypothesis") or hypothesis).strip()
+                        yield _sse({"type": "rd_code", "round": rno, "name": name, "code": code})
+                    except Exception as rep_exc:
+                        last_err = f"{last_err} | 自动修复请求失败: {rep_exc}"
+                        break
+
+            if last_err is not None or metrics is None or cand_mat is None:
+                feedback = f"未通过防未来函数或代码执行检查：{last_err}"
+                saved = await asyncio.to_thread(
+                    save_factor,
+                    name=name,
+                    title=title,
+                    category="rd_agent",
+                    hypothesis=hypothesis,
+                    code=code,
+                    status="rejected",
+                    metrics=None,
+                    feedback=feedback,
+                    round_no=rno,
+                )
+                all_factors_snapshot.insert(0, saved)
+                round_feedback.append(f"第{rno}轮 {saved['name']} 失败：{feedback}")
+                round_results.append({"round": rno, "factor": saved, "decision": "rejected"})
+                yield _sse(
+                    {
+                        "type": "rd_decision",
+                        "round": rno,
+                        "factor_id": saved.get("id"),
+                        "name": saved.get("name"),
+                        "title": title,
+                        "decision": "rejected",
+                        "feedback": feedback,
+                        "metrics": None,
+                    }
+                )
+                continue
+
+            max_corr, corr_name = await asyncio.to_thread(compute_max_factor_corr, cand_mat, active_matrices)
+            health = await asyncio.to_thread(_compute_factor_health, cand_mat)
+            metrics["max_corr_with_active"] = max_corr
+            metrics["most_correlated_factor"] = corr_name
+            metrics["factor_health"] = health
+
+            oos_ic = metrics.get("oos_rank_ic") or 0.0
+            oos_icir = metrics.get("oos_icir") or 0.0
+            excess_ann = metrics.get("oos_excess_ann_return_pct") or 0.0
+            hold_ic = metrics.get("holdout_rank_ic") or 0.0
+            hold_excess = metrics.get("holdout_excess_ann_return_pct") or 0.0
+            perm_p = float(metrics.get("perm_p_value") or 1.0)
+            dsr_p = float(metrics.get("dsr_prob") or 0.0)
+            trials_n = int(metrics.get("n_trials") or len(all_factors_snapshot) + 1)
+
+            gate = evaluate_validation_gate(
+                is_rank_ic=float(metrics.get("is_rank_ic") or 0.0),
+                oos_rank_ic=oos_ic,
+                oos_icir=oos_icir,
+                oos_excess_ann_return_pct=excess_ann,
+                holdout_rank_ic=hold_ic,
+                holdout_icir=float(metrics.get("holdout_icir") or 0.0),
+                holdout_excess_ann_return_pct=hold_excess,
+                perm_p_value=perm_p,
+                dsr_prob=dsr_p,
+                n_trials=trials_n,
+                max_corr=max_corr,
+            )
+            metrics["validation_gate"] = gate
+
+            health_note = ""
+            if health.get("health_warnings"):
+                health_note = f" | 分布健康提示：{'；'.join(health['health_warnings'])}"
+
+            if gate["passed"] and float(health.get("nan_ratio_pct") or 0.0) <= 45.0:
+                decision = "active"
+                promoted_count += 1
+                feedback = (
+                    f"晋升活跃库 [质检 {gate['grade']} 级]：OOS RankIC={oos_ic:+.4f}, ICIR={oos_icir:.2f}, "
+                    f"Holdout 留出 IC={hold_ic:+.4f}(超额{hold_excess:+.1f}%), 排列检验 p={perm_p:.3f}, "
+                    f"DSR={dsr_p * 100:.0f}%, 最大相关性={max_corr:.2f} (<0.85)。{health_note}"
+                )
+            elif gate["grade"] == "C" or (gate["passed"] and float(health.get("nan_ratio_pct") or 0.0) > 45.0):
+                decision = "candidate"
+                feedback = (
+                    f"存入候选池 [质检 {gate['grade']} 级]：OOS RankIC={oos_ic:+.4f}, Holdout IC={hold_ic:+.4f}, p={perm_p:.3f}（未全过严格晋升门槛："
+                    + "；".join(gate["reasons"] or ["仅满足候选基准"])
+                    + f"）。{health_note}"
+                )
+            else:
+                decision = "rejected"
+                feedback = "淘汰原因 [质检 D 级]：" + "；".join(gate["reasons"] or ["防过拟合质检未通过"]) + health_note
+
+            saved = await asyncio.to_thread(
+                save_factor,
+                name=name,
+                title=title,
+                category="rd_agent",
+                hypothesis=hypothesis,
+                code=code,
+                status=decision,
+                metrics=metrics,
+                feedback=feedback,
+                round_no=rno,
+            )
+            all_factors_snapshot.insert(0, saved)
+            if decision == "active":
+                active_matrices[saved["name"]] = cand_mat
+
+            round_feedback.append(f"第{rno}轮 {saved['name']}({title}) -> {decision}：{feedback}")
+            round_results.append({"round": rno, "factor": saved, "decision": decision})
+            yield _sse(
+                {
+                    "type": "rd_decision",
+                    "round": rno,
+                    "factor_id": saved.get("id"),
+                    "name": saved.get("name"),
+                    "title": title,
+                    "decision": decision,
+                    "feedback": feedback,
+                    "metrics": metrics,
+                }
+            )
+
+        run_summary = {
+            "pool_id": pool_id,
+            "rounds": rounds,
+            "promoted_count": promoted_count,
+            "sync_errors": len(sync_errors),
+            "results": [
+                {
+                    "round": x["round"],
+                    "name": x["factor"]["name"],
+                    "title": x["factor"]["title"],
+                    "decision": x["decision"],
+                    "metrics": x["factor"].get("metrics"),
+                }
+                for x in round_results
+            ],
+        }
+        await asyncio.to_thread(
+            save_rd_run,
+            pool_id=pool_id,
+            llm_model=llm_model,
+            rounds=rounds,
+            promoted_count=promoted_count,
+            summary=run_summary,
+        )
+        yield _sse({"type": "rd_done", **run_summary})
+    except Exception as exc:
+        yield _sse({"type": "rd_error", "message": f"RD-Agent 运行异常: {exc}"})
+    finally:
+        if acquired:
+            _ACTIVE_EVOLVE_TASK = None
+
+
+async def stream_daily_evolve(
+    pool_id: str = "ashare_core",
+    llm_model: str = "deepseek-flash",
+    rebalance_days: int = 5,
+) -> AsyncIterator[str]:
+    global _ACTIVE_EVOLVE_TASK
+    if pool_id not in POOLS:
+        yield _sse({"type": "rd_error", "message": f"未知资产池: {pool_id}"})
+        return
+
+    if _ACTIVE_EVOLVE_TASK:
+        yield _sse(
+            {
+                "type": "rd_error",
+                "message": f"已有任务「{_ACTIVE_EVOLVE_TASK}」正在运行，请等待其完成或停止后再试。",
+            }
+        )
+        return
+
+    _ACTIVE_EVOLVE_TASK = "每日一键复盘与进化"
+    try:
+        yield _sse({"type": "daily_started", "pool_id": pool_id, "pool_label": POOLS[pool_id]["label"]})
+        yield _sse({"type": "rd_status", "message": "正在异步结算到期预测并核对历史错题..."})
+        settled = await asyncio.to_thread(settle_due_predictions)
+        summary = await asyncio.to_thread(get_review_summary, limit=15)
+        yield _sse(
+            {
+                "type": "daily_settle",
+                "settled_count": settled.get("settled_count", 0),
+                "skipped_count": settled.get("skipped_count", 0),
+                "win_rate_pct": summary.get("win_rate_pct"),
+                "pending_count": summary.get("pending_count", 0),
+                "mistakes_count": len(summary.get("mistakes") or []),
+            }
+        )
+
+        yield _sse({"type": "rd_status", "message": f"正在异步同步 {POOLS[pool_id]['label']} 收盘日线并更新 Parquet..."})
+        sync_res = await asyncio.to_thread(sync_pool_data, pool_id=pool_id, lookback_days=480, force_refresh=True)
+        yield _sse(
+            {
+                "type": "daily_sync",
+                "pool_id": pool_id,
+                "pool_label": sync_res.get("pool_label"),
+                "loaded": sync_res.get("loaded", 0),
+                "requested": sync_res.get("requested", 0),
+                "latest_date": sync_res.get("latest_date"),
+            }
+        )
+
+        wr = summary.get("win_rate_pct")
+        wr_text = f"{wr}%" if wr is not None else "暂无"
+        focus_note = (
+            f"今日每日自动进化：当前复盘样本胜率 {wr_text}，请重点针对近期错题本中的假突破/追高失误"
+            f"设计高胜率低回撤新因子。"
+        )
+        async for chunk in stream_rd_evolution(
+            pool_id=pool_id,
+            rounds=1,
+            llm_model=llm_model,
+            rebalance_days=rebalance_days,
+            focus_note=focus_note,
+            _nested=True,
+        ):
+            yield chunk
+
+        yield _sse({"type": "daily_done", "pool_id": pool_id})
+    except Exception as exc:
+        yield _sse({"type": "rd_error", "message": f"每日一键复盘与进化异常: {exc}"})
+    finally:
+        _ACTIVE_EVOLVE_TASK = None

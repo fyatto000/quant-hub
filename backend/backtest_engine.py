@@ -1,0 +1,1178 @@
+from __future__ import annotations
+
+import math
+import sqlite3
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from lightgbm import LGBMRegressor
+from scipy.stats import spearmanr
+
+from .config import DB_PATH
+from .factor_engine import (
+    execute_factor_safe,
+    get_active_factors,
+    list_factors,
+    update_factor_metrics,
+    verify_no_lookahead,
+)
+from .fundamentals_store import load_fundamentals_df
+from .quant_universe import POOLS, load_pool_frames
+from .strategy_policy import (
+    PortfolioPolicy,
+    REGIME_LABELS,
+    evaluate_holding_exit,
+    map_sentiment_cycle_to_regime,
+)
+from .validation_gate import (
+    compute_deflated_sharpe,
+    compute_fast_rank_ic,
+    evaluate_validation_gate,
+    run_permutation_test,
+)
+
+
+def _clean_num(val: Any, digits: int = 4) -> float | None:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f):
+        return None
+    return round(f, digits)
+
+
+def sanitize_json(obj: Any) -> Any:
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, dict):
+        return {k: sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [sanitize_json(v) for v in obj]
+    if isinstance(obj, (np.floating, float)):
+        return float(obj) if math.isfinite(float(obj)) else None
+    if isinstance(obj, (np.integer, int)):
+        return int(obj)
+    return obj
+
+
+def _limit_up_threshold(canonical_key: str) -> float:
+    code = canonical_key.split(":")[-1]
+    if code.startswith(("300", "301", "688", "689", "588")) or code == "159915":
+        return 1.195
+    return 1.095
+
+
+def _build_panel(
+    frames: dict[str, pd.DataFrame],
+    meta: dict[str, dict[str, Any]],
+    rebalance_days: int,
+) -> dict[str, Any]:
+    symbols = list(frames.keys())
+    all_dates_set: set[pd.Timestamp] = set()
+    norm_frames: dict[str, pd.DataFrame] = {}
+
+    for sym, df in frames.items():
+        d = df.copy()
+        d["date"] = pd.to_datetime(d["date"]).dt.tz_localize(None).dt.normalize()
+        d = d.sort_values("date").drop_duplicates(subset=["date"], keep="last").reset_index(drop=True)
+        norm_frames[sym] = d
+        all_dates_set.update(d["date"].tolist())
+
+    all_dates = sorted(all_dates_set)
+    idx = pd.DatetimeIndex(all_dates)
+
+    open_df = pd.DataFrame(index=idx, columns=symbols, dtype="float64")
+    close_df = pd.DataFrame(index=idx, columns=symbols, dtype="float64")
+    for sym, d in norm_frames.items():
+        s = d.set_index("date")
+        open_df[sym] = s["open"]
+        close_df[sym] = s["close"]
+
+    min_valid = max(5, int(len(symbols) * 0.6))
+    valid_mask = close_df.notna().sum(axis=1) >= min_valid
+    idx = idx[valid_mask]
+    open_df = open_df.loc[idx]
+    close_df = close_df.loc[idx]
+
+    if len(idx) < max(60, rebalance_days + 40):
+        raise ValueError(f"有效共同交易日不足 ({len(idx)} 天)，无法开展严谨 Walk-Forward 回测")
+
+    next_open = open_df.shift(-1)
+    exit_open = open_df.shift(-1 - rebalance_days)
+    gross_fwd = exit_open / next_open - 1.0
+
+    # Unbuyable filter: next trading day open already hits A-share daily limit-up
+    unbuyable_df = pd.DataFrame(False, index=idx, columns=symbols)
+    cost_rate: dict[str, float] = {}
+    for sym in symbols:
+        thresh = _limit_up_threshold(sym)
+        unbuyable_df[sym] = next_open[sym] >= (close_df[sym] * thresh)
+        is_etf = bool((meta.get(sym) or {}).get("is_etf", False))
+        # Commission 0.025% + Slippage 0.1% each way; Stock stamp duty 0.05% on sell
+        cost_rate[sym] = 0.0025 if is_etf else 0.0030
+
+    net_fwd = gross_fwd.copy()
+    for sym in symbols:
+        c_rt = cost_rate[sym]
+        net_fwd[sym] = (exit_open[sym] * (1.0 - c_rt * 0.5)) / (next_open[sym] * (1.0 + c_rt * 0.5)) - 1.0
+
+    return {
+        "dates": idx,
+        "symbols": symbols,
+        "frames": norm_frames,
+        "open": open_df,
+        "close": close_df,
+        "next_open": next_open,
+        "exit_open": exit_open,
+        "gross_fwd": gross_fwd,
+        "net_fwd": net_fwd,
+        "unbuyable": unbuyable_df,
+        "cost_rate": cost_rate,
+    }
+
+
+def _compute_factor_matrix(code: str, panel: dict[str, Any]) -> pd.DataFrame:
+    idx = panel["dates"]
+    symbols = panel["symbols"]
+    mat = pd.DataFrame(index=idx, columns=symbols, dtype="float64")
+    for sym in symbols:
+        d = panel["frames"][sym]
+        ser = execute_factor_safe(code, d)
+        aligned = pd.Series(ser.to_numpy(dtype="float64"), index=pd.DatetimeIndex(d["date"]))
+        mat[sym] = aligned.reindex(idx)
+    return mat
+
+
+def _calc_rank_ic_series(score_df: pd.DataFrame, target_df: pd.DataFrame) -> pd.Series:
+    return compute_fast_rank_ic(score_df, target_df)
+
+
+def _simulate_slice_portfolio(
+    score_df: pd.DataFrame,
+    panel: dict[str, Any],
+    start_idx: int,
+    end_idx: int,
+    rebalance_days: int,
+    top_k: int,
+    *,
+    holdout_date_str: str | None = None,
+    policy: PortfolioPolicy | None = None,
+    regime_series: pd.Series | None = None,
+) -> tuple[dict[str, Any], list[float]]:
+    dates = panel["dates"]
+    next_open = panel["next_open"]
+    exit_open = panel["exit_open"]
+    open_df = panel["open"]
+    close_df = panel["close"]
+    unbuyable = panel["unbuyable"]
+    cost_rate = panel["cost_rate"]
+
+    s_idx = max(0, min(start_idx, len(dates) - 1))
+    e_idx = max(s_idx + 1, min(end_idx, len(dates)))
+
+    strat_nav = 1.0
+    bench_nav = 1.0
+    curve_dates: list[str] = [dates[s_idx].strftime("%Y-%m-%d")]
+    curve_strat: list[float] = [1.0]
+    curve_bench: list[float] = [1.0]
+
+    period_returns: list[float] = []
+    bench_returns: list[float] = []
+    turnovers: list[float] = []
+    prev_picks: set[str] = set()
+    prev_weights: dict[str, float] = {}
+    holdings_entry: dict[str, float] = {}
+
+    stop_loss_triggers = 0
+    take_profit_triggers = 0
+    held_through_count = 0
+    anti_chase_filtered = 0
+
+    g = s_idx
+    total_bars = 0
+    while g + 1 + rebalance_days < e_idx:
+        sig_dt = dates[g]
+        exit_dt = dates[g + 1 + rebalance_days]
+
+        scores = score_df.loc[sig_dt].dropna()
+        buyable_ok = (
+            next_open.loc[sig_dt].notna()
+            & exit_open.loc[sig_dt].notna()
+            & (~unbuyable.loc[sig_dt])
+        )
+        candidates = scores[scores.index.isin(buyable_ok[buyable_ok].index)].sort_values(ascending=False)
+
+        bench_valid = next_open.loc[sig_dt].notna() & exit_open.loc[sig_dt].notna()
+        if int(bench_valid.sum()) > 0:
+            b_ret = float((exit_open.loc[sig_dt, bench_valid] / next_open.loc[sig_dt, bench_valid] - 1.0).mean())
+        else:
+            b_ret = 0.0
+
+        if policy is None:
+            picked = list(candidates.index[:top_k])
+            if picked:
+                curr_set = set(picked)
+                if not prev_picks:
+                    turnover = 1.0
+                else:
+                    turnover = len(curr_set - prev_picks) / max(1, len(curr_set))
+                gross_r = float((exit_open.loc[sig_dt, picked] / next_open.loc[sig_dt, picked] - 1.0).mean())
+                avg_cost = float(np.mean([cost_rate[s] for s in picked]))
+                s_ret = gross_r - turnover * avg_cost
+                prev_picks = curr_set
+            else:
+                turnover = 0.0
+                s_ret = 0.0
+        else:
+            rank_cutoff = max(6, top_k + policy.rank_buffer)
+            top_rank_set = set(scores.sort_values(ascending=False).index[:rank_cutoff])
+            kept_weights: dict[str, float] = {}
+            next_entry: dict[str, float] = {}
+            unit_w = 1.0 / max(1, top_k)
+
+            for sym, entry_px in list(holdings_entry.items()):
+                px_in = next_open.loc[sig_dt, sym] if sym in next_open.columns else np.nan
+                px_out = exit_open.loc[sig_dt, sym] if sym in exit_open.columns else np.nan
+                if pd.isna(px_in) or pd.isna(px_out) or float(px_in) <= 0 or entry_px <= 0:
+                    continue
+                pnl_pct = (float(px_in) / entry_px - 1.0) * 100.0
+                action, _sell_frac, _ = evaluate_holding_exit(
+                    pnl_pct,
+                    sym in top_rank_set,
+                    policy,
+                    rank_cutoff=rank_cutoff,
+                )
+                if action == "sell_full":
+                    if pnl_pct <= -policy.stop_loss_pct:
+                        stop_loss_triggers += 1
+                    continue
+                if action == "sell_half":
+                    take_profit_triggers += 1
+                    prev_w = prev_weights.get(sym, unit_w)
+                    kept_weights[sym] = min(unit_w, max(0.0, prev_w * 0.5))
+                    next_entry[sym] = entry_px
+                else:
+                    kept_weights[sym] = min(unit_w, prev_weights.get(sym, unit_w))
+                    next_entry[sym] = entry_px
+                    held_through_count += 1
+
+            is_overheat = False
+            if regime_series is not None and sig_dt in regime_series.index:
+                is_overheat = str(regime_series.loc[sig_dt]) == "overheat"
+
+            new_weights = dict(kept_weights)
+            rem_w = max(0.0, 1.0 - sum(new_weights.values()))
+            for sym in candidates.index:
+                if rem_w < 1e-4 or len(new_weights) >= top_k:
+                    break
+                if sym in new_weights:
+                    continue
+                if is_overheat and g >= 5:
+                    c_now = close_df.iloc[g][sym]
+                    c_prev5 = close_df.iloc[g - 5][sym]
+                    if pd.notna(c_now) and pd.notna(c_prev5) and float(c_prev5) > 0:
+                        ret5_pct = (float(c_now) / float(c_prev5) - 1.0) * 100.0
+                        if ret5_pct > policy.anti_chase_5d_pct:
+                            anti_chase_filtered += 1
+                            continue
+                px_in = float(next_open.loc[sig_dt, sym])
+                alloc = min(unit_w, rem_w)
+                new_weights[sym] = alloc
+                next_entry[sym] = px_in
+                rem_w -= alloc
+
+            total_w = sum(new_weights.values())
+            if total_w > 1e-8:
+                new_weights = {s: w / total_w for s, w in new_weights.items()}
+                if not prev_weights:
+                    turnover = 1.0
+                else:
+                    all_syms = set(prev_weights) | set(new_weights)
+                    turnover = 0.5 * sum(abs(new_weights.get(s, 0.0) - prev_weights.get(s, 0.0)) for s in all_syms)
+
+                gross_r = 0.0
+                surviving_entry: dict[str, float] = {}
+                surviving_weights: dict[str, float] = {}
+                for sym, w in new_weights.items():
+                    px_in = float(next_open.loc[sig_dt, sym])
+                    px_out = float(exit_open.loc[sig_dt, sym])
+                    epx = next_entry.get(sym, px_in)
+                    stop_floor = epx * (1.0 - policy.stop_loss_pct / 100.0)
+                    stopped_px: float | None = None
+                    for k in range(g + 1, min(g + 1 + rebalance_days, len(dates) - 1)):
+                        c_k = close_df.iloc[k][sym]
+                        if pd.notna(c_k) and float(c_k) <= stop_floor:
+                            o_next = open_df.iloc[k + 1][sym]
+                            if pd.notna(o_next) and float(o_next) > 0:
+                                stopped_px = float(o_next)
+                                break
+                    if stopped_px is not None:
+                        sym_ret = stopped_px / px_in - 1.0
+                        stop_loss_triggers += 1
+                    else:
+                        sym_ret = px_out / px_in - 1.0
+                        surviving_entry[sym] = epx
+                        surviving_weights[sym] = w
+                    gross_r += w * sym_ret
+
+                avg_cost = float(sum(w * cost_rate[s] for s, w in new_weights.items()))
+                s_ret = gross_r - turnover * avg_cost
+                prev_weights = surviving_weights
+                holdings_entry = surviving_entry
+            else:
+                turnover = 0.0
+                s_ret = 0.0
+                prev_weights = {}
+                holdings_entry = {}
+
+        strat_nav *= 1.0 + s_ret
+        bench_nav *= 1.0 + b_ret
+        period_returns.append(s_ret)
+        bench_returns.append(b_ret)
+        turnovers.append(turnover)
+        total_bars += rebalance_days
+
+        curve_dates.append(exit_dt.strftime("%Y-%m-%d"))
+        curve_strat.append(round(strat_nav, 4))
+        curve_bench.append(round(bench_nav, 4))
+        g += rebalance_days
+
+    if total_bars > 0 and strat_nav > 0 and bench_nav > 0:
+        ann_factor = 252.0 / total_bars
+        oos_ann = (strat_nav ** ann_factor - 1.0) * 100.0
+        bench_ann = (bench_nav ** ann_factor - 1.0) * 100.0
+        excess_ann = oos_ann - bench_ann
+    else:
+        oos_ann = 0.0
+        bench_ann = 0.0
+        excess_ann = 0.0
+
+    if len(period_returns) >= 2 and np.std(period_returns) > 1e-10:
+        sharpe = float(np.mean(period_returns) / np.std(period_returns) * math.sqrt(252.0 / rebalance_days))
+    else:
+        sharpe = 0.0
+
+    nav_arr = np.asarray(curve_strat, dtype="float64")
+    peaks = np.maximum.accumulate(nav_arr)
+    dd_arr = (nav_arr / np.maximum(peaks, 1e-8) - 1.0) * 100.0
+    max_dd = float(np.min(dd_arr)) if len(dd_arr) else 0.0
+
+    win_rate = float(np.mean([r > b for r, b in zip(period_returns, bench_returns)]) * 100.0) if period_returns else 0.0
+
+    curve_obj: dict[str, Any] = {
+        "dates": curve_dates,
+        "strategy_nav": curve_strat,
+        "benchmark_nav": curve_bench,
+        "split_date": dates[s_idx].strftime("%Y-%m-%d"),
+    }
+    if holdout_date_str:
+        curve_obj["holdout_date"] = holdout_date_str
+
+    stats = {
+        "oos_periods": len(period_returns),
+        "oos_ann_return_pct": _clean_num(oos_ann, 2) or 0.0,
+        "oos_bench_ann_return_pct": _clean_num(bench_ann, 2) or 0.0,
+        "oos_excess_ann_return_pct": _clean_num(excess_ann, 2) or 0.0,
+        "oos_sharpe": _clean_num(sharpe, 2) or 0.0,
+        "oos_max_dd_pct": _clean_num(max_dd, 2) or 0.0,
+        "oos_beat_bench_pct": _clean_num(win_rate, 1) or 0.0,
+        "avg_turnover_pct": _clean_num((np.mean(turnovers) * 100.0) if turnovers else 0.0, 1) or 0.0,
+        "curve": curve_obj,
+    }
+    if policy is not None:
+        stats["policy_parity"] = {
+            "parity_version": "QuantDinger-V2",
+            "rebalance_mode": policy.rebalance_mode,
+            "stop_loss_pct": policy.stop_loss_pct,
+            "take_profit_pct": policy.take_profit_pct,
+            "stop_loss_triggers": stop_loss_triggers,
+            "take_profit_triggers": take_profit_triggers,
+            "held_through_count": held_through_count,
+            "anti_chase_filtered": anti_chase_filtered,
+        }
+    excess_returns = [r - b for r, b in zip(period_returns, bench_returns)]
+    return stats, excess_returns
+
+
+def _simulate_oos_portfolio(
+    score_df: pd.DataFrame,
+    panel: dict[str, Any],
+    split_idx: int,
+    rebalance_days: int,
+    top_k: int,
+) -> dict[str, Any]:
+    stats, _ = _simulate_slice_portfolio(score_df, panel, split_idx, len(panel["dates"]), rebalance_days, top_k)
+    return stats
+
+
+def _summarize_ic(
+    ic_series: pd.Series,
+    split_date: pd.Timestamp,
+    holdout_date: pd.Timestamp | None = None,
+) -> dict[str, float]:
+    is_ic = ic_series[ic_series.index < split_date]
+    if holdout_date is not None:
+        oos_ic = ic_series[(ic_series.index >= split_date) & (ic_series.index < holdout_date)]
+        hold_ic = ic_series[ic_series.index >= holdout_date]
+    else:
+        oos_ic = ic_series[ic_series.index >= split_date]
+        hold_ic = pd.Series(dtype="float64")
+
+    is_mean = float(is_ic.mean()) if len(is_ic) else 0.0
+    oos_mean = float(oos_ic.mean()) if len(oos_ic) else 0.0
+    oos_std = float(oos_ic.std()) if len(oos_ic) > 1 else 0.0
+    oos_icir = (oos_mean / oos_std) if oos_std > 1e-10 else 0.0
+    oos_win = float((oos_ic > 0).mean() * 100.0) if len(oos_ic) else 0.0
+
+    hold_mean = float(hold_ic.mean()) if len(hold_ic) else oos_mean
+    hold_std = float(hold_ic.std()) if len(hold_ic) > 1 else 0.0
+    hold_icir = (hold_mean / hold_std) if hold_std > 1e-10 else 0.0
+    return {
+        "is_rank_ic": _clean_num(is_mean, 4) or 0.0,
+        "oos_rank_ic": _clean_num(oos_mean, 4) or 0.0,
+        "oos_icir": _clean_num(oos_icir, 3) or 0.0,
+        "oos_ic_win_rate_pct": _clean_num(oos_win, 1) or 0.0,
+        "holdout_rank_ic": _clean_num(hold_mean, 4) or 0.0,
+        "holdout_icir": _clean_num(hold_icir, 3) or 0.0,
+    }
+
+
+def _evaluate_score_three_vaults(
+    score_df: pd.DataFrame,
+    panel: dict[str, Any],
+    rebalance_days: int,
+    top_k: int,
+    *,
+    n_trials: int = 1,
+    n_perms: int = 200,
+    ic_ser: pd.Series | None = None,
+    policy: PortfolioPolicy | None = None,
+    regime_series: pd.Series | None = None,
+) -> tuple[dict[str, Any], pd.Series]:
+    dates = panel["dates"]
+    is_end_idx = int(len(dates) * 0.55)
+    holdout_idx = int(len(dates) * 0.80)
+    split_date = dates[is_end_idx]
+    holdout_date = dates[holdout_idx]
+    holdout_str = holdout_date.strftime("%Y-%m-%d")
+
+    ic_series = ic_ser if ic_ser is not None else compute_fast_rank_ic(score_df, panel["net_fwd"])
+    ic_stats = _summarize_ic(ic_series, split_date, holdout_date)
+
+    post_is_stats, post_is_rets = _simulate_slice_portfolio(
+        score_df,
+        panel,
+        is_end_idx,
+        len(dates),
+        rebalance_days,
+        top_k,
+        holdout_date_str=holdout_str,
+        policy=policy,
+        regime_series=regime_series,
+    )
+    holdout_stats, _ = _simulate_slice_portfolio(
+        score_df,
+        panel,
+        holdout_idx,
+        len(dates),
+        rebalance_days,
+        top_k,
+        policy=policy,
+        regime_series=regime_series,
+    )
+    perm_res = run_permutation_test(score_df, panel["net_fwd"], split_date, n_perms=n_perms)
+    dsr_res = compute_deflated_sharpe(post_is_rets, rebalance_days=rebalance_days, n_trials=n_trials)
+
+    gate = evaluate_validation_gate(
+        is_rank_ic=ic_stats["is_rank_ic"],
+        oos_rank_ic=ic_stats["oos_rank_ic"],
+        oos_icir=ic_stats["oos_icir"],
+        oos_excess_ann_return_pct=post_is_stats["oos_excess_ann_return_pct"],
+        holdout_rank_ic=ic_stats["holdout_rank_ic"],
+        holdout_icir=ic_stats["holdout_icir"],
+        holdout_excess_ann_return_pct=holdout_stats["oos_excess_ann_return_pct"],
+        perm_p_value=perm_res["perm_p_value"],
+        dsr_prob=dsr_res["dsr_prob"],
+        n_trials=dsr_res["n_trials"],
+    )
+
+    combined = sanitize_json(
+        {
+            **ic_stats,
+            **post_is_stats,
+            "holdout_ann_return_pct": holdout_stats["oos_ann_return_pct"],
+            "holdout_excess_ann_return_pct": holdout_stats["oos_excess_ann_return_pct"],
+            "holdout_sharpe": holdout_stats["oos_sharpe"],
+            "holdout_max_dd_pct": holdout_stats["oos_max_dd_pct"],
+            "perm_p_value": perm_res["perm_p_value"],
+            "perm_z_score": perm_res["perm_z_score"],
+            "dsr_prob": dsr_res["dsr_prob"],
+            "n_trials": dsr_res["n_trials"],
+            "validation_gate": gate,
+        }
+    )
+    return combined, ic_series
+
+
+def evaluate_factor_with_matrix(
+    code: str,
+    frames: dict[str, pd.DataFrame],
+    meta: dict[str, dict[str, Any]],
+    rebalance_days: int = 5,
+    top_k: int = 5,
+    panel: dict[str, Any] | None = None,
+    verify_lookahead: bool = True,
+    n_trials: int | None = None,
+    n_perms: int = 120,
+) -> tuple[dict[str, Any], pd.DataFrame]:
+    if verify_lookahead:
+        verify_no_lookahead(code, frames)
+    pnl = panel or _build_panel(frames, meta, rebalance_days)
+    mat = _compute_factor_matrix(code, pnl)
+    trials_cnt = n_trials if n_trials is not None else max(1, len(list_factors()))
+    metrics, _ = _evaluate_score_three_vaults(
+        mat,
+        pnl,
+        rebalance_days,
+        top_k=min(top_k, max(2, len(pnl["symbols"]) // 4)),
+        n_trials=trials_cnt,
+        n_perms=n_perms,
+    )
+    return metrics, mat
+
+
+def evaluate_single_factor(
+    code: str,
+    frames: dict[str, pd.DataFrame],
+    meta: dict[str, dict[str, Any]],
+    rebalance_days: int = 5,
+    top_k: int = 5,
+) -> dict[str, Any]:
+    metrics, _ = evaluate_factor_with_matrix(code, frames, meta, rebalance_days=rebalance_days, top_k=top_k)
+    return metrics
+
+
+def compute_max_factor_corr(
+    cand_matrix: pd.DataFrame,
+    active_matrices: dict[str, pd.DataFrame],
+) -> tuple[float, str | None]:
+    max_corr = 0.0
+    max_name: str | None = None
+    for name, ref_mat in active_matrices.items():
+        common_dates = cand_matrix.index.intersection(ref_mat.index)
+        corrs: list[float] = []
+        for dt in common_dates[::3]:
+            a = cand_matrix.loc[dt]
+            b = ref_mat.loc[dt]
+            valid = a.notna() & b.notna()
+            if int(valid.sum()) < 5:
+                continue
+            av = a[valid].to_numpy(dtype="float64")
+            bv = b[valid].to_numpy(dtype="float64")
+            if np.std(av) < 1e-12 or np.std(bv) < 1e-12:
+                continue
+            rho, _ = spearmanr(av, bv)
+            if math.isfinite(float(rho)):
+                corrs.append(abs(float(rho)))
+        if corrs:
+            mean_c = float(np.mean(corrs))
+            if mean_c > max_corr:
+                max_corr = mean_c
+                max_name = name
+    return round(max_corr, 3), max_name
+
+
+def _rank_normalize(mat: pd.DataFrame) -> pd.DataFrame:
+    ranked = mat.rank(axis=1, pct=True)
+    return ranked * 2.0 - 1.0
+
+
+def _load_industry_map(symbols: list[str]) -> dict[str, str]:
+    """Read cached symbol -> industry map from Parquet without network calls."""
+    if not symbols:
+        return {}
+    try:
+        df = load_fundamentals_df(symbols=symbols)
+        if df.empty or "industry" not in df.columns:
+            return {}
+        ind_map: dict[str, str] = {}
+        for _, row in df.iterrows():
+            sym = str(row.get("symbol") or "").strip()
+            ind = str(row.get("industry") or "").strip()
+            is_etf = bool(row.get("is_etf", False))
+            if sym and ind and not is_etf:
+                ind_map[sym] = ind
+        return ind_map
+    except Exception:
+        return {}
+
+
+def _winsorize_and_neutralize(
+    mat: pd.DataFrame,
+    industry_map: dict[str, str] | None = None,
+    industry_neutralize: bool = True,
+) -> pd.DataFrame:
+    """Vibe-Trading style cross-sectional MAD 3-sigma winsorization + optional industry neutralization."""
+    arr = mat.to_numpy(dtype="float64", copy=True)
+    n_rows, n_cols = arr.shape
+    cols = list(mat.columns)
+
+    ind_groups: list[np.ndarray] = []
+    rest_idx = np.arange(n_cols, dtype=np.int64)
+    if industry_neutralize and industry_map:
+        buckets: dict[str, list[int]] = {}
+        mapped_set: set[int] = set()
+        for j, sym in enumerate(cols):
+            ind = industry_map.get(sym)
+            if ind:
+                buckets.setdefault(ind, []).append(j)
+                mapped_set.add(j)
+        for idxs in buckets.values():
+            if len(idxs) >= 3:
+                ind_groups.append(np.asarray(idxs, dtype=np.int64))
+            else:
+                mapped_set.difference_update(idxs)
+        rest_idx = np.asarray([j for j in range(n_cols) if j not in mapped_set], dtype=np.int64)
+
+    for i in range(n_rows):
+        row = arr[i]
+        valid = np.isfinite(row)
+        if int(np.sum(valid)) < 3:
+            continue
+        vals = row[valid]
+        med = float(np.median(vals))
+        mad = 1.4826 * float(np.median(np.abs(vals - med)))
+        if mad > 1e-12:
+            lo, hi = med - 3.0 * mad, med + 3.0 * mad
+            row[valid] = np.clip(vals, lo, hi)
+        if industry_neutralize and ind_groups:
+            for grp in ind_groups:
+                gv = row[grp]
+                gmask = np.isfinite(gv)
+                if int(np.sum(gmask)) >= 3:
+                    row[grp[gmask]] -= float(np.mean(gv[gmask]))
+            if len(rest_idx) >= 3:
+                rv = row[rest_idx]
+                rmask = np.isfinite(rv)
+                if int(np.sum(rmask)) >= 3:
+                    row[rest_idx[rmask]] -= float(np.mean(rv[rmask]))
+
+    cleaned = pd.DataFrame(arr, index=mat.index, columns=mat.columns)
+    return _rank_normalize(cleaned)
+
+
+def _classify_panel_regimes(panel: dict[str, Any]) -> pd.Series:
+    """Strictly causal discrete market regime codebook (PRISM-VQ inspired)."""
+    close_df = panel["close"]
+    ret20 = close_df.pct_change(20, fill_method=None).mean(axis=1)
+    ret5 = close_df.pct_change(5, fill_method=None).mean(axis=1)
+    ma20 = close_df.rolling(20, min_periods=10).mean()
+    above_ma20 = (close_df > ma20).mean(axis=1)
+
+    labels: list[str] = []
+    for r20, r5, br in zip(
+        ret20.to_numpy(dtype="float64"),
+        ret5.to_numpy(dtype="float64"),
+        above_ma20.to_numpy(dtype="float64"),
+    ):
+        r20_v = float(r20) if math.isfinite(float(r20)) else 0.0
+        r5_v = float(r5) if math.isfinite(float(r5)) else 0.0
+        br_v = float(br) if math.isfinite(float(br)) else 0.5
+        if r5_v > 0.045 or (br_v >= 0.80 and r20_v > 0.08):
+            labels.append("overheat")
+        elif r20_v >= 0.02 and br_v >= 0.55:
+            labels.append("trend_bull")
+        elif r20_v <= -0.025 or br_v <= 0.35:
+            labels.append("defense_bear")
+        else:
+            labels.append("choppy_neutral")
+    return pd.Series(labels, index=panel["dates"], dtype="object")
+
+
+def _read_cached_sentiment_cycle(latest_bar_date: pd.Timestamp) -> tuple[str | None, str | None]:
+    """Read locally cached sentiment cycle_stage without network requests."""
+    if not DB_PATH.exists():
+        return None, None
+    try:
+        with sqlite3.connect(DB_PATH, timeout=5.0) as conn:
+            row = conn.execute(
+                "SELECT trade_date, cycle_stage FROM market_sentiment_daily ORDER BY trade_date DESC LIMIT 1"
+            ).fetchone()
+        if not row:
+            return None, None
+        td_str, stage = str(row[0] or ""), str(row[1] or "")
+        if not td_str or not stage:
+            return None, None
+        delta_days = abs((latest_bar_date.normalize() - pd.Timestamp(td_str).normalize()).days)
+        if delta_days <= 4:
+            return stage, td_str
+    except Exception:
+        pass
+    return None, None
+
+
+def _compute_causal_icir_weights_arr(
+    ic_window: np.ndarray,
+    use_factor_momentum: bool = True,
+) -> np.ndarray:
+    """Compute non-negative factor weights from strictly past IC rows, blending long-term ICIR & 40d Factor Momentum."""
+    n_factors = ic_window.shape[1]
+    if ic_window.shape[0] <= 2:
+        return np.full(n_factors, 1.0 / max(1, n_factors), dtype="float64")
+
+    raw = np.zeros(n_factors, dtype="float64")
+    for j in range(n_factors):
+        col = ic_window[:, j]
+        vals = col[np.isfinite(col)]
+        if len(vals) <= 2:
+            continue
+        sd = float(np.std(vals, ddof=1))
+        base_icir = max(0.0, float(np.mean(vals)) / (sd + 1e-8))
+        if use_factor_momentum and len(vals) >= 20:
+            recent = vals[-40:]
+            rsd = float(np.std(recent, ddof=1))
+            mom_icir = max(0.0, float(np.mean(recent)) / (rsd + 1e-8))
+            raw[j] = 0.65 * base_icir + 0.35 * mom_icir
+        else:
+            raw[j] = base_icir
+
+    total = float(np.sum(raw))
+    if total > 1e-8:
+        return raw / total
+    return np.full(n_factors, 1.0 / max(1, n_factors), dtype="float64")
+
+
+def _combine_norm_mats_row(
+    norm_arrs: list[np.ndarray],
+    row_idx: int,
+    weights_vec: np.ndarray,
+) -> np.ndarray:
+    n_syms = norm_arrs[0].shape[1]
+    acc = np.zeros(n_syms, dtype="float64")
+    any_ok = np.zeros(n_syms, dtype=bool)
+    for j, arr in enumerate(norm_arrs):
+        row = arr[row_idx]
+        ok = np.isfinite(row)
+        any_ok |= ok
+        w = float(weights_vec[j])
+        if w > 0.0:
+            acc[ok] += row[ok] * w
+    acc[~any_ok] = np.nan
+    return acc
+
+
+def _build_icir_scores(
+    norm_mats: dict[str, pd.DataFrame],
+    ic_by_factor: dict[str, pd.Series],
+    panel: dict[str, Any],
+    split_idx: int,
+    rebalance_days: int,
+    *,
+    use_factor_momentum: bool = True,
+) -> tuple[pd.DataFrame, dict[str, float]]:
+    dates = panel["dates"]
+    symbols = panel["symbols"]
+    feat_names = list(norm_mats.keys())
+    norm_arrs = [norm_mats[fn].to_numpy(dtype="float64") for fn in feat_names]
+    ic_arr = np.column_stack(
+        [ic_by_factor[fn].reindex(dates).to_numpy(dtype="float64") for fn in feat_names]
+    )
+
+    out = np.full((len(dates), len(symbols)), np.nan, dtype="float64")
+    is_w = _compute_causal_icir_weights_arr(ic_arr[:split_idx], use_factor_momentum=use_factor_momentum)
+    for t in range(split_idx):
+        out[t] = _combine_norm_mats_row(norm_arrs, t, is_w)
+
+    if not use_factor_momentum:
+        for t in range(split_idx, len(dates)):
+            out[t] = _combine_norm_mats_row(norm_arrs, t, is_w)
+        weights = {fn: float(w) for fn, w in zip(feat_names, is_w)}
+    else:
+        last_w = is_w
+        for t in range(split_idx, len(dates)):
+            cutoff = max(1, t - rebalance_days)
+            last_w = _compute_causal_icir_weights_arr(ic_arr[:cutoff], use_factor_momentum=True)
+            out[t] = _combine_norm_mats_row(norm_arrs, t, last_w)
+        weights = {fn: float(w) for fn, w in zip(feat_names, last_w)}
+
+    return pd.DataFrame(out, index=dates, columns=symbols, dtype="float64"), weights
+
+
+def _build_prism_moe_scores(
+    norm_mats: dict[str, pd.DataFrame],
+    ic_by_factor: dict[str, pd.Series],
+    panel: dict[str, Any],
+    split_idx: int,
+    rebalance_days: int,
+    *,
+    use_factor_momentum: bool = True,
+    live_cycle_stage: str | None = None,
+    use_cached_sentiment: bool = True,
+) -> tuple[pd.DataFrame, dict[str, float], pd.Series, dict[str, Any]]:
+    """PRISM-VQ inspired regime-conditioned Mixture-of-Experts factor router (zero lookahead)."""
+    dates = panel["dates"]
+    symbols = panel["symbols"]
+    feat_names = list(norm_mats.keys())
+    norm_arrs = [norm_mats[fn].to_numpy(dtype="float64") for fn in feat_names]
+    ic_arr = np.column_stack(
+        [ic_by_factor[fn].reindex(dates).to_numpy(dtype="float64") for fn in feat_names]
+    )
+
+    regime_ser = _classify_panel_regimes(panel)
+    reg_arr = regime_ser.to_numpy(dtype=object)
+    regimes = ("trend_bull", "overheat", "choppy_neutral", "defense_bear")
+
+    def _fit_expert_table(ic_hist: np.ndarray, reg_hist: np.ndarray) -> tuple[np.ndarray, dict[str, np.ndarray], dict[str, int]]:
+        w_global = _compute_causal_icir_weights_arr(ic_hist, use_factor_momentum=use_factor_momentum)
+        experts: dict[str, np.ndarray] = {}
+        counts: dict[str, int] = {}
+        for r in regimes:
+            mask = reg_hist == r
+            n_r = int(np.sum(mask))
+            counts[r] = n_r
+            if n_r >= 8:
+                w_reg = _compute_causal_icir_weights_arr(ic_hist[mask], use_factor_momentum=use_factor_momentum)
+                alpha = min(0.75, n_r / 40.0)
+                w_blend = alpha * w_reg + (1.0 - alpha) * w_global
+                s = float(np.sum(w_blend))
+                experts[r] = (w_blend / s) if s > 1e-8 else w_global
+            else:
+                experts[r] = w_global
+        return w_global, experts, counts
+
+    out = np.full((len(dates), len(symbols)), np.nan, dtype="float64")
+    is_global, is_experts, _ = _fit_expert_table(ic_arr[:split_idx], reg_arr[:split_idx])
+    for t in range(split_idx):
+        r_t = str(reg_arr[t])
+        w_t = is_experts.get(r_t, is_global)
+        out[t] = _combine_norm_mats_row(norm_arrs, t, w_t)
+
+    panel_latest_regime = str(reg_arr[-1])
+    effective_live_regime = panel_latest_regime
+    regime_source = "panel_causal"
+    if live_cycle_stage:
+        mapped = map_sentiment_cycle_to_regime(live_cycle_stage)
+        if mapped:
+            effective_live_regime = mapped
+            regime_source = f"sentiment:{live_cycle_stage}"
+    elif use_cached_sentiment:
+        cached_stage, cached_td = _read_cached_sentiment_cycle(dates[-1])
+        mapped = map_sentiment_cycle_to_regime(cached_stage)
+        if mapped:
+            effective_live_regime = mapped
+            regime_source = f"sentiment:{cached_stage}({cached_td})"
+
+    latest_global = is_global
+    latest_experts = is_experts
+    latest_counts: dict[str, int] = {r: 0 for r in regimes}
+    for t in range(split_idx, len(dates)):
+        cutoff = max(1, t - rebalance_days)
+        w_global, experts, counts = _fit_expert_table(ic_arr[:cutoff], reg_arr[:cutoff])
+        r_t = effective_live_regime if t == len(dates) - 1 else str(reg_arr[t])
+        w_t = experts.get(r_t, w_global)
+        out[t] = _combine_norm_mats_row(norm_arrs, t, w_t)
+        if t == len(dates) - 1:
+            latest_global = w_global
+            latest_experts = experts
+            latest_counts = counts
+
+    active_w = latest_experts.get(effective_live_regime, latest_global)
+    weights = {fn: float(w) for fn, w in zip(feat_names, active_w)}
+
+    top_pairs = sorted(weights.items(), key=lambda kv: kv[1], reverse=True)[:3]
+    moe_diag = {
+        "active_regime": effective_live_regime,
+        "active_regime_label": REGIME_LABELS.get(effective_live_regime, effective_live_regime),
+        "panel_regime": panel_latest_regime,
+        "panel_regime_label": REGIME_LABELS.get(panel_latest_regime, panel_latest_regime),
+        "regime_source": regime_source,
+        "regime_counts": latest_counts,
+        "expert_weights": {
+            r: {fn: round(float(w) * 100.0, 1) for fn, w in zip(feat_names, w_vec)}
+            for r, w_vec in latest_experts.items()
+        },
+        "active_top_factors": [{"name": k, "weight_pct": round(v * 100.0, 1)} for k, v in top_pairs],
+    }
+    score_df = pd.DataFrame(out, index=dates, columns=symbols, dtype="float64")
+    return score_df, weights, regime_ser, moe_diag
+
+
+def _build_lgbm_walk_forward_scores(
+    norm_mats: dict[str, pd.DataFrame],
+    panel: dict[str, Any],
+    split_idx: int,
+    rebalance_days: int,
+) -> tuple[pd.DataFrame, dict[str, float]]:
+    dates = panel["dates"]
+    symbols = panel["symbols"]
+    net_fwd = panel["net_fwd"]
+    feat_names = list(norm_mats.keys())
+
+    # Assemble stacked panel features indexed by (date, symbol)
+    stacked_cols: dict[str, pd.Series] = {}
+    for fname, mat in norm_mats.items():
+        stacked_cols[fname] = mat.stack(future_stack=True)
+    feat_df = pd.DataFrame(stacked_cols)
+    feat_df["target"] = net_fwd.stack(future_stack=True)
+    feat_df = feat_df.dropna(subset=feat_names, how="all")
+
+    pred_scores = pd.DataFrame(index=dates, columns=symbols, dtype="float64")
+    dt_vals = feat_df.index.get_level_values(0)
+
+    def _fit_and_predict(train_cutoff_dt: pd.Timestamp, pred_slice: pd.DatetimeIndex) -> tuple[pd.DataFrame, LGBMRegressor | None]:
+        train_df = feat_df[(dt_vals <= train_cutoff_dt) & feat_df["target"].notna()]
+        min_samples = min(150, max(40, len(feat_df) // 4))
+        if len(train_df) < min_samples:
+            return pd.DataFrame(index=pred_slice, columns=symbols, dtype="float64"), None
+        X_tr = train_df[feat_names].fillna(0.0).to_numpy(dtype="float32")
+        y_tr = train_df["target"].to_numpy(dtype="float32")
+        model = LGBMRegressor(
+            n_estimators=80,
+            max_depth=4,
+            learning_rate=0.05,
+            num_leaves=15,
+            min_child_samples=15,
+            subsample=0.8,
+            colsample_bytree=0.8,
+            random_state=42,
+            verbosity=-1,
+        )
+        model.fit(X_tr, y_tr)
+
+        sub = feat_df[dt_vals.isin(pred_slice)]
+        out_mat = pd.DataFrame(index=pred_slice, columns=symbols, dtype="float64")
+        if not sub.empty:
+            preds = model.predict(sub[feat_names].fillna(0.0).to_numpy(dtype="float32"))
+            p_ser = pd.Series(preds, index=sub.index).unstack(level=1)
+            out_mat = p_ser.reindex(index=pred_slice, columns=symbols)
+        return out_mat, model
+
+    step = 20
+    last_model: LGBMRegressor | None = None
+    for g in range(split_idx, len(dates), step):
+        cutoff_idx = max(0, g - rebalance_days - 1)
+        cutoff_dt = dates[cutoff_idx]
+        pred_slice = dates[g : min(g + step, len(dates))]
+        block, m = _fit_and_predict(cutoff_dt, pred_slice)
+        pred_scores.loc[pred_slice] = block
+        if m is not None:
+            last_model = m
+
+    # Final refit up to all settled bars before latest date for live top picks
+    latest_cutoff_idx = max(0, len(dates) - rebalance_days - 2)
+    latest_block, latest_model = _fit_and_predict(dates[latest_cutoff_idx], dates[-1:])
+    if not latest_block.empty and latest_block.loc[dates[-1]].notna().any():
+        pred_scores.loc[dates[-1]] = latest_block.loc[dates[-1]]
+    elif pred_scores.loc[dates[-1]].isna().all():
+        eq_latest = pd.DataFrame({fn: mat.loc[dates[-1]] for fn, mat in norm_mats.items()}).mean(axis=1)
+        pred_scores.loc[dates[-1]] = eq_latest
+    active_model = latest_model or last_model
+
+    if active_model is not None and np.sum(active_model.feature_importances_) > 0:
+        imps = active_model.feature_importances_.astype(float)
+        imps = imps / np.sum(imps)
+        weights = {fn: float(w) for fn, w in zip(feat_names, imps)}
+    else:
+        weights = {fn: 1.0 / len(feat_names) for fn in feat_names}
+
+    return pred_scores, weights
+
+
+def run_multi_factor_screener(
+    pool_id: str = "ashare_core",
+    model_type: str = "icir",
+    rebalance_days: int = 5,
+    top_k: int = 8,
+    force_refresh: bool = False,
+    industry_neutralize: bool = True,
+    use_factor_momentum: bool = True,
+    rebalance_mode: str = "balanced",
+    live_cycle_stage: str | None = None,
+) -> dict[str, Any]:
+    if model_type not in ("icir", "lgbm", "prism_moe"):
+        raise ValueError("model_type must be 'icir', 'lgbm', or 'prism_moe'")
+
+    frames, meta, sync_errors = load_pool_frames(
+        pool_id=pool_id,
+        lookback_days=480,
+        force_refresh=force_refresh,
+    )
+    if len(frames) < 6:
+        raise RuntimeError(f"有效标的数不足 ({len(frames)})，请检查网络后先同步行情池")
+
+    active_factors = get_active_factors()
+    if not active_factors:
+        raise ValueError("因子库中暂无启用因子，请先启用至少 1 个因子")
+
+    panel = _build_panel(frames, meta, rebalance_days=rebalance_days)
+    dates = panel["dates"]
+    split_idx = int(len(dates) * 0.55)
+    total_trials = max(1, len(list_factors()))
+    industry_map = _load_industry_map(panel["symbols"]) if industry_neutralize else {}
+
+    factor_mats: dict[str, pd.DataFrame] = {}
+    norm_mats: dict[str, pd.DataFrame] = {}
+    ic_by_factor: dict[str, pd.Series] = {}
+    factor_summaries: list[dict[str, Any]] = []
+    title_by_name: dict[str, str] = {}
+
+    for f in active_factors:
+        try:
+            f_metrics, mat = evaluate_factor_with_matrix(
+                f["code"],
+                frames,
+                meta,
+                rebalance_days=rebalance_days,
+                top_k=min(5, top_k),
+                panel=panel,
+                verify_lookahead=False,
+                n_trials=total_trials,
+                n_perms=80,
+            )
+            update_factor_metrics(int(f["id"]), f_metrics)
+        except Exception:
+            continue
+
+        fname = f["name"]
+        title_by_name[fname] = f["title"]
+        factor_mats[fname] = mat
+        norm_mats[fname] = _winsorize_and_neutralize(
+            mat,
+            industry_map=industry_map,
+            industry_neutralize=bool(industry_neutralize and industry_map),
+        )
+        ic_by_factor[fname] = compute_fast_rank_ic(norm_mats[fname], panel["net_fwd"])
+
+        factor_summaries.append(
+            {
+                "id": f["id"],
+                "name": fname,
+                "title": f["title"],
+                "category": f["category"],
+                "is_rank_ic": f_metrics["is_rank_ic"],
+                "oos_rank_ic": f_metrics["oos_rank_ic"],
+                "oos_icir": f_metrics["oos_icir"],
+                "holdout_rank_ic": f_metrics.get("holdout_rank_ic"),
+                "perm_p_value": f_metrics.get("perm_p_value"),
+                "gate_grade": (f_metrics.get("validation_gate") or {}).get("grade"),
+                "oos_excess_ann_return_pct": f_metrics["oos_excess_ann_return_pct"],
+            }
+        )
+
+    if not norm_mats:
+        raise RuntimeError("没有可用因子成功计算出有效矩阵")
+
+    regime_series = _classify_panel_regimes(panel)
+    regime_moe: dict[str, Any] | None = None
+
+    if model_type == "prism_moe":
+        composite, weights, regime_series, regime_moe = _build_prism_moe_scores(
+            norm_mats=norm_mats,
+            ic_by_factor=ic_by_factor,
+            panel=panel,
+            split_idx=split_idx,
+            rebalance_days=rebalance_days,
+            use_factor_momentum=use_factor_momentum,
+            live_cycle_stage=live_cycle_stage,
+        )
+    elif model_type == "icir":
+        composite, weights = _build_icir_scores(
+            norm_mats=norm_mats,
+            ic_by_factor=ic_by_factor,
+            panel=panel,
+            split_idx=split_idx,
+            rebalance_days=rebalance_days,
+            use_factor_momentum=use_factor_momentum,
+        )
+    else:
+        composite, weights = _build_lgbm_walk_forward_scores(
+            norm_mats=norm_mats,
+            panel=panel,
+            split_idx=split_idx,
+            rebalance_days=rebalance_days,
+        )
+
+    for fs in factor_summaries:
+        fs["weight_pct"] = round(weights.get(fs["name"], 0.0) * 100.0, 1)
+
+    policy = PortfolioPolicy(
+        rebalance_mode="active_rotation" if rebalance_mode == "active_rotation" else "balanced"
+    )
+    composite_eval, _ = _evaluate_score_three_vaults(
+        composite,
+        panel,
+        rebalance_days,
+        top_k=top_k,
+        n_trials=total_trials,
+        n_perms=200,
+        policy=policy,
+        regime_series=regime_series,
+    )
+
+    # Latest trading day ranking
+    latest_dt = dates[-1]
+    latest_scores = composite.loc[latest_dt].dropna().sort_values(ascending=False)
+
+    top_picks: list[dict[str, Any]] = []
+    for rank_idx, (sym, score_val) in enumerate(latest_scores.head(10).items(), start=1):
+        df_sym = panel["frames"][sym]
+        closes = df_sym["close"].astype(float)
+        last_close = float(closes.iloc[-1])
+        ret_5d = ((closes.iloc[-1] / closes.iloc[-6] - 1.0) * 100.0) if len(closes) >= 6 else 0.0
+        ret_20d = ((closes.iloc[-1] / closes.iloc[-21] - 1.0) * 100.0) if len(closes) >= 21 else 0.0
+        vol_20d = float(closes.pct_change().iloc[-20:].std() * math.sqrt(252.0) * 100.0) if len(closes) >= 21 else 0.0
+
+        contribs: list[tuple[float, str]] = []
+        for fname, nmat in norm_mats.items():
+            fv = nmat.loc[latest_dt, sym] if latest_dt in nmat.index else np.nan
+            if pd.notna(fv):
+                contribs.append((float(fv) * weights.get(fname, 0.0), title_by_name[fname]))
+        contribs.sort(key=lambda x: x[0], reverse=True)
+        top_drivers = [name for _, name in contribs[:2]]
+
+        sym_meta = meta.get(sym) or {}
+        is_etf = bool(sym_meta.get("is_etf", False))
+        top_picks.append(
+            {
+                "rank": rank_idx,
+                "symbol": sym.split(":")[-1],
+                "canonical_key": sym,
+                "name": sym_meta.get("name") or sym,
+                "type": "ETF" if is_etf else "股票",
+                "industry": industry_map.get(sym),
+                "last_date": pd.Timestamp(df_sym["date"].iloc[-1]).strftime("%Y-%m-%d"),
+                "last_close": round(last_close, 3 if is_etf else 2),
+                "ret_5d_pct": _clean_num(ret_5d, 2),
+                "ret_20d_pct": _clean_num(ret_20d, 2),
+                "ann_vol_20d_pct": _clean_num(vol_20d, 1),
+                "score": _clean_num(score_val, 4),
+                "top_drivers": top_drivers,
+            }
+        )
+
+    return sanitize_json(
+        {
+            "as_of_date": latest_dt.strftime("%Y-%m-%d"),
+            "pool_id": pool_id,
+            "pool_label": POOLS[pool_id]["label"],
+            "pool_size": len(panel["symbols"]),
+            "sync_errors_count": len(sync_errors),
+            "model_type": model_type,
+            "rebalance_days": rebalance_days,
+            "top_k": top_k,
+            "industry_neutralize": bool(industry_neutralize),
+            "industry_mapped_count": len(industry_map),
+            "use_factor_momentum": bool(use_factor_momentum),
+            "rebalance_mode": policy.rebalance_mode,
+            "regime_moe": regime_moe,
+            "active_factors": factor_summaries,
+            "top_picks": top_picks,
+            "backtest": composite_eval,
+        }
+    )

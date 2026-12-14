@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "quant-hub": {
+      "command": "<PATH_TO_QUANT_HUB>/.venv/Scripts/python.exe",
+      "args": ["-m", "backend.mcp_server"],
+      "cwd": "<PATH_TO_QUANT_HUB>"
+    }
+  }
+}

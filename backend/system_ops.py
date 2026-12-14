@@ -1,0 +1,504 @@
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import os
+import re
+import sqlite3
+import threading
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from .config import DATA_DIR, DB_PATH
+from .meta_alpha import evolve_meta_weights
+from .monitor_service import scan_monitor_rules
+from .paper_trading import list_paper_accounts, mark_to_market
+from .review_db import CST, init_db, settle_due_predictions
+from .sentiment_service import fetch_and_save_daily_sentiment
+
+BACKUP_DIR = DATA_DIR / "backups"
+BACKUP_NAME_RE = re.compile(r"^quant_hub_[0-9_a-zA-Z-]+\.db$")
+MAX_BACKUPS = 20
+
+TAURIC_DIR = Path.home() / ".tauric" / "tradingagents"
+TAURIC_CONFIG_FILE = TAURIC_DIR / "config.json"
+TAURIC_CRED_FILE = TAURIC_DIR / "credentials.json"
+
+SUPPORTED_PROVIDERS: tuple[str, ...] = (
+    "deepseek",
+    "openai",
+    "anthropic",
+    "google",
+    "openrouter",
+    "tauric",
+)
+
+TASK_KEYS: tuple[str, ...] = (
+    "sentiment",
+    "settle_review",
+    "meta_evolve",
+    "paper_mtm",
+    "monitor_scan",
+    "auto_backup",
+)
+
+DEFAULT_SCHEDULER_CFG: dict[str, Any] = {
+    "enabled": False,
+    "run_time": "15:15",
+    "weekdays_only": True,
+    "tasks": {
+        "sentiment": True,
+        "settle_review": True,
+        "meta_evolve": True,
+        "paper_mtm": True,
+        "monitor_scan": True,
+        "auto_backup": True,
+    },
+    "last_run_date": None,
+    "last_run_at": None,
+    "last_trigger": None,
+    "last_result": None,
+}
+
+_pipeline_lock = threading.Lock()
+
+
+def _connect() -> sqlite3.Connection:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=15000")
+    return conn
+
+
+def _read_meta_json(key: str, default: dict[str, Any]) -> dict[str, Any]:
+    init_db()
+    with _connect() as conn:
+        row = conn.execute("SELECT value FROM app_meta WHERE key = ?", (key,)).fetchone()
+    if not row:
+        return copy.deepcopy(default)
+    try:
+        parsed = json.loads(row["value"])
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    return copy.deepcopy(default)
+
+
+def _write_meta_json(key: str, data: dict[str, Any]) -> None:
+    init_db()
+    serialized = json.dumps(data, ensure_ascii=False)
+    with _connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)",
+            (key, serialized),
+        )
+        conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# 1. SQLite Online Hot Backup (WAL-safe)
+# ---------------------------------------------------------------------------
+
+
+def create_db_backup(tag: str = "manual") -> dict[str, Any]:
+    """Create a consistent WAL-safe SQLite snapshot via sqlite3.Connection.backup()."""
+    init_db()
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    clean_tag = re.sub(r"[^a-zA-Z0-9-]", "", str(tag or "manual"))[:20] or "manual"
+    now = datetime.now(CST)
+    ts = now.strftime("%Y%m%d_%H%M%S")
+    filename = f"quant_hub_{ts}_{clean_tag}.db"
+    target_path = BACKUP_DIR / filename
+    if target_path.exists():
+        filename = f"quant_hub_{ts}_{clean_tag}_{uuid.uuid4().hex[:4]}.db"
+        target_path = BACKUP_DIR / filename
+
+    src: sqlite3.Connection | None = None
+    dst: sqlite3.Connection | None = None
+    try:
+        src = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+        dst = sqlite3.connect(str(target_path), check_same_thread=False)
+        src.backup(dst)
+        dst.commit()
+    finally:
+        if dst is not None:
+            dst.close()
+        if src is not None:
+            src.close()
+
+    # Auto-prune older snapshots beyond MAX_BACKUPS
+    snapshots = sorted(
+        [p for p in BACKUP_DIR.glob("quant_hub_*.db") if p.is_file() and BACKUP_NAME_RE.match(p.name)],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for stale in snapshots[MAX_BACKUPS:]:
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+
+    size_kb = round(target_path.stat().st_size / 1024, 1) if target_path.exists() else 0.0
+    return {
+        "filename": filename,
+        "path": str(target_path),
+        "size_kb": size_kb,
+        "created_at": now.isoformat(timespec="seconds"),
+        "backup_dir": str(BACKUP_DIR),
+    }
+
+
+def list_db_backups() -> list[dict[str, Any]]:
+    if not BACKUP_DIR.exists():
+        return []
+    files = sorted(
+        [p for p in BACKUP_DIR.glob("quant_hub_*.db") if p.is_file() and BACKUP_NAME_RE.match(p.name)],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    items: list[dict[str, Any]] = []
+    for p in files:
+        st = p.stat()
+        mtime_str = datetime.fromtimestamp(st.st_mtime, CST).isoformat(timespec="seconds")
+        items.append(
+            {
+                "filename": p.name,
+                "size_kb": round(st.st_size / 1024, 1),
+                "created_at": mtime_str,
+            }
+        )
+    return items
+
+
+def resolve_backup_path(filename: str) -> Path:
+    if not isinstance(filename, str) or not BACKUP_NAME_RE.match(filename):
+        raise ValueError("非法备份文件名")
+    base_dir = BACKUP_DIR.resolve()
+    target = (BACKUP_DIR / filename).resolve()
+    if target.parent != base_dir:
+        raise ValueError("非法备份文件路径")
+    if not target.exists() or not target.is_file():
+        raise FileNotFoundError(f"未找到备份文件: {filename}")
+    return target
+
+
+def delete_db_backup(filename: str) -> dict[str, Any]:
+    target = resolve_backup_path(filename)
+    target.unlink()
+    return {"deleted": filename, "backups": list_db_backups()}
+
+
+# ---------------------------------------------------------------------------
+# 2. LLM Config & Masked Credentials
+# ---------------------------------------------------------------------------
+
+
+def _mask_secret(raw: str | None) -> str:
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip()
+    if not s:
+        return ""
+    if len(s) <= 8:
+        return "***"
+    return f"{s[:6]}...{s[-4:]}"
+
+
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(f".tmp_{uuid.uuid4().hex[:6]}")
+    tmp_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def get_llm_config_masked() -> dict[str, Any]:
+    cfg = _read_json_dict(TAURIC_CONFIG_FILE)
+    creds = _read_json_dict(TAURIC_CRED_FILE)
+
+    default_model = cfg.get("model")
+    if not isinstance(default_model, str) or not default_model.strip():
+        default_model = "deepseek/deepseek-flash"
+
+    providers: dict[str, dict[str, Any]] = {}
+    for name in SUPPORTED_PROVIDERS:
+        val = creds.get(name)
+        s = val.strip() if isinstance(val, str) else ""
+        providers[name] = {
+            "configured": bool(s),
+            "masked": _mask_secret(s),
+        }
+
+    compat_raw = cfg.get("providers", {})
+    compat_cfg = compat_raw.get("openai-compatible", {}) if isinstance(compat_raw, dict) else {}
+    if not isinstance(compat_cfg, dict):
+        compat_cfg = {}
+    compat_key = creds.get("model")
+    compat_key_str = compat_key.strip() if isinstance(compat_key, str) else ""
+    base_url = str(compat_cfg.get("baseURL") or "").strip()
+
+    return {
+        "default_model": default_model.strip(),
+        "providers": providers,
+        "openai_compatible": {
+            "baseURL": base_url,
+            "contextWindow": compat_cfg.get("contextWindow") or 1048576,
+            "configured": bool(compat_key_str and base_url),
+            "masked": _mask_secret(compat_key_str),
+        },
+        "config_dir": str(TAURIC_DIR),
+    }
+
+
+def save_llm_config(payload: dict[str, Any]) -> dict[str, Any]:
+    TAURIC_DIR.mkdir(parents=True, exist_ok=True)
+    cfg = _read_json_dict(TAURIC_CONFIG_FILE)
+    creds = _read_json_dict(TAURIC_CRED_FILE)
+
+    cfg_changed = False
+    creds_changed = False
+
+    default_model = payload.get("default_model")
+    if isinstance(default_model, str) and default_model.strip():
+        dm = default_model.strip()
+        if not re.match(r"^[a-z0-9-]+/[a-zA-Z0-9._:-]+$", dm):
+            raise ValueError("默认模型标识格式无效")
+        cfg["model"] = dm
+        cfg_changed = True
+
+    providers_in = payload.get("providers")
+    if isinstance(providers_in, dict):
+        for name in SUPPORTED_PROVIDERS:
+            val = providers_in.get(name)
+            if isinstance(val, str) and val.strip():
+                creds[name] = val.strip()
+                creds_changed = True
+
+    compat_in = payload.get("openai_compatible")
+    if isinstance(compat_in, dict):
+        base_url = compat_in.get("baseURL")
+        if isinstance(base_url, str) and base_url.strip():
+            providers_cfg = cfg.setdefault("providers", {})
+            if not isinstance(providers_cfg, dict):
+                providers_cfg = {}
+                cfg["providers"] = providers_cfg
+            compat_cfg = providers_cfg.setdefault("openai-compatible", {})
+            if not isinstance(compat_cfg, dict):
+                compat_cfg = {}
+                providers_cfg["openai-compatible"] = compat_cfg
+            compat_cfg["baseURL"] = base_url.strip()
+            compat_cfg.setdefault("contextWindow", 1048576)
+            cfg_changed = True
+
+        compat_key = compat_in.get("api_key")
+        if isinstance(compat_key, str) and compat_key.strip():
+            creds["model"] = compat_key.strip()
+            creds_changed = True
+
+    if cfg_changed or not TAURIC_CONFIG_FILE.exists():
+        _write_json_atomic(TAURIC_CONFIG_FILE, cfg)
+    if creds_changed or (not TAURIC_CRED_FILE.exists() and creds):
+        _write_json_atomic(TAURIC_CRED_FILE, creds)
+
+    return get_llm_config_masked()
+
+
+# ---------------------------------------------------------------------------
+# 3. After-Close Scheduled Job Runner
+# ---------------------------------------------------------------------------
+
+
+def get_scheduler_config() -> dict[str, Any]:
+    stored = _read_meta_json("scheduler_config", DEFAULT_SCHEDULER_CFG)
+    merged = copy.deepcopy(DEFAULT_SCHEDULER_CFG)
+    for key in ("enabled", "run_time", "weekdays_only", "last_run_date", "last_run_at", "last_trigger", "last_result"):
+        if key in stored:
+            merged[key] = stored[key]
+    stored_tasks = stored.get("tasks")
+    if isinstance(stored_tasks, dict):
+        for tk in TASK_KEYS:
+            if tk in stored_tasks:
+                merged["tasks"][tk] = bool(stored_tasks[tk])
+    return merged
+
+
+def save_scheduler_config(payload: dict[str, Any]) -> dict[str, Any]:
+    cfg = get_scheduler_config()
+    if "enabled" in payload:
+        cfg["enabled"] = bool(payload["enabled"])
+    if "weekdays_only" in payload:
+        cfg["weekdays_only"] = bool(payload["weekdays_only"])
+    if "run_time" in payload and payload["run_time"] is not None:
+        rt = str(payload["run_time"]).strip()
+        if not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", rt):
+            raise ValueError("执行时间格式必须为 HH:MM（如 15:15）")
+        cfg["run_time"] = rt
+    tasks_in = payload.get("tasks")
+    if isinstance(tasks_in, dict):
+        for tk in TASK_KEYS:
+            if tk in tasks_in:
+                cfg["tasks"][tk] = bool(tasks_in[tk])
+    _write_meta_json("scheduler_config", cfg)
+    return cfg
+
+
+def _run_paper_mtm_all() -> dict[str, Any]:
+    accounts = list_paper_accounts()
+    alert_count = 0
+    for acc in accounts:
+        snap = mark_to_market(int(acc["id"]), auto_stop_loss=False)
+        alert_count += len(snap.get("risk_alerts") or [])
+    return {"accounts": len(accounts), "risk_alerts": alert_count}
+
+
+def run_after_close_pipeline(
+    task_filter: list[str] | None = None,
+    trigger: str = "manual",
+) -> dict[str, Any]:
+    """Execute enabled after-close closed-loop steps sequentially with per-step fault isolation."""
+    if not _pipeline_lock.acquire(blocking=False):
+        raise RuntimeError("盘后闭环任务正在执行中，请稍候")
+
+    try:
+        cfg = get_scheduler_config()
+        if task_filter is not None:
+            selected = [k for k in TASK_KEYS if k in set(task_filter)]
+        else:
+            selected = [k for k in TASK_KEYS if cfg["tasks"].get(k, False)]
+
+        now_cst = datetime.now(CST)
+        started_at = now_cst.isoformat(timespec="seconds")
+        steps: dict[str, dict[str, Any]] = {}
+
+        def _exec(step_name: str, fn) -> None:
+            try:
+                res = fn()
+                steps[step_name] = {"ok": True, "summary": res}
+            except Exception as exc:
+                steps[step_name] = {"ok": False, "error": str(exc)}
+
+        for step_name in selected:
+            if step_name == "sentiment":
+                _exec(
+                    "sentiment",
+                    lambda: (
+                        lambda d: {
+                            "trade_date": d.get("trade_date"),
+                            "cycle_stage": d.get("cycle_stage"),
+                            "sentiment_score": d.get("sentiment_score"),
+                        }
+                    )(fetch_and_save_daily_sentiment(force_refresh=True)),
+                )
+            elif step_name == "settle_review":
+                _exec(
+                    "settle_review",
+                    lambda: (
+                        lambda d: {
+                            "settled_count": d.get("settled_count", 0),
+                            "pending_count": d.get("pending_count", 0),
+                            "next_due_date": d.get("next_due_date"),
+                        }
+                    )(settle_due_predictions()),
+                )
+            elif step_name == "meta_evolve":
+                _exec(
+                    "meta_evolve",
+                    lambda: (
+                        lambda d: {
+                            "evolved_count": d.get("evolved_count", 0),
+                            "weights": {
+                                k: v
+                                for k, v in (d.get("current_weights") or {}).items()
+                                if str(k).startswith("w_")
+                            },
+                        }
+                    )(evolve_meta_weights()),
+                )
+            elif step_name == "paper_mtm":
+                _exec("paper_mtm", _run_paper_mtm_all)
+            elif step_name == "monitor_scan":
+                _exec(
+                    "monitor_scan",
+                    lambda: (
+                        lambda d: {
+                            "triggered_count": d.get("triggered_count", 0),
+                            "checked_rules": d.get("scanned", 0),
+                        }
+                    )(scan_monitor_rules()),
+                )
+            elif step_name == "auto_backup":
+                bak_tag = "auto" if trigger == "scheduled" else "pipeline"
+                _exec(
+                    "auto_backup",
+                    lambda: (
+                        lambda d: {
+                            "filename": d.get("filename"),
+                            "size_kb": d.get("size_kb"),
+                        }
+                    )(create_db_backup(tag=bak_tag)),
+                )
+
+        finished_at = datetime.now(CST).isoformat(timespec="seconds")
+        ok_count = sum(1 for v in steps.values() if v.get("ok"))
+        fail_count = len(steps) - ok_count
+        summary = {
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "trigger": trigger,
+            "ok_count": ok_count,
+            "fail_count": fail_count,
+            "steps": steps,
+        }
+
+        if task_filter is None or trigger == "scheduled":
+            cfg["last_run_date"] = now_cst.strftime("%Y-%m-%d")
+        cfg["last_run_at"] = finished_at
+        cfg["last_trigger"] = trigger
+        cfg["last_result"] = summary
+        _write_meta_json("scheduler_config", cfg)
+
+        return {"result": summary, "scheduler": cfg}
+    finally:
+        _pipeline_lock.release()
+
+
+async def scheduler_loop() -> None:
+    """Background loop checking every 30s whether the daily after-close job should fire."""
+    while True:
+        try:
+            await asyncio.sleep(30)
+            cfg = get_scheduler_config()
+            if not cfg.get("enabled"):
+                continue
+            now_cst = datetime.now(CST)
+            if cfg.get("weekdays_only", True) and now_cst.weekday() >= 5:
+                continue
+            today_str = now_cst.strftime("%Y-%m-%d")
+            if cfg.get("last_run_date") == today_str:
+                continue
+            if now_cst.strftime("%H:%M") < str(cfg.get("run_time") or "15:15"):
+                continue
+            try:
+                await asyncio.to_thread(run_after_close_pipeline, None, "scheduled")
+            except RuntimeError:
+                # Pipeline already running manually; skip this tick
+                pass
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            print(f"[scheduler_loop] unexpected error: {exc}")

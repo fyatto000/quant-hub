@@ -1,0 +1,51 @@
+# ============================================================
+# Quant-Hub Core Dependencies (Python 3.11+ recommended)
+# ------------------------------------------------------------
+# Step 1: Install PyTorch matching your machine's GPU / CPU:
+#   - NVIDIA GPU (RTX 4060 / GTX 1660 Ti, CUDA 12.6):
+#       pip install torch --index-url https://download.pytorch.org/whl/cu126
+#   - NVIDIA GPU (older driver, CUDA 12.1 / 12.4):
+#       pip install torch --index-url https://download.pytorch.org/whl/cu121
+#   - CPU only:
+#       pip install torch
+#
+# Step 2: Install all dependencies below:
+#   pip install -r requirements.txt
+# ============================================================
+
+# Web & MCP server
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+pydantic>=2.9.0
+anyio>=4.6.0
+httpx>=0.28.0
+requests>=2.32.0
+python-dotenv>=1.0.1
+PyYAML>=6.0.2
+Jinja2>=3.1.4
+
+# Quantitative computing & columnar storage
+numpy>=2.0.0
+pandas>=2.2.2
+scipy>=1.14.0
+scikit-learn>=1.5.0
+lightgbm>=4.5.0
+polars>=1.10.0
+pyarrow>=18.0.0
+
+# Domestic & global market data feeds
+akshare>=1.15.0
+yfinance>=0.2.50
+pytdx>=1.72
+curl_cffi>=0.7.0
+beautifulsoup4>=4.12.3
+lxml>=5.3.0
+openpyxl>=3.1.5
+xlrd>=2.0.2
+
+# Kronos tokenizer & model loading utilities
+huggingface-hub>=0.26.0
+safetensors>=0.4.5
+einops>=0.8.0
+tqdm>=4.66.5
+matplotlib>=3.9.0
