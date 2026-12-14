@@ -3724,8 +3724,28 @@ function renderPaperSnapshot(snap) {
   renderPaperNavChart(snap.nav_history || []);
 
   const posSumBar = $("paper-pos-summary-bar");
+  const posHead = $("paper-positions-head");
   const posBody = $("paper-positions-body");
   const rawPositions = snap.positions || [];
+  const rawClosed = snap.closed_positions || [];
+  const rawLedger = snap.symbol_pnl_ledger || [];
+  const viewMode = state.paperPosView || "holding";
+
+  if ($("p-cnt-holding")) $("p-cnt-holding").textContent = String(rawPositions.length);
+  if ($("p-cnt-closed")) $("p-cnt-closed").textContent = String(rawClosed.length);
+  if ($("p-cnt-all")) $("p-cnt-all").textContent = String(rawLedger.length);
+  document.querySelectorAll("#paper-pos-tabs .paper-view-tab").forEach((b) => {
+    b.classList.toggle("active", b.dataset.view === viewMode);
+    if (b.dataset.view === viewMode) {
+      b.style.borderColor = "rgba(216,179,106,0.75)";
+      b.style.color = "#f2d594";
+      b.style.background = "rgba(216,179,106,0.16)";
+    } else {
+      b.style.borderColor = "";
+      b.style.color = "";
+      b.style.background = "";
+    }
+  });
 
   if (posSumBar) {
     const costTot = Number(sum.total_cost_value || 0);
@@ -3733,6 +3753,10 @@ function renderPaperSnapshot(snap) {
     const winAmt = Number(sum.total_profit_amount || 0);
     const lossAmt = Number(sum.total_loss_amount || 0);
     const netAmt = Number(sum.unrealized_pnl || 0);
+    const realizedTot = Number(sum.realized_pnl || 0);
+    const closedCnt = Number(sum.closed_positions_count || rawClosed.length || 0);
+    const closedWin = Number(sum.closed_win_count || 0);
+    const closedLoss = Number(sum.closed_loss_count || 0);
     const holdRetPct = Number(sum.holding_return_pct || 0);
     const winCnt = Number(sum.win_positions_count || 0);
     const lossCnt = Number(sum.loss_positions_count || 0);
@@ -3749,16 +3773,113 @@ function renderPaperSnapshot(snap) {
     const planRrTxt =
       sum.avg_planned_rr !== null && sum.avg_planned_rr !== undefined ? `计划均盈亏比 ${sum.avg_planned_rr}:1` : "";
     const netCls = netAmt >= 0 ? "up" : "down";
+    const realCls = realizedTot >= 0 ? "up" : "down";
     posSumBar.innerHTML =
       `<div class="paper-pos-stat"><div class="muted">投入总成本 → 当前市值</div><b>¥${costTot.toLocaleString("zh-CN", { maximumFractionDigits: 0 })} → ¥${mvTot.toLocaleString("zh-CN", { maximumFractionDigits: 0 })}</b></div>` +
-      `<div class="paper-pos-stat"><div class="muted">盈利标的 (${winCnt} 只)</div><b class="up">+¥${winAmt.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</b></div>` +
-      `<div class="paper-pos-stat"><div class="muted">亏损标的 (${lossCnt} 只)</div><b class="down">-¥${lossAmt.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</b></div>` +
-      `<div class="paper-pos-stat"><div class="muted">持仓净浮盈亏</div><b class="${netCls}">${netAmt >= 0 ? "+" : ""}¥${netAmt.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (${fmtPct(holdRetPct)})</b></div>` +
+      `<div class="paper-pos-stat"><div class="muted">当前持仓浮盈亏 (盈${winCnt}/亏${lossCnt})</div><b class="${netCls}">${netAmt >= 0 ? "+" : ""}¥${netAmt.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (${fmtPct(holdRetPct)})</b></div>` +
+      `<div class="paper-pos-stat"><div class="muted">已落袋实盈亏 (清仓${closedCnt}只 · 胜${closedWin}/负${closedLoss})</div><b class="${realCls}">${realizedTot >= 0 ? "+" : ""}¥${realizedTot.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</b></div>` +
+      `<div class="paper-pos-stat"><div class="muted">持仓盈额 / 亏额</div><b><span class="up">+¥${winAmt.toLocaleString("zh-CN", { maximumFractionDigits: 0 })}</span> / <span class="down">-¥${lossAmt.toLocaleString("zh-CN", { maximumFractionDigits: 0 })}</span></b></div>` +
       `<div class="paper-pos-stat"><div class="muted">${rrAmtSub}${planRrTxt ? ` · ${planRrTxt}` : ""}</div><b style="color:var(--gold-bright);">${rrTxt}</b></div>`;
   }
 
   const sortMode = $("paper-pos-sort")?.value || "pnl_desc";
+  if (posBody && viewMode !== "holding") {
+    if (posHead) {
+      posHead.innerHTML = `<tr>
+        <th>标的 / 状态</th>
+        <th>买均价 → 卖均价</th>
+        <th>累计买入 → 卖出回收</th>
+        <th>已落袋实盈亏</th>
+        <th>${viewMode === "all" ? "当前浮盈亏 / 历史总盈亏" : "收益率与交易税费"}</th>
+        <th>交易笔数 / 起止日期</th>
+        <th>操作</th>
+      </tr>`;
+    }
+    const srcList = viewMode === "closed" ? rawClosed : rawLedger;
+    const sortedList = [...srcList].sort((a, b) => {
+      const pa = viewMode === "closed" ? Number(a.realized_pnl || 0) : Number(a.total_pnl || 0);
+      const pb = viewMode === "closed" ? Number(b.realized_pnl || 0) : Number(b.total_pnl || 0);
+      if (sortMode === "pnl_asc") return pa - pb;
+      if (sortMode === "pct_desc") return Number(b.return_pct || 0) - Number(a.return_pct || 0);
+      if (sortMode === "mv_desc") return Number(b.total_buy_amount || 0) - Number(a.total_buy_amount || 0);
+      return pb - pa;
+    });
+    const maxAbsL = Math.max(
+      1,
+      ...sortedList.map((x) => Math.abs(Number(viewMode === "closed" ? x.realized_pnl : x.total_pnl) || 0)),
+    );
+    posBody.innerHTML = sortedList.length
+      ? sortedList
+          .map((item) => {
+            const dec = Number(item.price_decimals ?? 2);
+            const rPnl = Number(item.realized_pnl || 0);
+            const uPnl = Number(item.unrealized_pnl || 0);
+            const tPnl = Number(item.total_pnl || 0);
+            const mainPnl = viewMode === "closed" ? rPnl : tPnl;
+            const rCls = rPnl >= 0 ? "up" : "down";
+            const tCls = tPnl >= 0 ? "up" : "down";
+            const uCls = uPnl >= 0 ? "up" : "down";
+            const barPct = Math.max(4, Math.min(100, Math.round((Math.abs(mainPnl) / maxAbsL) * 100)));
+            const barColor = mainPnl >= 0 ? "#f23645" : "#10b981";
+            const fmtMoney = (v) =>
+              `${v >= 0 ? "+" : "-"}¥${Math.abs(v).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+            const statusPill =
+              item.status === "holding"
+                ? `<span class="badge-pill badge-active" style="font-size:10px;">持仓 ${item.holding_qty}股</span>`
+                : `<span class="badge-pill badge-rejected" style="font-size:10px;">已清仓 (0股)</span>`;
+            const buyAmtStr = Number(item.total_buy_amount || 0).toLocaleString("zh-CN", { maximumFractionDigits: 0 });
+            const sellAmtStr = Number(item.total_sell_amount || 0).toLocaleString("zh-CN", { maximumFractionDigits: 0 });
+            const sellPxTxt = item.avg_sell_price != null ? `¥${Number(item.avg_sell_price).toFixed(dec)}` : "未卖出";
+            const col5Html =
+              viewMode === "all"
+                ? `<div>浮盈 <span class="${uCls}">${fmtMoney(uPnl)}</span></div>
+                   <div class="${tCls}" style="font-weight:700;">总计 ${fmtMoney(tPnl)} (${fmtPct(item.return_pct)})</div>
+                   <div class="pnl-mini-bar"><div class="pnl-mini-fill" style="width:${barPct}%;background:${barColor};"></div></div>`
+                : `<div class="${rCls}" style="font-weight:700;">${fmtPct(item.return_pct)}</div>
+                   <div class="muted" style="font-size:11px;">含佣金/印花税 ¥${Number(item.total_fees || 0).toFixed(2)}</div>`;
+            return `<tr>
+              <td>
+                <button class="btn-link btn-paper-open" data-symbol="${escapeHtml(item.canonical_key)}" type="button" style="font-weight:700;padding:0;text-align:left;">${escapeHtml(item.name)}</button>
+                <div class="muted">${escapeHtml(item.canonical_key)} ${statusPill}</div>
+              </td>
+              <td>
+                <div>买均 <b>¥${Number(item.avg_buy_price || 0).toFixed(dec)}</b></div>
+                <div class="muted">卖均 <b>${sellPxTxt}</b></div>
+              </td>
+              <td>
+                <div>买花 <b>¥${buyAmtStr}</b> (${item.total_buy_qty}股)</div>
+                <div class="muted">卖回 <b>¥${sellAmtStr}</b> (${item.total_sell_qty}股)</div>
+              </td>
+              <td>
+                <div class="${rCls}" style="font-size:13px;font-weight:700;">${fmtMoney(rPnl)}</div>
+                ${viewMode === "closed" ? `<div class="pnl-mini-bar"><div class="pnl-mini-fill" style="width:${barPct}%;background:${barColor};"></div></div>` : `<div class="muted" style="font-size:11px;">税费 ¥${Number(item.total_fees || 0).toFixed(2)}</div>`}
+              </td>
+              <td>${col5Html}</td>
+              <td>
+                <div>买 ${item.buy_count} 笔 / 卖 ${item.sell_count} 笔</div>
+                <div class="muted" style="font-size:11px;">${escapeHtml(item.first_trade_date || "--")} → ${escapeHtml(item.last_trade_date || "--")}</div>
+              </td>
+              <td style="white-space:nowrap;">
+                <button class="btn btn-secondary btn-xs btn-paper-open" data-symbol="${escapeHtml(item.canonical_key)}" type="button">复盘K线</button>
+              </td>
+            </tr>`;
+          })
+          .join("")
+      : `<tr><td colspan="7" class="muted">${viewMode === "closed" ? "当前尚无已全部卖完清仓的股票记录。" : "暂无历史交易盈亏台账。"}</td></tr>`;
+  } else {
+    if (posHead) {
+      posHead.innerHTML = `<tr>
+        <th>标的 / 仓位</th>
+        <th>买入均价 → 现价</th>
+        <th>投入成本 → 现市值</th>
+        <th>赚 / 亏金额与比例</th>
+        <th>计划盈亏比 / 止损止盈</th>
+        <th>股数 / T+1可卖</th>
+        <th>操作</th>
+      </tr>`;
+    }
   const positions = [...rawPositions].sort((a, b) => {
+    if (sortMode === "pnl_asc") return Number(a.unrealized_pnl || 0) - Number(b.unrealized_pnl || 0);
     if (sortMode === "pct_desc") return Number(b.unrealized_pnl_pct || 0) - Number(a.unrealized_pnl_pct || 0);
     if (sortMode === "mv_desc") return Number(b.market_value || 0) - Number(a.market_value || 0);
     return Number(b.unrealized_pnl || 0) - Number(a.unrealized_pnl || 0);
@@ -3818,6 +3939,7 @@ function renderPaperSnapshot(snap) {
           })
           .join("")
       : `<tr><td colspan="7" class="muted">当前暂无持仓，可在下方买入或从工作台点击「💼 模拟买入」。</td></tr>`;
+  }
   }
 
   const ordBody = $("paper-orders-body");
@@ -5157,6 +5279,12 @@ function initEvents() {
   $("btn-paper-mtm")?.addEventListener("click", runPaperMtm);
   $("btn-paper-pos-refresh")?.addEventListener("click", runPaperMtm);
   $("paper-pos-sort")?.addEventListener("change", () => renderPaperSnapshot(state.paperSnapshot));
+  $("paper-pos-tabs")?.addEventListener("click", (e) => {
+    const btn = e.target.closest(".paper-view-tab");
+    if (!btn) return;
+    state.paperPosView = btn.dataset.view || "holding";
+    renderPaperSnapshot(state.paperSnapshot);
+  });
   $("btn-paper-save-risk")?.addEventListener("click", savePaperRisk);
   $("btn-paper-reset")?.addEventListener("click", resetPaperAccount);
   $("paper-positions-body")?.addEventListener("click", (e) => {

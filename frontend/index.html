@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Quant-Hub · 星云量化工作台</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2310131a'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%23f2d594'/%3E%3Cellipse cx='16' cy='16' rx='12' ry='5' fill='none' stroke='%23d8b36a' stroke-width='1.6' transform='rotate(-24 16 16)'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/style.css?v=20261214e" />
+  <link rel="stylesheet" href="/static/style.css?v=20261214f" />
   <script src="/static/vendor/echarts.min.js"></script>
   <script src="/static/vendor/marked.umd.js"></script>
 </head>
@@ -795,12 +795,18 @@
 
       <div class="card" style="margin-bottom:14px;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
-          <h3 style="margin:0;">📊 已买入持仓盈亏全景（买入成本 · 现价 · 赚亏明细 · 盈亏比）</h3>
+          <h3 style="margin:0;">📊 持仓与已清仓盈亏全景（含 0 股卖完标的 · 赚亏明细 · 盈亏比）</h3>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-            <select id="paper-pos-sort" title="持仓排序方式">
+            <div id="paper-pos-tabs" class="paper-qty-pills" role="tablist" aria-label="持仓盈亏视图切换">
+              <button class="chip-sm paper-view-tab active" data-view="holding" type="button">当前持仓 (<span id="p-cnt-holding">0</span>)</button>
+              <button class="chip-sm paper-view-tab" data-view="closed" type="button">已清仓盈亏 (<span id="p-cnt-closed">0</span>)</button>
+              <button class="chip-sm paper-view-tab" data-view="all" type="button">全部累计盈亏 (<span id="p-cnt-all">0</span>)</button>
+            </div>
+            <select id="paper-pos-sort" title="排序方式">
               <option value="pnl_desc" selected>按盈亏金额降序</option>
+              <option value="pnl_asc">按亏损金额降序(先看亏最多)</option>
               <option value="pct_desc">按收益率降序</option>
-              <option value="mv_desc">按持仓市值降序</option>
+              <option value="mv_desc">按投入/市值降序</option>
             </select>
             <button id="btn-paper-pos-refresh" class="btn btn-secondary btn-xs" type="button">🔄 刷新持仓现价</button>
           </div>
@@ -808,7 +814,7 @@
         <div id="paper-pos-summary-bar" class="paper-pos-summary"></div>
         <div class="table-scroll">
           <table class="data-table">
-            <thead>
+            <thead id="paper-positions-head">
               <tr>
                 <th>标的 / 仓位</th>
                 <th>买入均价 → 现价</th>
@@ -1368,7 +1374,7 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261214e"></script>
-  <script src="/static/nebula_ui.js?v=20261214e"></script>
+  <script src="/static/app.js?v=20261214f"></script>
+  <script src="/static/nebula_ui.js?v=20261214f"></script>
 </body>
 </html>

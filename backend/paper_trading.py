@@ -342,6 +342,13 @@ def get_account_snapshot(account_id: int) -> dict[str, Any]:
                 (account_id,),
             ).fetchall()
         ]
+        all_passed_orders = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM paper_orders WHERE account_id = ? AND risk_status = 'passed' ORDER BY id ASC",
+                (account_id,),
+            ).fetchall()
+        ]
         order_rows = [
             dict(r)
             for r in conn.execute(
@@ -437,10 +444,140 @@ def get_account_snapshot(account_id: int) -> dict[str, Any]:
     summary["profit_loss_pct_ratio"] = profit_loss_pct_ratio
     summary["profit_factor"] = round(total_profit_amt / total_loss_amt, 2) if total_loss_amt > 0 else None
     summary["avg_planned_rr"] = round(sum(planned_rrs) / len(planned_rrs), 2) if planned_rrs else None
+
+    # Build per-symbol realized + unrealized PnL ledger (including 0-share completely cleared stocks)
+    pos_by_key = {p["canonical_key"]: p for p in pos_rows}
+    ledger_state: dict[str, dict[str, Any]] = {}
+    for o in all_passed_orders:
+        sym = str(o["canonical_key"])
+        st = ledger_state.get(sym)
+        if st is None:
+            is_etf_s = parse_symbol(sym).is_etf
+            st = {
+                "canonical_key": sym,
+                "code": sym.split(":")[-1],
+                "name": str(o.get("name") or sym),
+                "price_decimals": 3 if is_etf_s else 2,
+                "open_qty": 0,
+                "open_cost_basis": 0.0,
+                "realized_pnl": 0.0,
+                "total_buy_qty": 0,
+                "total_sell_qty": 0,
+                "total_buy_amount": 0.0,
+                "total_sell_amount": 0.0,
+                "total_fees": 0.0,
+                "buy_count": 0,
+                "sell_count": 0,
+                "first_trade_date": str(o.get("trade_date") or ""),
+                "last_trade_date": str(o.get("trade_date") or ""),
+                "last_sell_price": None,
+            }
+            ledger_state[sym] = st
+        o_name = str(o.get("name") or "").strip()
+        if o_name and not o_name.isdigit():
+            st["name"] = o_name
+        qty_o = int(o.get("qty") or 0)
+        fee_o = float(o.get("fee") or 0.0) + float(o.get("tax") or 0.0)
+        st["total_fees"] += fee_o
+        st["last_trade_date"] = str(o.get("trade_date") or st["last_trade_date"])
+        if str(o.get("side") or "") == "buy":
+            buy_cost = abs(float(o.get("net_amount") or 0.0))
+            st["open_qty"] += qty_o
+            st["open_cost_basis"] += buy_cost
+            st["total_buy_qty"] += qty_o
+            st["total_buy_amount"] += buy_cost
+            st["buy_count"] += 1
+        elif str(o.get("side") or "") == "sell":
+            proceeds = float(o.get("net_amount") or 0.0)
+            avg_c = (st["open_cost_basis"] / st["open_qty"]) if st["open_qty"] > 0 else 0.0
+            matched_qty = min(st["open_qty"], qty_o)
+            sold_cost = avg_c * matched_qty
+            st["realized_pnl"] += proceeds - sold_cost
+            st["open_qty"] = max(0, st["open_qty"] - qty_o)
+            st["open_cost_basis"] = max(0.0, st["open_cost_basis"] - sold_cost) if st["open_qty"] > 0 else 0.0
+            st["total_sell_qty"] += qty_o
+            st["total_sell_amount"] += proceeds
+            st["sell_count"] += 1
+            st["last_sell_price"] = float(o.get("fill_price") or 0.0)
+
+    symbol_pnl_ledger: list[dict[str, Any]] = []
+    closed_positions: list[dict[str, Any]] = []
+    realized_total = 0.0
+    closed_win_cnt = 0
+    closed_loss_cnt = 0
+    closed_profit_amt = 0.0
+    closed_loss_amt = 0.0
+
+    for sym, st in ledger_state.items():
+        cur_p = pos_by_key.get(sym)
+        is_holding = cur_p is not None and int(cur_p.get("total_qty") or 0) > 0
+        dec = int(st["price_decimals"])
+        realized_val = round(float(st["realized_pnl"]), 2)
+        unrealized_val = round(float(cur_p["unrealized_pnl"]), 2) if is_holding else 0.0
+        total_pnl_val = round(realized_val + unrealized_val, 2)
+        buy_amt = round(float(st["total_buy_amount"]), 2)
+        sell_amt = round(float(st["total_sell_amount"]), 2)
+        ret_pct = round((total_pnl_val / buy_amt) * 100.0, 2) if buy_amt > 0 else 0.0
+        avg_buy_px = round(buy_amt / st["total_buy_qty"], dec) if st["total_buy_qty"] > 0 else 0.0
+        avg_sell_px = round(sell_amt / st["total_sell_qty"], dec) if st["total_sell_qty"] > 0 else None
+
+        rec = {
+            "canonical_key": sym,
+            "code": st["code"],
+            "name": (cur_p["name"] if is_holding and cur_p.get("name") else st["name"]),
+            "status": "holding" if is_holding else "closed",
+            "holding_qty": int(cur_p["total_qty"]) if is_holding else 0,
+            "last_price": float(cur_p["last_price"]) if is_holding else st["last_sell_price"],
+            "price_decimals": dec,
+            "avg_buy_price": avg_buy_px,
+            "avg_sell_price": avg_sell_px,
+            "total_buy_qty": int(st["total_buy_qty"]),
+            "total_sell_qty": int(st["total_sell_qty"]),
+            "total_buy_amount": buy_amt,
+            "total_sell_amount": sell_amt,
+            "total_fees": round(float(st["total_fees"]), 2),
+            "buy_count": int(st["buy_count"]),
+            "sell_count": int(st["sell_count"]),
+            "realized_pnl": realized_val,
+            "unrealized_pnl": unrealized_val,
+            "total_pnl": total_pnl_val,
+            "return_pct": ret_pct,
+            "first_trade_date": st["first_trade_date"],
+            "last_trade_date": st["last_trade_date"],
+        }
+        symbol_pnl_ledger.append(rec)
+        realized_total += realized_val
+        if not is_holding and st["sell_count"] > 0:
+            closed_positions.append(rec)
+            if realized_val > 0:
+                closed_win_cnt += 1
+                closed_profit_amt += realized_val
+            elif realized_val < 0:
+                closed_loss_cnt += 1
+                closed_loss_amt += abs(realized_val)
+
+    closed_positions.sort(key=lambda x: (x["last_trade_date"], x["realized_pnl"]), reverse=True)
+    symbol_pnl_ledger.sort(key=lambda x: x["total_pnl"], reverse=True)
+
+    summary["realized_pnl"] = round(realized_total, 2)
+    summary["closed_positions_count"] = len(closed_positions)
+    summary["closed_win_count"] = closed_win_cnt
+    summary["closed_loss_count"] = closed_loss_cnt
+    summary["closed_win_rate_pct"] = (
+        round(closed_win_cnt / (closed_win_cnt + closed_loss_cnt) * 100.0, 1)
+        if (closed_win_cnt + closed_loss_cnt) > 0
+        else None
+    )
+    summary["closed_profit_amount"] = round(closed_profit_amt, 2)
+    summary["closed_loss_amount"] = round(closed_loss_amt, 2)
+    summary["all_traded_symbols_count"] = len(symbol_pnl_ledger)
+
     return {
         "account": dict(acc),
         "summary": summary,
         "positions": pos_rows,
+        "closed_positions": closed_positions,
+        "symbol_pnl_ledger": symbol_pnl_ledger,
         "orders": order_rows,
         "nav_history": nav_rows,
     }
