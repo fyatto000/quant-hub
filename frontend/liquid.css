@@ -61,8 +61,8 @@ select option {background:#191814;color:var(--text)}
   }
   :is(.bento-card,.kpi,.detail-kpi,.bento-kpi-box,.chip-item):hover {translate:0 -3px}
   :is(.nebula-hub-node,.nebula-node-card):hover {translate:2px -1px;scale:1.012}
-  .nebula-detail-card:hover {translate:0 -2px}
-  .card:not(.chart-expanded):not(:has(.chart-expanded)):hover {translate:0 -2px}
+  /* Keep the pointer and chart axes aligned while the glass highlights move. */
+  .bento-card:has(.bento-chart-box):hover {translate:none}
 }
 button,.btn,.tool-btn,.range button,.tab,.nebula-toolbar button,select,.bento-check-pill,.drag-grip {
   transition:translate .32s var(--ease),scale .32s var(--ease),box-shadow .3s,color .25s,background-color .3s,background-position .65s,border-color .27s,filter .3s;

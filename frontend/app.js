@@ -946,7 +946,7 @@ function renderChart({ preserveZoom = false } = {}) {
       ],
       series,
     },
-    true,
+    preserveZoom ? { replaceMerge: ["series"], lazyUpdate: true } : true,
   );
 }
 
@@ -1162,6 +1162,9 @@ function updateLiveToggleUI() {
 }
 
 function applyLoadedSymbolData(data, { fromCache = false, silentLive = false } = {}) {
+  const sameChart = silentLive && state.canonicalKey === data.canonical_key
+    && JSON.stringify(state.histBars) === JSON.stringify(data.bars)
+    && JSON.stringify(state.displayIndex) === JSON.stringify(data.display_index || null);
   state.symbol = data.symbol;
   state.canonicalKey = data.canonical_key;
   state.name = data.name;
@@ -1194,7 +1197,7 @@ function applyLoadedSymbolData(data, { fromCache = false, silentLive = false } =
   const nowStr = new Date().toTimeString().slice(0, 8);
   const liveHint = silentLive ? ` · ${nowStr} 实时更新` : "";
   $("active-meta").textContent = `前复权日线 · ${state.histBars.length} 个交易日 (截至 ${last?.date || "--"})${srcLabel}${cacheHint}${liveHint}`;
-  renderChart({ preserveZoom: silentLive });
+  if (!sameChart) renderChart({ preserveZoom: silentLive });
   if (!state.dashFocusSymbol || state.dashFocusSymbol === data.canonical_key) {
     state.dashFocusSymbol = data.canonical_key;
     state.dashFocusData = {
@@ -5852,8 +5855,9 @@ function syncBentoCustomizerUI() {
   });
 }
 
+let refreshingDashboard = false;
 function maybeRenderDashboard() {
-  if ($("tab-dashboard")?.classList.contains("active")) {
+  if (!refreshingDashboard && $("tab-dashboard")?.classList.contains("active")) {
     renderDashboard();
   }
 }
@@ -6175,6 +6179,16 @@ function renderBentoWidgetHtml(wid) {
   };
 }
 
+const dashboardInputs = new WeakMap();
+function dashboardChart(key, element, inputs) {
+  const chart = state.dashCharts[key] ??= window.echarts.init(element);
+  const signature = JSON.stringify(inputs);
+  if (chart.getWidth() !== element.clientWidth || chart.getHeight() !== element.clientHeight) chart.resize();
+  if (dashboardInputs.get(chart) === signature) return null;
+  dashboardInputs.set(chart, signature);
+  return chart;
+}
+
 function renderDashboardCharts() {
   if (!$("tab-dashboard")?.classList.contains("active")) return;
   if (!window.echarts) return;
@@ -6191,10 +6205,9 @@ function renderDashboardCharts() {
     const code = (focus.canonical_key || "").split(":").pop() || "";
     const rawDec = /^(50|51|52|56|58|15|16|18)/.test(code) ? 3 : 2;
     const dec = focus.display_index && state.showIndexScale ? 2 : rawDec;
-    const ch = window.echarts.init(focusEl);
-    state.dashCharts.focus = ch;
-    if (bars.length < 1) emptyChart(ch, "尚无可用行情");
-    else {
+    const ch = dashboardChart("focus", focusEl, [focus.canonical_key, bars, scale, dec]);
+    if (ch && bars.length < 1) emptyChart(ch, "尚无可用行情");
+    else if (ch) {
       const ma5 = calcMA(bars, 5);
       const ma20 = calcMA(bars, 20);
       const closes = bars.map((b) => Number((b.close * scale).toFixed(dec)));
@@ -6225,7 +6238,7 @@ function renderDashboardCharts() {
           { name: "MA5", type: "line", smooth: true, showSymbol: false, data: ma5.map((v) => (v === null ? null : Number((v * scale).toFixed(dec)))), lineStyle: { width: 1.2, color: "#60a5fa" } },
           { name: "MA20", type: "line", smooth: true, showSymbol: false, data: ma20.map((v) => (v === null ? null : Number((v * scale).toFixed(dec)))), lineStyle: { width: 1.2, color: "#f2d594" } },
         ],
-      });
+      }, true);
     }
   }
 
@@ -6233,10 +6246,9 @@ function renderDashboardCharts() {
   const sentEl = $("dash-chart-sentiment");
   if (sentEl) {
     const hist = state.sentimentData?.history || [];
-    const ch = window.echarts.init(sentEl);
-    state.dashCharts.sentiment = ch;
-    if (hist.length < 1) emptyChart(ch, "采集市场情绪后显示趋势");
-    else {
+    const ch = dashboardChart("sentiment", sentEl, hist);
+    if (ch && hist.length < 1) emptyChart(ch, "采集市场情绪后显示趋势");
+    else if (ch) {
       ch.setOption({
         backgroundColor: "transparent",
         animation: false,
@@ -6248,7 +6260,7 @@ function renderDashboardCharts() {
           { name: "情绪温度", type: "line", smooth: true, data: hist.map((h) => h.sentiment_score), lineStyle: { width: 2.2, color: "#fb7185" }, itemStyle: { color: "#fda4af" } },
           { name: "量能5日比(x100)", type: "bar", barMaxWidth: 26, data: hist.map((h) => Math.round((h.turnover_ma5_ratio || 1) * 100)), itemStyle: { color: "rgba(250, 207, 135,0.42)" } },
         ],
-      });
+      }, true);
     }
   }
 
@@ -6256,10 +6268,9 @@ function renderDashboardCharts() {
   const navEl = $("dash-chart-nav");
   if (navEl) {
     const navHist = state.paperSnapshot?.nav_history || [];
-    const ch = window.echarts.init(navEl);
-    state.dashCharts.nav = ch;
-    if (navHist.length < 2) emptyChart(ch, "积累两日净值后显示趋势");
-    else {
+    const ch = dashboardChart("nav", navEl, navHist);
+    if (ch && navHist.length < 2) emptyChart(ch, "积累两日净值后显示趋势");
+    else if (ch) {
       ch.setOption({
         backgroundColor: "transparent",
         animation: false,
@@ -6283,7 +6294,7 @@ function renderDashboardCharts() {
             },
           },
         ],
-      });
+      }, true);
     }
   }
 
@@ -6291,10 +6302,9 @@ function renderDashboardCharts() {
   const metaEl = $("dash-chart-meta");
   if (metaEl) {
     const wHist = state.metaOverview?.weight_history || [];
-    const ch = window.echarts.init(metaEl);
-    state.dashCharts.meta = ch;
-    if (wHist.length < 2) emptyChart(ch, "记录两次权重后显示演变曲线");
-    else {
+    const ch = dashboardChart("meta", metaEl, wHist);
+    if (ch && wHist.length < 2) emptyChart(ch, "记录两次权重后显示演变曲线");
+    else if (ch) {
       ch.setOption({
         backgroundColor: "transparent",
         animation: false,
@@ -6310,7 +6320,7 @@ function renderDashboardCharts() {
           { name: "外围", type: "line", showSymbol: false, data: wHist.map((r) => r.w_global_macro), lineStyle: { width: 1.8, color: "#34d399" } },
           { name: "政策", type: "line", showSymbol: false, data: wHist.map((r) => r.w_policy_rumor), lineStyle: { width: 1.8, color: "#a78bfa" } },
         ],
-      });
+      }, true);
     }
   }
 }
@@ -6321,16 +6331,19 @@ const DASH_ICONS = {
   "w-meta": "factors", "w-paper": "paper", "w-picks": "quant", "w-review": "review"
 };
 
+let dashFrame = 0;
+const renderedWidgets = new WeakMap();
 function renderDashboard() {
   const grid = $("bento-grid");
   if (!grid) return;
-  disposeDashboardCharts();
+  cancelAnimationFrame(dashFrame);
   syncBentoCustomizerUI();
   const prefs = loadBentoPrefs();
   const hiddenSet = new Set(prefs.hidden);
   const visibleIds = prefs.order.filter((id) => !hiddenSet.has(id));
 
   if (!visibleIds.length) {
+    disposeDashboardCharts();
     grid.innerHTML = `<div class="panel" style="grid-column:1/-1;text-align:center;padding:28px;">
       <div class="node-title">所有看板模块已隐藏</div>
       <div class="muted" style="margin:6px 0 12px;">请点击上方「⚙️ 定制看板」重新勾选想要展示的模块，或恢复默认布局。</div>
@@ -6339,23 +6352,43 @@ function renderDashboard() {
     return;
   }
 
-  grid.innerHTML = visibleIds
-    .map((wid) => {
-      const card = renderBentoWidgetHtml(wid);
-      return `<article class="bento-card" data-wid="${wid}" draggable="true">
-        <div class="bento-head">
-          <div class="bento-title">${Atlas.icon(DASH_ICONS[wid] || "line")}${card.title}</div>
-          <span class="bento-drag-handle" title="按住拖拽调整卡片顺序">⠿</span>
-        </div>
-        <div class="bento-body">${card.body}</div>
-        <div class="bento-foot">${card.foot}</div>
-      </article>`;
-    })
-    .join("");
-  requestAnimationFrame(renderDashboardCharts);
+  // Keep independent cards mounted while unrelated data sources are loading.
+  const nodes = new Map(Array.from(grid.children, node => [node.dataset.wid, node]));
+  for (const [id, node] of nodes) {
+    if (!visibleIds.includes(id)) node.remove();
+  }
+  visibleIds.forEach((wid, index) => {
+    const card = renderBentoWidgetHtml(wid);
+    const html = `<div class="bento-head">
+        <div class="bento-title">${Atlas.icon(DASH_ICONS[wid] || "line")}${card.title}</div>
+        <span class="bento-drag-handle" title="按住拖拽调整卡片顺序">⠿</span>
+      </div>
+      <div class="bento-body">${card.body}</div>
+      <div class="bento-foot">${card.foot}</div>`;
+    const node = nodes.get(wid) || document.createElement("article");
+    if (!nodes.has(wid)) {
+      node.className = "bento-card";
+      node.dataset.wid = wid;
+      node.draggable = true;
+    }
+    if (renderedWidgets.get(node) !== html) {
+      node.innerHTML = html;
+      renderedWidgets.set(node, html);
+    }
+    if (grid.children[index] !== node) grid.insertBefore(node, grid.children[index] || null);
+  });
+  for (const [key, chart] of Object.entries(state.dashCharts)) {
+    if (!chart.getDom().isConnected) {
+      chart.dispose();
+      delete state.dashCharts[key];
+    }
+  }
+  dashFrame = requestAnimationFrame(renderDashboardCharts);
 }
 
 async function refreshDashboardAll() {
+  if (refreshingDashboard) return;
+  refreshingDashboard = true;
   const btn = $("btn-dash-refresh");
   if (btn) {
     btn.disabled = true;
@@ -6375,6 +6408,7 @@ async function refreshDashboardAll() {
       $("dash-status").textContent = `全部看板卡片已同步 · ${new Date().toLocaleTimeString("zh-CN")}`;
     }
   } finally {
+    refreshingDashboard = false;
     if (btn) {
       btn.disabled = false;
       btn.textContent = "刷新全部卡片";

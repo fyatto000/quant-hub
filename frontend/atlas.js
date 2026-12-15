@@ -156,7 +156,15 @@ window.Atlas = (() => {
   }
 
   let chart, candle=false, period=60;
+  let resizeTimer;
+  const observer = new ResizeObserver(() => {
+    // A panel can pass through intermediate sizes when its tab or browser pane changes.
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(resizeChart, 100);
+  });
   function closeChart() {
+    observer.disconnect();
+    clearTimeout(resizeTimer);
     chart?.dispose();
     chart=null;
   }
@@ -208,6 +216,7 @@ window.Atlas = (() => {
     if(!root || !bars.length) return;
     const controls=root.querySelector('.range');
     chart=echarts.init(root.querySelector('.quote-chart'));
+    observer.observe(chart.getDom());
     function draw(){
       controls.querySelectorAll('button').forEach(b=>{
         const chosen=b.dataset.days ? Number(b.dataset.days)===period : b.dataset.mode===(candle?'candle':'line');
@@ -224,6 +233,10 @@ window.Atlas = (() => {
     };
     draw();
   }
-  window.addEventListener('resize',()=>chart?.resize());
-  return {icon,paintCore,stars,spark,mountChart,closeChart};
+  function resizeChart() {
+    const box = chart?.getDom();
+    if (!box?.clientWidth || !box.clientHeight) return;
+    if (chart.getWidth() !== box.clientWidth || chart.getHeight() !== box.clientHeight) chart.resize();
+  }
+  return {icon,paintCore,stars,spark,mountChart,closeChart,resizeChart};
 })();

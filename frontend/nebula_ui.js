@@ -316,6 +316,7 @@
     return /^(50|51|52|56|58|15|16|18)/.test(String(key).split(':').pop()) ? 3 : 2;
   }
 
+  const renderedQuotes = new WeakMap();
   function updateQuote(key) {
     const q = getQ();
     if(!q) return;
@@ -330,8 +331,12 @@
       const quote = row.querySelector('.quote-data');
       quote.className = 'quote-data ' + (pct>0?'up':pct<0?'down':'flat');
       quote.title = last.date;
-      quote.innerHTML = Atlas.spark(bars) + '<span><b>'+last.close.toFixed(quoteDigits(row.dataset.key))+
+      const content = Atlas.spark(bars) + '<span><b>'+last.close.toFixed(quoteDigits(row.dataset.key))+
         '</b><small>'+(pct===null?'—':q.fmtPct(pct))+'</small></span>';
+      if (renderedQuotes.get(quote) !== content) {
+        quote.innerHTML = content;
+        renderedQuotes.set(quote, content);
+      }
     });
   }
 
@@ -374,7 +379,8 @@
       const active=h.id===uiState.activeHub;
       button.classList.toggle('active',active);
       button.setAttribute('aria-pressed',active);
-      button.querySelector('.hub-count').textContent=h.count;
+      const count = button.querySelector('.hub-count');
+      if (count.textContent !== String(h.count)) count.textContent = h.count;
     });
   }
 
@@ -393,12 +399,16 @@
     return true;
   }
 
+  // Several independent startup requests refresh the hubs. Keep the current
+  // detail DOM (chart, pointer position, drag and scroll state) until its inputs change.
+  let previousDetail = "";
   function renderBranchColumns() {
     const q = getQ();
     const col2 = el("nebula-col-2");
     const col3 = el("nebula-col-3");
     if (!q || !col2 || !col3) return;
-    Atlas.closeChart();
+    let detailHTML = "";
+    let chartData = null;
     const accent = HUB_ACCENTS[uiState.activeHub] || "#f2d594";
     el("nebula-stage")?.style.setProperty("--hub-accent", accent);
     el("nebula-layout")?.style.setProperty("--hub-accent", accent);
@@ -446,7 +456,7 @@
       const f = s.forecast;
       const code = String(curSel || '').replace(/^XSHG:/,'沪市 · ').replace(/^XSHE:/,'深市 · ');
       const stat = (label,value)=>`<div><small>${label}</small><b>${value}</b></div>`;
-      col3.innerHTML = `<article class="nebula-detail-card quote-detail">
+      detailHTML = `<article class="nebula-detail-card quote-detail">
         <div class="node-head">
           <div class="quote-identity"><strong>${esc(cardName)}</strong><span>${esc(code)}</span></div>
           <span class="drag-grip" title="拖动详情卡">⠿</span>
@@ -474,7 +484,7 @@
           <button class="btn btn-secondary" data-act="open-ai-drawer" aria-label="AI 研判" title="AI 研判">AI</button>
         </div>
       </article>`;
-      if (last && el('tab-nebula').classList.contains('active')) Atlas.mountChart(col3, bars, dec);
+      if (last) chartData = {bars, dec};
     } else if (uiState.activeHub === "factors") {
       const factors = s.factors || [];
       const groups = [
@@ -502,7 +512,7 @@
       );
 
       const activeGrp = groups.find((g) => g.id === uiState.factorGroup) || groups[0];
-      col3.innerHTML = activeGrp.items.length
+      detailHTML = activeGrp.items.length
         ? activeGrp.items
             .slice(0, 10)
             .map((f, i) => {
@@ -550,7 +560,7 @@
       );
 
       const picks = s.topPicks || [];
-      col3.innerHTML = picks.length
+      detailHTML = picks.length
         ? picks
             .slice(0, 8)
             .map((p, i) => {
@@ -606,7 +616,7 @@
       );
 
       const activeGrp = groups.find((g) => g.id === uiState.reviewGroup) || groups[0];
-      col3.innerHTML = activeGrp.items.length
+      detailHTML = activeGrp.items.length
         ? activeGrp.items
             .slice(0, 8)
             .map(
@@ -646,7 +656,7 @@
         (card) => card.dataset.val === uiState.paperSub,
       );
       if (uiState.paperSub === "risk") {
-        col3.innerHTML = `<div class="nebula-detail-card">
+        detailHTML = `<div class="nebula-detail-card">
           <div class="node-title" style="font-size:15px;color:#fff6e0;">硬风控网关与资金概览</div>
           <div class="detail-kpi-grid">
             <div class="detail-kpi"><div class="k">单标 / 总仓位上限</div><div class="v">${acc.max_single_pct ?? 30}% / ${acc.max_total_pct ?? 85}%</div></div>
@@ -657,14 +667,14 @@
           <div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-paper" type="button">打开完整模拟盘 →</button></div>
         </div>`;
       } else if (uiState.paperSub === "orders") {
-        col3.innerHTML = orderList.length
+        detailHTML = orderList.length
           ? orderList.slice(0, 6).map((o) => `<div class="nebula-node-card" data-act="go-paper">
               <div class="node-head"><div class="node-title">${esc(o.name)} (${o.side === "buy" ? "买入" : "卖出"} ${o.qty})</div><span class="${o.risk_status === "passed" ? "down" : "up"}">${o.risk_status === "passed" ? "通过" : "拦截"}</span></div>
               <div class="node-sub">${esc(o.risk_note || "")}</div>
             </div>`).join("")
           : `<div class="nebula-detail-card"><div class="node-title">暂无模拟委托记录</div><div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-paper" type="button">前往模拟下单 →</button></div></div>`;
       } else {
-        col3.innerHTML = posList.length
+        detailHTML = posList.length
           ? posList.slice(0, 8).map((p) => `<div class="nebula-node-card" data-act="go-paper">
               <div class="node-head"><div class="node-title">${esc(p.name)} (${esc(p.canonical_key)})</div><span class="${(p.unrealized_pnl_pct || 0) >= 0 ? "up" : "down"}">${q.fmtPct(p.unrealized_pnl_pct)}</span></div>
               <div class="node-sub">持仓 ${p.total_qty} 股 · 可卖 ${p.available_qty} · 今锁 ${p.locked_today_qty}</div>
@@ -699,7 +709,7 @@
         (card) => card.dataset.val === uiState.monitorSub,
       );
       if (uiState.monitorSub === "webhooks") {
-        col3.innerHTML = `<div class="nebula-detail-card">
+        detailHTML = `<div class="nebula-detail-card">
           <div class="node-title" style="font-size:15px;color:#fff6e0;">飞书 / 企微 Webhook 状态</div>
           <div class="detail-kpi-grid">
             <div class="detail-kpi"><div class="k">总开关</div><div class="v">${m.webhooks?.enabled ? "已启用 ✓" : "未开启"}</div></div>
@@ -708,14 +718,14 @@
           <div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-paper" type="button">前往配置 / 测试推送 →</button></div>
         </div>`;
       } else if (uiState.monitorSub === "alerts") {
-        col3.innerHTML = alerts.length
+        detailHTML = alerts.length
           ? alerts.slice(0, 6).map((a) => `<div class="nebula-node-card" data-act="go-paper">
               <div class="node-head"><div class="node-title">${esc(a.name)}</div><span class="muted">${esc(String(a.triggered_at || "").slice(5, 16))}</span></div>
               <div class="node-sub">${esc(a.message)}</div>
             </div>`).join("")
           : `<div class="nebula-detail-card"><div class="node-title">暂无历史触发预警</div><div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-paper" type="button">前往监控中心扫描 →</button></div></div>`;
       } else {
-        col3.innerHTML = rules.length
+        detailHTML = rules.length
           ? rules.slice(0, 6).map((r) => `<div class="nebula-node-card" data-act="go-paper">
               <div class="node-head"><div class="node-title">${esc(r.name)} (${esc(r.canonical_key)})</div><span class="muted">${esc(r.rule_type)} ${r.threshold}</span></div>
               <div class="node-sub">${r.enabled ? "已启用监控" : "已停用"}${r.note ? ` · ${esc(r.note)}` : ""}</div>
@@ -746,7 +756,7 @@
         (card) => card.dataset.val === uiState.sentimentSub,
       );
       if (uiState.sentimentSub === "breadth") {
-        col3.innerHTML = `<div class="nebula-detail-card">
+        detailHTML = `<div class="nebula-detail-card">
           <div class="node-title" style="font-size:15px;color:#fff6e0;">全市场量能增量与市场宽度 (${esc(lat.trade_date || "--")})</div>
           <div class="detail-kpi-grid">
             <div class="detail-kpi"><div class="k">上涨比例 / 涨跌家数</div><div class="v ${(lat.advance_ratio_pct ?? 50) >= 50 ? "up" : "down"}">${lat.advance_ratio_pct ?? "--"}% <span style="font-size:11px;">(${lat.advance_count ?? 0}/${lat.decline_count ?? 0})</span></div></div>
@@ -761,7 +771,7 @@
           </div>
         </div>`;
       } else if (uiState.sentimentSub === "sectors") {
-        col3.innerHTML = secs.length
+        detailHTML = secs.length
           ? secs.map((sec) => `<div class="nebula-node-card" data-act="go-alpha">
               <div class="node-head"><div class="node-title">${esc(sec.name)}</div><span class="${sec.change_pct >= 0 ? "up" : "down"}">${q.fmtPct(sec.change_pct)}</span></div>
               <div class="node-sub">${sec.leader ? `领涨：${esc(sec.leader)}` : "行业/概念板块"}</div>
@@ -775,7 +785,7 @@
         const total = up + down;
         const share = total ? up * 100 / total : 50;
         const status = lat.used_cache ? "保留收盘记录" : lat.limits_reconciled ? "双源已核对" : "待核对";
-        col3.innerHTML = `<div class="nebula-detail-card sentiment-detail">
+        detailHTML = `<div class="nebula-detail-card sentiment-detail">
           <div class="sent-head">
             <strong>${esc(lat.cycle_stage || "待采集")} · ${lat.sentiment_score ?? "--"}°</strong>
             <span title="${esc(lat.note || "")}">${esc(lat.trade_date || "")} · ${status}</span>
@@ -822,21 +832,21 @@
         (card) => card.dataset.val === uiState.alphaSub,
       );
       if (uiState.alphaSub === "forecasts") {
-        col3.innerHTML = fcs.length
+        detailHTML = fcs.length
           ? fcs.slice(0, 6).map((fc) => `<div class="nebula-node-card" data-act="go-alpha">
               <div class="node-head"><div class="node-title">#${fc.id} ${esc(fc.name)}</div><span class="${fc.predicted_return_pct >= 0 ? "up" : "down"}">${q.fmtPct(fc.predicted_return_pct)}</span></div>
               <div class="node-sub">${esc(fc.regime)} · ${esc(fc.base_date)} → ${esc(fc.target_date)} (${esc(fc.status)})</div>
             </div>`).join("")
           : `<div class="nebula-detail-card"><div class="node-title">暂无 5 维冻结预测</div><div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-alpha" type="button">前往生成 5 维预测 →</button></div></div>`;
       } else if (uiState.alphaSub === "events") {
-        col3.innerHTML = evs.length
+        detailHTML = evs.length
           ? evs.slice(0, 6).map((ev) => `<div class="nebula-node-card" data-act="go-alpha">
               <div class="node-head"><div class="node-title">${esc(ev.title)}</div><span class="muted">分 ${ev.score} · ${ev.half_life_days}d</span></div>
               <div class="node-sub">${esc(ev.ai_reasoning || "")}</div>
             </div>`).join("")
           : `<div class="nebula-detail-card"><div class="node-title">暂无政策 / 小作文事件</div><div class="node-sub" style="margin-top:6px;">支持点击「AI 自动全网搜集政策/小作文」由大模型自动抓取并量化打分。</div><div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-alpha" type="button">前往自动搜集与投喂 →</button></div></div>`;
       } else {
-        col3.innerHTML = `<div class="nebula-detail-card">
+        detailHTML = `<div class="nebula-detail-card">
           <div class="node-title" style="font-size:15px;color:#fff6e0;">5 维在线进化权重实时分布</div>
           <div class="detail-kpi-grid">
             <div class="detail-kpi"><div class="k">① 量价/Kronos · ② 资金</div><div class="v">${Math.round((w.w_price_kronos ?? 0.3) * 100)}% / ${Math.round((w.w_capital_flow ?? 0.2) * 100)}%</div></div>
@@ -866,19 +876,19 @@
         (card) => card.dataset.val === uiState.workbenchSub,
       );
       if (uiState.workbenchSub === "quant") {
-        col3.innerHTML = `<div class="nebula-detail-card">
+        detailHTML = `<div class="nebula-detail-card">
           <div class="node-title" style="font-size:15px;color:#fff6e0;">多因子选股与 RD-Agent 因子进化</div>
           <div class="node-sub" style="margin-top:6px;">支持 ICIR / LightGBM 样本外 Walk-Forward 回测、AST 防未来函数审计与每日错题驱动因子迭代。</div>
           <div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-quant" type="button">打开选股因子页 →</button></div>
         </div>`;
       } else if (uiState.workbenchSub === "review") {
-        col3.innerHTML = `<div class="nebula-detail-card">
+        detailHTML = `<div class="nebula-detail-card">
           <div class="node-title" style="font-size:15px;color:#fff6e0;">预测复盘与错题本</div>
           <div class="node-sub" style="margin-top:6px;">当前待结算 ${(s.reviewData?.pending_count ?? 0)} 笔，已结算 ${(s.reviewData?.settled_count ?? 0)} 笔，胜率 ${s.reviewData?.win_rate_pct ?? "--"}%。</div>
           <div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-review" type="button">打开复盘看板 →</button></div>
         </div>`;
       } else {
-        col3.innerHTML = `<div class="nebula-detail-card">
+        detailHTML = `<div class="nebula-detail-card">
           <div class="node-title" style="font-size:15px;color:#fff6e0;">当前聚焦：${esc(s.canonicalKey)} ${esc(s.name)}</div>
           <div class="node-sub" style="margin-top:6px;">右侧实时数据已就绪，点击下方按钮立刻切入对应面板，也可按右上角「🤖 AI 助手」随时呼出侧边滑出对话窗口。</div>
           <div class="detail-actions">
@@ -890,6 +900,15 @@
       }
     }
 
+    const detailKey = JSON.stringify([uiState.activeHub, detailHTML, chartData]);
+    if (detailKey !== previousDetail) {
+      Atlas.closeChart();
+      col3.innerHTML = detailHTML;
+      if (chartData) Atlas.mountChart(col3, chartData.bars, chartData.dec);
+      previousDetail = detailKey;
+    } else if (chartData) {
+      Atlas.resizeChart();
+    }
     scheduleDraw();
   }
 
