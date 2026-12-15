@@ -2921,6 +2921,78 @@ async function syncQuantPool() {
   }
 }
 
+const labNames = {seed:"种子 ICIR", icir:"活跃 ICIR", prism_moe:"PRISM", lgbm:"LightGBM"};
+let labRequest = 0;
+let labBusy = false;
+
+function labNumber(value) {
+  return (value > 0 ? "+" : "") + Number(value).toFixed(2);
+}
+
+function renderLabHistory(h) {
+  const summary = h.settled
+    ? `已结算 ${Number(h.settled)} 期 · 因子有差异 ${Number(h.changed)} 期 · 活跃 ICIR 对种子组累计净收益差 ${labNumber(h.factor_gap)} 个百分点`
+    : "尚无已到期的前瞻对照";
+  const returns = h.settled ? Object.entries(labNames).map(([id,name]) =>
+    `<span>${name} ${labNumber(h.returns[id])}%</span>`).join("") : "";
+  const baskets = h.signal ? `<details><summary>查看 ${escapeHtml(h.signal)} 冻结名单</summary>${Object.entries(labNames).map(([id,name]) =>
+    `<div class="lab-basket">${name} · ${(h.last_baskets[id] || []).map(p => escapeHtml(p.symbol)).join("　")}</div>`).join("")}</details>` : "";
+  $("lab-history").innerHTML = `<strong>前瞻模拟</strong><span>${summary}</span>${returns}
+    ${h.due ? `<span>待结算 · ${escapeHtml(h.due)}</span>` : ""}${baskets}`;
+}
+
+function renderLab(data) {
+  renderLabHistory(data.history);
+  const dates = data.folds.map((f,i) => `<th class="${i===4 ? "lab-final" : ""}" title="${escapeHtml(f.start)} 至 ${escapeHtml(f.end)}">
+    ${i===4 ? "留出差" : "窗口 " + (i+1)}<small>${escapeHtml(f.end.slice(5))} 止</small></th>`).join("");
+  const cell = (v,final=false) => `<td class="${final?"lab-final ":""}${v>0?"lab-gain":v<0?"lab-loss":""}">${labNumber(v)}</td>`;
+  const rows = data.rows.map(r => `<tr><td>${escapeHtml(r.label)}</td>
+    ${r.gaps.map((v,i) => r.model === "seed" ? "<td>—</td>" : cell(v,i===4)).join("")}
+    <td>${r.model==="seed" ? "—" : Number(r.wins)+"/4"}</td><td>${labNumber(r.holdout_return)}%</td><td>${escapeHtml(r.status)}</td></tr>`).join("");
+  const c = data.coverage;
+  const verdict = data.qualified ? labNames[data.winner]+" 通过留出，仅供观察" : "本轮无策略通过，不切换交易模型";
+  $("lab-results").innerHTML = `<div class="lab-summary"><strong>${verdict}</strong>
+    <span>截至 ${escapeHtml(data.asof)} · 初始训练 ${Number(data.training_days)} 日 · 相对种子组净收益差（百分点）</span></div>
+    <div class="lab-grid"><table><thead><tr><th>模型</th>${dates}<th>筛选胜场</th><th>留出净收益</th><th>结论</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <div class="muted">最新行业分组可覆盖 ${Number(c.eligible)}/${Number(data.size)} 只 · ${Number(c.groups)} 组 · 有行业快照 ${Number(c.industry_days)} 日。${data.same_factors ? "当前活跃因子与种子因子相同，暂不能衡量因子进化的增益。" : ""}</div>`;
+}
+
+async function updateLab(mode="history") {
+  if (labBusy) return;
+  const run = mode !== "history";
+  const pool = $("lab-pool").value;
+  const horizon = Number($("lab-horizon").value);
+  const request = ++labRequest;
+  const status = $("lab-status");
+  const controls = ["lab-review","lab-track","lab-pool","lab-horizon"];
+  if (run) {
+    labBusy = true;
+    controls.forEach(id => $(id).disabled = true);
+    status.textContent = "正在验证四组模型，期间不会下单或切换模型…";
+    $("lab-results").innerHTML = "";
+  }
+  try {
+    const res = run
+      ? await fetch("/api/quant/comparison", {method:"POST",headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({pool,horizon,track:mode==="track"})})
+      : await fetch(`/api/quant/comparison/history?pool=${encodeURIComponent(pool)}&horizon=${horizon}`);
+    const data = await res.json();
+    if (request !== labRequest) return;
+    if (!res.ok) throw new Error(data.detail || "对照请求失败");
+    if (run) {
+      renderLab(data);
+      status.textContent = data.history.action || "本次仅回放历史数据";
+    } else renderLabHistory(data);
+  } catch (error) {
+    if (request === labRequest) status.textContent = "策略对照未完成 · " + error.message;
+  } finally {
+    if (run) {
+      controls.forEach(id => $(id).disabled = false);
+      labBusy = false;
+    }
+  }
+}
+
 async function runQuantScreen() {
   const btn = $("btn-quant-screen");
   const statusEl = $("quant-status");
@@ -3280,7 +3352,7 @@ async function toggleDataProvider(kind, id, enabled) {
 async function syncFundamentals() {
   const btn = $("btn-fund-sync");
   const statusEl = $("quant-status");
-  const pool_id = $("cond-pool")?.value || $("quant-pool")?.value || "all_local";
+  const pool_id = $("quant-pool")?.value || "all_local";
   if (!btn) return;
   btn.disabled = true;
   btn.textContent = "⏳ 拉取基本面...";
@@ -5367,6 +5439,7 @@ function switchTab(tabId) {
     });
   }
   if (tabId === "quant") {
+    updateLab();
     requestAnimationFrame(() => state.quantChart?.resize());
     loadFactorLibrary();
     loadStorageStats();
@@ -5839,6 +5912,14 @@ function initEvents() {
 
   $("btn-quant-sync").addEventListener("click", syncQuantPool);
   $("btn-quant-screen").addEventListener("click", runQuantScreen);
+  $("lab-review").addEventListener("click", () => updateLab("review"));
+  $("lab-track").addEventListener("click", () => updateLab("track"));
+  for (const id of ["lab-pool", "lab-horizon"]) {
+    $(id).addEventListener("change", () => {
+      $("lab-history").innerHTML = $("lab-results").innerHTML = $("lab-status").textContent = "";
+      updateLab();
+    });
+  }
   $("btn-parquet-rebuild")?.addEventListener("click", rebuildParquetStore);
   $("btn-fund-sync")?.addEventListener("click", syncFundamentals);
   $("btn-toggle-providers")?.addEventListener("click", () => {
@@ -6704,6 +6785,8 @@ function renderSchedulerSummary(sched) {
     el.textContent += ` · 五维结算 ${d.evolved}，新增 ${d.created}，保留 ${d.frozen} · 休眠 ${d.hibernated} · ${status[d.decision] || "已验证"}`;
   }
   if (step?.error) el.textContent += " · " + step.error;
+  const comparison = r.steps?.strategy_comparison;
+  if (comparison) el.textContent += " · 策略对照 " + (comparison.error || comparison.summary?.action || "已完成");
 }
 
 async function loadSystemOverview() {
@@ -6721,6 +6804,7 @@ async function loadSystemOverview() {
     if ($("st-settle")) $("st-settle").checked = tasks.settle_review !== false;
     if ($("st-meta")) $("st-meta").checked = tasks.meta_evolve !== false;
     if ($("st-daily")) $("st-daily").checked = Boolean(tasks.daily_evolution);
+    if ($("st-comparison")) $("st-comparison").checked = Boolean(tasks.strategy_comparison);
     if ($("st-mtm")) $("st-mtm").checked = tasks.paper_mtm !== false;
     if ($("st-monitor")) $("st-monitor").checked = tasks.monitor_scan !== false;
     if ($("st-backup")) $("st-backup").checked = tasks.auto_backup !== false;
@@ -6782,6 +6866,7 @@ async function saveSchedulerSettings() {
           settle_review: Boolean($("st-settle")?.checked),
           meta_evolve: Boolean($("st-meta")?.checked),
           daily_evolution: Boolean($("st-daily")?.checked),
+          strategy_comparison: Boolean($("st-comparison")?.checked),
           paper_mtm: Boolean($("st-mtm")?.checked),
           monitor_scan: Boolean($("st-monitor")?.checked),
           auto_backup: Boolean($("st-backup")?.checked),

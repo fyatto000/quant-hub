@@ -160,3 +160,33 @@ test("scheduler displays a failed research step", () => {
   run('renderSchedulerSummary({last_run_at:"today", last_result:{steps:{daily_evolution:{ok:false,error:"行情未齐"}}}})');
   assert.match(run('$("sched-last-summary").textContent'), /行情未齐/);
 });
+
+test("comparison separates holdout and forward results and escapes basket symbols", () => {
+  const { run } = loadPage();
+  run(`renderLab({
+    rows:[{model:"prism_moe", label:"PRISM", gaps:[3,1,2,2,-1], wins:4, holdout_return:-1, status:"留出淘汰"}],
+    folds:Array(5).fill({start:"2026-12-01",end:"2026-12-15"}), qualified:false, same_factors:true,
+    history:{signal:"2026-12-15", settled:0, last_baskets:{seed:[{symbol:"<bad>"}]}},
+    coverage:{eligible:37,groups:8,industry_days:1}, size:60, training_days:359
+  })`);
+  const history = run('$("lab-history").innerHTML');
+  assert.match(history, /尚无已到期/);
+  assert.doesNotMatch(history, /<bad>/);
+  const results = run('$("lab-results").innerHTML');
+  assert.match(results, /留出淘汰/);
+  assert.match(results, /暂不能衡量/);
+  assert.match(results, /37\/60/);
+});
+
+test("comparison preview does not record a new cohort", async () => {
+  const { context, run } = loadPage();
+  let posted;
+  context.fetch = async (url, opts) => {
+    posted = JSON.parse(opts.body);
+    return {ok:false, json: async () => ({detail:"缺少行情"})};
+  };
+  await run('$("lab-pool").value="ashare_peer"; $("lab-horizon").value="5"; updateLab("review")');
+  assert.deepEqual(posted, {pool:"ashare_peer",horizon:5,track:false});
+  assert.equal(run('$("lab-track").disabled'), false);
+  assert.match(run('$("lab-status").textContent'), /缺少行情/);
+});

@@ -410,7 +410,7 @@ def _fetch_eastmoney_fundamentals_batch(parsed_list: list[Any]) -> dict[str, dic
                     diff_rows = ((resp.json() or {}).get("data") or {}).get("diff") or []
                     for row in diff_rows:
                         code = str(row.get("f12") or "").strip()
-                        mkt = str(row.get("f13") or "").strip()
+                        mkt = str(row.get("f13", "")).strip()  # 深圳市场标识是整数 0
                         parsed_obj = secid_map.get(f"{mkt}.{code}")
                         if not parsed_obj:
                             continue

@@ -9,7 +9,7 @@ from unittest.mock import patch
 import pandas as pd
 
 from backend import backtest_engine as bt, evolution_hub as hub, factor_engine as fe
-from backend import meta_alpha as ma, rd_agent_service as rd, system_ops as ops
+from backend import meta_alpha as ma, rd_agent_service as rd, review_db, system_ops as ops
 from backend.evolution_versions import recent_changes, revert_change
 from backend.trading_calendar import CST
 
@@ -34,7 +34,7 @@ class EvolutionTests(unittest.TestCase):
             return conn
 
         self.enterContext(patch.object(sqlite3, "connect", tracked))
-        for mod in (hub, ma, fe, ops):
+        for mod in (hub, ma, fe, ops, review_db):
             self.enterContext(patch.object(mod, "DB_PATH", Path(tmp) / "test.db"))
         self.enterContext(patch.object(fe, "_FACTOR_DB_INITIALIZED", False))
         Clock.day, Clock.hour_now = 14, 16

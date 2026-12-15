@@ -72,7 +72,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "pool_id": {
                     "type": "string",
-                    "enum": ["all_local", "mixed_all", "ashare_core", "etf_core", "ashare_broad"],
+                    "enum": ["all_local", "mixed_all", "ashare_core", "etf_core", "ashare_broad", "ashare_peer"],
                     "default": "all_local",
                 },
                 "preset": {
@@ -111,7 +111,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "scope": {
                     "type": "string",
-                    "enum": ["watchlist", "all_local", "mixed_all", "ashare_core", "etf_core", "ashare_broad"],
+                    "enum": ["watchlist", "all_local", "mixed_all", "ashare_core", "etf_core", "ashare_broad", "ashare_peer"],
                     "default": "watchlist",
                 },
                 "min_vol_ratio": {"type": "number", "default": 1.8},

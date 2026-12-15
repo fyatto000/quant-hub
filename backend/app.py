@@ -737,6 +737,31 @@ def quant_toggle_factor(factor_id: int):
         raise HTTPException(status_code=404 if "not found" in str(exc) else 409, detail=str(exc)) from exc
 
 
+class ComparisonRequest(BaseModel):
+    pool: Literal["ashare_core", "ashare_peer"] = "ashare_peer"
+    horizon: Literal[5, 10] = 5
+    track: bool = False
+
+
+@app.post("/api/quant/comparison")
+def compare_strategies(req: ComparisonRequest):
+    from .strategy_lab import run_comparison
+
+    try:
+        return run_comparison(req.pool, req.horizon, req.track)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/quant/comparison/history")
+def strategy_comparison_history(pool: Literal["ashare_core", "ashare_peer"] = "ashare_peer", horizon: int = 5):
+    from .strategy_lab import get_history
+
+    if horizon not in (5, 10):
+        raise HTTPException(status_code=400, detail="周期需为 5 或 10 个交易日")
+    return get_history(pool, horizon)
+
+
 @app.post("/api/quant/screen")
 def quant_screen(req: QuantScreenRequest):
     try:
@@ -832,7 +857,7 @@ class PaperRiskUpdateRequest(BaseModel):
 
 class PaperAutoTradeRequest(BaseModel):
     forecast_exit_mode: Literal["adaptive", "off", "alert", "half", "full"] = "adaptive"
-    pool_id: Literal["etf_core", "ashare_core", "mixed_all", "ashare_broad", "all_local"] = "mixed_all"
+    pool_id: Literal["etf_core", "ashare_core", "mixed_all", "ashare_broad", "ashare_peer", "all_local"] = "mixed_all"
     top_n: int = Field(4, ge=1, le=8)
     dry_run: bool = True
     allow_odd_lots: bool = True

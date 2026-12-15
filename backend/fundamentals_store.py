@@ -384,8 +384,8 @@ def sync_pool_fundamentals(
         with _FUND_LOCK:
             cur_df = _read_raw_fundamentals(store_path=store_path)
             if not cur_df.empty:
-                cur_df = cur_df[~cur_df["symbol"].isin(updated_keys)]
-                merged_df = pd.concat([cur_df, new_df], ignore_index=True)
+                unchanged = cur_df[~cur_df["symbol"].isin(updated_keys)]
+                merged_df = pd.concat([unchanged, new_df], ignore_index=True)
             else:
                 merged_df = new_df
             merged_df = merged_df.sort_values("symbol").reset_index(drop=True)

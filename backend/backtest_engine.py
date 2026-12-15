@@ -854,7 +854,9 @@ def _build_icir_scores(
     )
 
     out = np.full((len(dates), len(symbols)), np.nan, dtype="float64")
-    is_w = _compute_causal_icir_weights_arr(ic_arr[:split_idx], use_factor_momentum=use_factor_momentum)
+    # At the first OOS close, labels through t-h-1 have matured at the open.
+    is_w = _compute_causal_icir_weights_arr(ic_arr[:max(0, split_idx - rebalance_days)],
+                                           use_factor_momentum=use_factor_momentum)
     for t in range(split_idx):
         out[t] = _combine_norm_mats_row(norm_arrs, t, is_w)
 

@@ -7,7 +7,7 @@
   <link rel="icon" href="/static/mark.svg?v=stable2" />
   <link rel="stylesheet" href="/static/style.css?v=stable2" />
   <link rel="stylesheet" href="/static/terminal.css?v=stable2" />
-  <link rel="stylesheet" href="/static/liquid.css?v=stable2" />
+  <link rel="stylesheet" href="/static/liquid.css?v=p3-lab" />
   <script src="/static/motion.js?v=stable2" defer></script>
   <script src="/static/atlas.js?v=stable2" defer></script>
   <script src="/static/vendor/echarts.min.js"></script>
@@ -343,6 +343,7 @@
             <label>标的池
               <select id="quant-pool">
                 <option value="ashare_core" selected>A股核心龙头池 (30只)</option>
+                <option value="ashare_peer">A股同业扩展池 (60只)</option>
                 <option value="etf_core">核心 ETF 池 (20只)</option>
                 <option value="mixed_all">A股 + ETF 全池 (50只)</option>
                 <option value="ashare_broad">A股百股扩容池 (100只)</option>
@@ -440,6 +441,35 @@
         </div>
       </div>
 
+      <section class="card strategy-lab" aria-labelledby="lab-title">
+        <div class="lab-toolbar">
+          <div>
+            <h3 id="lab-title">策略对照实验</h3>
+            <div class="muted">四段滚动筛选 · 一段留出检验 · 前瞻模拟</div>
+          </div>
+          <div class="lab-actions">
+            <select id="lab-pool" aria-label="策略对照标的池">
+              <option value="ashare_peer">同业扩展池 · 60 只</option>
+              <option value="ashare_core">核心池 · 30 只</option>
+            </select>
+            <select id="lab-horizon" aria-label="策略对照持有周期">
+              <option value="5">持有 5 日</option>
+              <option value="10">持有 10 日</option>
+            </select>
+            <button type="button" class="btn btn-secondary" id="lab-review">滚动验证</button>
+            <button type="button" class="btn btn-amber" id="lab-track">结算并记录对照</button>
+          </div>
+        </div>
+        <div id="lab-history" class="lab-history" aria-live="polite"></div>
+        <div id="lab-status" class="muted" role="status"></div>
+        <div id="lab-results"></div>
+        <details class="lab-method">
+          <summary>对照方法和限制</summary>
+          四组均用收盘分数前五名，等权、次日开盘进入，每期按完整往返成本 0.30% 估算。涨停过滤后留现金，缺价中止。每段含四期，前四段至少三段跑赢种子组且平均差为正才可入选，只对领先者做留出判定。
+          历史结果用当前池与因子回放，可能存在选择偏差。前瞻对照按收盘时冻结的名单结算，不发出委托，不模拟全部账户风控、停牌或跌停的成交限制。结算需再次运行记录或启用独立定时项。
+        </details>
+      </section>
+
       <div id="quant-gate-banner" class="gate-banner">策略工厂三关质检门（IS 样本内 / OOS 样本外 / Holdout 留出终审 + 排列检验 + 缩水夏普 DSR）：点击「🏆 量化选股与回测」生成机构级防过拟合报告。</div>
 
       <div class="card" style="margin-bottom: 14px;">
@@ -505,6 +535,7 @@
               <option value="all_local" selected>本地全仓池 (已缓存+自选)</option>
               <option value="mixed_all">A股 + ETF 全池 (50只)</option>
               <option value="ashare_core">A股核心龙头池 (30只)</option>
+              <option value="ashare_peer">A股同业扩展池 (60只)</option>
               <option value="etf_core">核心 ETF 池 (20只)</option>
               <option value="ashare_broad">A股百股扩容池 (100只)</option>
             </select>
@@ -862,6 +893,7 @@
               <select id="p-auto-pool">
                 <option value="mixed_all" selected>A股 + ETF 全池 (50只)</option>
                 <option value="ashare_core">A股核心龙头池 (30只)</option>
+                <option value="ashare_peer">A股同业扩展池 (60只)</option>
                 <option value="etf_core">核心 ETF 轮动池 (20只)</option>
               </select>
               <select id="p-auto-topn">
@@ -981,6 +1013,7 @@
                 <option value="all_local">本地全仓池</option>
                 <option value="mixed_all">A股 + ETF 全池 (50只)</option>
                 <option value="ashare_core">A股核心龙头池 (30只)</option>
+                <option value="ashare_peer">A股同业扩展池 (60只)</option>
                 <option value="etf_core">核心 ETF 池 (20只)</option>
               </select>
               <label class="muted" style="display:inline-flex;align-items:center;gap:4px;font-size:11px;">
@@ -1319,7 +1352,8 @@
           <label class="bento-check-pill"><input id="st-monitor" type="checkbox" checked /> 5. 监控规则预警与推送</label>
           <label class="bento-check-pill"><input id="st-backup" type="checkbox" checked /> 6. SQLite 自动热备份</label>
           <label class="bento-check-pill"><input id="st-daily" type="checkbox" /> 7. 收盘研究与进化</label>
-          <span class="muted">第 7 项包含前 3 项，交易日北京时间 15:10 后运行。冻结自选股预测，在 A 股核心池验证本地因子，不调用付费大模型、不下单。</span>
+          <label class="bento-check-pill"><input id="st-comparison" type="checkbox" /> 8. 策略前瞻对照（同业 60 只 · 5 日和 10 日）</label>
+          <span class="muted">第 7 项包含前 3 项，交易日北京时间 15:10 后运行。冻结自选股预测，在 A 股核心池验证本地因子，不调用付费大模型、不下单。第 8 项独立运行，只记录模拟对照，不下单。</span>
         </div>
         <div class="sched-actions-row">
           <button id="btn-sched-save" class="btn btn-primary btn-xs" type="button">💾 保存定时设置</button>
@@ -1451,7 +1485,7 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=p2-research"></script>
+  <script src="/static/app.js?v=p3-lab"></script>
   <script src="/static/nebula_ui.js?v=stable2"></script>
 </body>
 </html>
