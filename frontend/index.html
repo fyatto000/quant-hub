@@ -879,8 +879,12 @@
               <button id="btn-paper-auto-exec" class="btn btn-primary btn-xs" type="button">一键自动模拟买卖</button>
             </div>
             <div id="paper-auto-plan" class="auto-plan-box">
-              <div class="muted">系统将结合「今日市场情绪周期」自动限定总仓位与防追高阈值，优先检查持仓止损/止盈/弱势淘汰卖出，再用空闲预算按多因子评分分散买入 Top 标的。</div>
+              <div class="muted">仅当组合验证通过（A/B 级）且数据与风控校验有效时，才允许自动开仓、加仓和排名轮动。未通过时仍会按有效报价检查止损和止盈。</div>
             </div>
+            <details id="paper-audit" hidden style="margin-top:10px">
+              <summary style="cursor:pointer;color:var(--gold-bright)">最近 5 次模拟调仓校验</summary>
+              <div id="paper-audit-rows"></div>
+            </details>
           </div>
 
           <div class="card">
@@ -1425,7 +1429,7 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=stable2"></script>
+  <script src="/static/app.js?v=paper-gate1"></script>
   <script src="/static/nebula_ui.js?v=stable2"></script>
 </body>
 </html>

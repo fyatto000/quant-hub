@@ -282,6 +282,7 @@ def _simulate_slice_portfolio(
                     factor_score=f_score,
                     hold_days=h_days,
                     has_fundamental_risk=False,
+                    rank_available=f_rank is not None,
                 )
                 if action == "sell_full":
                     exited_this_bar.add(sym)
@@ -1254,6 +1255,10 @@ def run_multi_factor_screener(
             "pool_label": POOLS[pool_id]["label"],
             "pool_size": len(panel["symbols"]),
             "sync_errors_count": len(sync_errors),
+            "stale_symbols": [
+                key for key, frame in panel["frames"].items()
+                if frame["date"].iloc[-1] != latest_dt or meta.get(key, {}).get("source") == "cached_stale"
+            ],
             "model_type": model_type,
             "rebalance_days": rebalance_days,
             "top_k": top_k,

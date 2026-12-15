@@ -861,6 +861,8 @@ def paper_get_account(account_id: int):
 
 @app.post("/api/paper/accounts/{account_id}/order")
 def paper_submit_order(account_id: int, req: PaperOrderRequest):
+    if req.source.strip().lower() == "auto_quant":
+        raise HTTPException(status_code=400, detail="自动调仓请使用 auto-trade 接口执行组合校验")
     try:
         return place_paper_order(
             account_id=account_id,

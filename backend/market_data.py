@@ -1108,7 +1108,10 @@ def fetch_daily_ohlcv(
         candidates,
         key=lambda item: (pd.Timestamp(item[2]["date"].max()).normalize(), item[1]),
     )
+    fallback_bar = best_src == "本地缓存(回退)"
     df, best_src = _patch_intraday_bar_if_needed(parsed, best_df.copy(), best_src)
+    if "实时盘中" in best_src:
+        fallback_bar = False
 
     # Monotonicity guard: never overwrite a strictly newer cached bar with a stale older date
     new_max_dt = pd.Timestamp(df["date"].max()).normalize() if not df.empty else None
@@ -1118,6 +1121,7 @@ def fetch_daily_ohlcv(
             if ex_df is not None and not ex_df.empty and new_max_dt is not None:
                 ex_max_dt = pd.Timestamp(ex_df["date"].max()).normalize()
                 if ex_max_dt > new_max_dt:
+                    fallback_bar = True
                     merged_bars = pd.concat([df, ex_df[pd.to_datetime(ex_df["date"]).dt.normalize() > new_max_dt]], ignore_index=True)
                     df = _clean_ohlcv_df(merged_bars)
                     best_src = ex_src if "实时" in ex_src else f"{best_src}+保留当日Bar"
@@ -1128,6 +1132,8 @@ def fetch_daily_ohlcv(
         df = df.iloc[-lookback_days:].reset_index(drop=True)
 
     name = resolve_chinese_name(parsed, fallback_name)
+    # Keep the origin on this exact frame, independent of concurrent requests for this symbol.
+    df.attrs["fallback_bar"] = fallback_bar
     _LAST_DATA_SOURCE[parsed.canonical_key] = best_src
     _OHLCV_CACHE[cache_key] = (time.time(), parsed, name, df.copy(), best_src)
     return parsed, name, df

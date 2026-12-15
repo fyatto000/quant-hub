@@ -86,3 +86,31 @@ test("independent hub replies do not remount the current nebula chart", () => {
   context.window.nebulaUI.refresh();
   assert.equal(mounts,2);
 });
+
+test("paper plan explains validation failures even when a price exit remains", () => {
+  const {run} = loadPage();
+  const html = run(`renderPaperAutoPlan({
+    dry_run:true, audit_id:17, pool_id:"ashare_core",
+    execution_gate: {allow_buy:false, grade:"C", reasons:["组合验证未通过（C）"],
+      validation_reasons:["样本外 <0.01"], expected_trade_date:"2026-12-15"},
+    sell_plan:[{symbol:"XSHG:600519",name:"测试",qty:100,ref_price:10,est_amount:1000,reason:"止损"}]
+  }); $("paper-auto-plan").innerHTML`);
+  assert.match(html,/暂停开仓和加仓/);
+  assert.match(html,/预览 #17/);
+  assert.match(html,/组合验证未通过/);
+  assert.match(html,/样本外 &lt;0.01/);
+  assert.match(html,/卖出 测试/);
+  assert.doesNotMatch(html,/预算不足|自动实盘/);
+});
+
+test("paper audit shows interrupted runs distinctly from zero fills and previews", () => {
+  const {run} = loadPage();
+  const html = run(`renderPaperAudit([null, 0, 1].map((executed,i) => ({
+    id:i, dry_run:i===2, created_at:"2026-12-15T16:00:00+08:00", allow_buy:false,
+    reasons:["<bad>"], executed, blocked:0, model_type:"icir", pool_id:"ashare_core", grade:"D"
+  }))); $("paper-audit-rows").innerHTML`);
+  assert.match(html,/执行结果待核实/);
+  assert.match(html,/成交 0 笔/);
+  assert.match(html,/预览/);
+  assert.match(html,/&lt;bad&gt;/);
+});

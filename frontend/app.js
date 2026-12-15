@@ -3748,9 +3748,27 @@ function renderPaperNavChart(navRows) {
   );
 }
 
+function renderPaperAudit(rows = []) {
+  const box = $("paper-audit");
+  if (!box) return;
+  box.hidden = !rows.length;
+  $("paper-audit-rows").innerHTML = rows.map((row) => {
+    const outcome = row.dry_run ? "预览" : row.executed == null ? "执行结果待核实"
+      : `成交 ${row.executed} 笔 · 拒绝 ${row.blocked} 笔`;
+    const reason = row.allow_buy ? "通过买入校验" : row.reasons.join(" · ");
+    const label = `#${row.id} · ${row.created_at.slice(0, 19).replace("T", " ")} · ${row.model_type} · ${row.pool_id} · ${row.grade || "未评级"} · ${outcome}`;
+    return `<div style="margin-top:8px"><b>${escapeHtml(label)}</b><div class="muted">${escapeHtml(reason)} · ${escapeHtml(row.version)}</div></div>`;
+  }).join("");
+}
+
 function renderPaperSnapshot(snap) {
   if (!snap) return;
+  if (state.paperSnapshot && state.paperSnapshot.account?.id !== snap.account?.id) {
+    $("paper-auto-plan").textContent = "已切换账户，请重新预览调仓方案。";
+    $("paper-status").textContent = "";
+  }
   state.paperSnapshot = snap;
+  renderPaperAudit(snap.recent_rebalances);
   const acc = snap.account || {};
   const sum = snap.summary || {};
 
@@ -4026,7 +4044,7 @@ async function loadPaperAccounts(selectId) {
         sel.value = String(state.paperAccountId);
       }
     }
-    if (state.paperAccountId && selectId) {
+    if (state.paperAccountId && (selectId || data.active_snapshot?.account?.id !== state.paperAccountId)) {
       await loadPaperSnapshot(state.paperAccountId);
     } else if (data.active_snapshot) {
       renderPaperSnapshot(data.active_snapshot);
@@ -4040,7 +4058,7 @@ async function loadPaperSnapshot(accountId = state.paperAccountId) {
   if (!accountId) return;
   const res = await fetch(`/api/paper/accounts/${accountId}`);
   const data = await res.json();
-  if (res.ok) renderPaperSnapshot(data);
+  if (res.ok && accountId === state.paperAccountId) renderPaperSnapshot(data);
 }
 
 async function createNewPaperAccount() {
@@ -4070,15 +4088,19 @@ function renderPaperAutoPlan(plan) {
   const buys = plan.buy_plan || [];
   const skipped = plan.skipped_t1 || [];
   const antiChase = plan.anti_chase_skipped || [];
+  const vetoes = plan.meta_gate_skipped || [];
 
-  const warnHtml =
-    plan.data_freshness_ok === false && plan.freshness_warning
-      ? `<div class="prereq-strip warn">⚠️ ${escapeHtml(plan.freshness_warning)}（已锁定自动实盘交易保护）</div>`
-      : "";
-  const prereqHtml =
-    Array.isArray(plan.prereq_steps) && plan.prereq_steps.length
-      ? `<div class="prereq-strip">✓ 已自动串联前置校验：${escapeHtml(plan.prereq_steps.join(" → "))}</div>`
-      : "";
+  const gate = plan.execution_gate;
+  const locked = gate?.allow_buy !== true;
+  const status = locked ? "仅检查持仓价格风控 · 暂停开仓和加仓" : "允许按风控预算买入";
+  const reasons = gate?.reasons || [plan.freshness_warning || "未获取执行校验结果"];
+  const validation = gate?.validation_reasons || [];
+  const warnHtml = `<div class="prereq-strip${locked ? " warn" : ""}" role="status">
+    <b>${status}</b> · 组合评级 ${escapeHtml(gate?.grade || "未知")} · ${escapeHtml(gate?.expected_trade_date || "交易日未知")}
+    · ${plan.dry_run ? "预览" : "执行"} #${escapeHtml(String(plan.audit_id ?? "—"))}
+    <div>${escapeHtml([...(plan.prereq_steps || []), ...reasons].join(" · "))}</div>
+    ${validation.length ? `<details><summary>查看组合验证明细</summary>${validation.map(escapeHtml).join("<br>")}</details>` : ""}
+  </div>`;
 
   const moeTag = plan.regime_moe?.active_regime_label
     ? ` <span class="badge-pill badge-active" style="font-size:10px;">${escapeHtml((plan.model_type || "prism_moe").toUpperCase())} · ${escapeHtml(plan.regime_moe.active_regime_label)}</span>`
@@ -4111,9 +4133,9 @@ function renderPaperAutoPlan(plan) {
           </div>`,
         )
         .join("")
-    : `<div class="muted" style="margin-top:6px;">本次暂无新增买入标的（当前已达情绪控仓上限或可用预算不足）。</div>`;
+    : "";
 
-  const noTradeReasons = plan.no_trade_reasons || [];
+  const noTradeReasons = (plan.no_trade_reasons || []).filter((r) => !reasons.includes(r));
   const holdDiags = plan.hold_diagnostics || [];
   const reasonHtml = noTradeReasons.length
     ? `<div class="muted" style="margin-top:6px;line-height:1.5;color:#cbd5e1;">ℹ️ ${noTradeReasons.map((r) => escapeHtml(r)).join("<br/>ℹ️ ")}</div>`
@@ -4134,7 +4156,9 @@ function renderPaperAutoPlan(plan) {
     ? `<div class="muted" style="margin-top:4px;">情绪高潮防追高已过滤：${escapeHtml(antiChase.join("、"))}</div>`
     : "";
 
-  box.innerHTML = warnHtml + prereqHtml + headerHtml + sellHtml + buyHtml + reasonHtml + holdHtml + t1Html + chaseHtml;
+  const vetoHtml = vetoes.length
+    ? `<div class="muted">Meta-Alpha 已拒绝买入 ${escapeHtml(vetoes.join("、"))}</div>` : "";
+  box.innerHTML = warnHtml + headerHtml + sellHtml + buyHtml + reasonHtml + holdHtml + t1Html + chaseHtml + vetoHtml;
 }
 
 async function runPaperAutoTrade(dryRun = true) {
@@ -4168,11 +4192,13 @@ async function runPaperAutoTrade(dryRun = true) {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "量化调仓失败");
-    renderPaperAutoPlan(data);
+    if ((state.paperAccountId || 1) !== accId) return;
     if (data.snapshot) renderPaperSnapshot(data.snapshot);
+    renderPaperAutoPlan(data);
+    const gateText = data.execution_gate?.allow_buy ? "通过买入校验" : "暂停开仓和加仓";
     if (dryRun) {
       if ($("paper-status")) {
-        $("paper-status").textContent = `方案已生成（持仓现价已同步最新）：计划卖出 ${(data.sell_plan || []).length} 笔，买入 ${(data.buy_plan || []).length} 笔（尚未真实下单）。`;
+        $("paper-status").textContent = `方案已生成 · ${gateText} · 计划卖出 ${(data.sell_plan || []).length} 笔，买入 ${(data.buy_plan || []).length} 笔（仅预览）。`;
       }
       return;
     }
@@ -4183,7 +4209,8 @@ async function runPaperAutoTrade(dryRun = true) {
       ? data.no_trade_reasons.join("\n")
       : "当前持仓已符合目标仓位，无需新委托。";
     const summaryMsg =
-      `量化自动调仓已完成！\n\n` +
+      `模拟调仓 · ${gateText} · 记录 #${data.audit_id}\n` +
+      (execCount && data.execution_gate?.reasons?.length ? data.execution_gate.reasons.join("；") + "\n" : "") +
       `情绪控仓策略：${data.regime_note}\n` +
       `实际成交：${execCount} 笔${blockCount ? `（风控拦截 ${blockCount} 笔）` : ""}\n` +
       (execCount
@@ -4192,7 +4219,7 @@ async function runPaperAutoTrade(dryRun = true) {
             .join("\n")
         : noTradeTxt);
     if ($("paper-status")) {
-      $("paper-status").textContent = `量化自动调仓完成：成交 ${execCount} 笔。`;
+      $("paper-status").textContent = `模拟调仓 · ${gateText} · 成交 ${execCount} 笔。`;
     }
     await showNoticeModal(summaryMsg, {
       title: "量化自动模拟交易结果",
@@ -4291,7 +4318,7 @@ async function savePaperRisk() {
 }
 
 async function resetPaperAccount() {
-  const ok = await showConfirmModal("确定要重置当前模拟盘账户资金并清空所有持仓与历史成交吗？", {
+  const ok = await showConfirmModal("确定要重置当前模拟盘账户资金并清空所有持仓、历史成交和调仓校验记录吗？", {
     title: "确认重置模拟盘",
     type: "warn",
     okText: "确认重置",
@@ -4302,6 +4329,8 @@ async function resetPaperAccount() {
   const data = await res.json();
   if (res.ok) {
     renderPaperSnapshot(data);
+    $("paper-auto-plan").textContent = "账户已重置，请重新预览调仓方案。";
+    $("paper-status").textContent = "";
     await showNoticeModal("模拟盘账户资金已恢复初始状态。", { title: "重置成功", type: "ok" });
   }
 }
@@ -5498,7 +5527,7 @@ function initEvents() {
   $("btn-paper-auto-preview")?.addEventListener("click", () => runPaperAutoTrade(true));
   $("btn-paper-auto-exec")?.addEventListener("click", async () => {
     const ok = await showConfirmModal(
-      "将按当前「市场情绪周期控仓规则 + 多因子评分 Top 排名」自动执行模拟卖出与买入调仓（严格遵守 T+1 与单票/总仓位风控）。是否立即执行？",
+      "执行时会重新校验最新数据和组合评级，结果可能与预览不同。未通过时暂停买入和排名轮动，但仍可能按有效报价执行模拟止损或止盈。确认执行？",
       { title: "确认运行量化自动模拟交易", type: "info", okText: "立即自动买卖" },
     );
     if (ok) runPaperAutoTrade(false);

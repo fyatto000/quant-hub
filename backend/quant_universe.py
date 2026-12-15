@@ -752,7 +752,10 @@ def _load_one_symbol(
             }
 
     try:
-        parsed_res, name, df = fetch_daily_ohlcv(key, lookback_days=lookback_days)
+        parsed_res, name, df = fetch_daily_ohlcv(key, lookback_days=lookback_days, force_refresh=force_refresh)
+        if df.attrs.get("fallback_bar"):
+            return {"status": "cached_stale", "key": key, "name": name,
+                    "is_etf": parsed_res.is_etf, "df": df}
         _write_cached_frame(parsed_res.canonical_key, df)
         return {
             "status": "fetched",
