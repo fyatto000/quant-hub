@@ -20,7 +20,8 @@ from .config import DATA_DIR, DB_PATH
 from .kronos_service import kronos_service
 from .market_data import KNOWN_SYMBOL_NAMES, fetch_daily_ohlcv, fetch_global_markets, parse_symbol
 from .rd_agent_service import DEEPSEEK_API_URL, _extract_json_obj, _read_deepseek_key
-from .sentiment_service import _recent_trade_date_str, ensure_fresh_sentiment, get_latest_sentiment
+from .sentiment_service import _recent_trade_date_str, ensure_fresh_sentiment, get_latest_sentiment, sentiment_is_fresh
+from .evolution_versions import record_change
 
 CST = timezone(timedelta(hours=8))
 
@@ -150,6 +151,8 @@ def init_meta_db() -> None:
             """
         )
         cols = {r[1] for r in conn.execute("PRAGMA table_info(meta_forecasts)").fetchall()}
+        if "settlement_override" not in cols:
+            conn.execute("ALTER TABLE meta_forecasts ADD COLUMN settlement_override INTEGER DEFAULT 0")
         if "lesson_note" not in cols:
             conn.execute("ALTER TABLE meta_forecasts ADD COLUMN lesson_note TEXT")
         seeded = conn.execute("SELECT value FROM app_meta WHERE key = 'meta_seeded'").fetchone()
@@ -425,11 +428,14 @@ def _compute_price_kronos_and_flow(
     if use_kronos:
         try:
             kf = kronos_service.forecast(canonical_key, pred_len=horizon_days, lookback=120, sample_count=16)
+            if kf.get("fallback_bar") or kf.get("last_date") != str(df["date"].iloc[-1])[:10]:
+                raise ValueError("Kronos 行情日期不一致或已降级")
             k_ret = float(kf.get("expected_return_pct", 0.0))
             k_prob = float(kf.get("up_probability", 0.5))
             k_sig = math.tanh(k_ret / 3.5) * 0.6 + ((k_prob - 0.5) * 2.0) * 0.4
             x_price = round(max(-1.0, min(1.0, 0.65 * k_sig + 0.35 * tech_sig)), 4)
-            kronos_info = {"used": True, "expected_return_pct": k_ret, "up_probability": k_prob}
+            kronos_info = {"used": True, "expected_return_pct": k_ret, "up_probability": k_prob,
+                           "model": kf.get("model"), "last_date": kf["last_date"]}
         except Exception as exc:
             x_price = round(max(-1.0, min(1.0, tech_sig)), 4)
             kronos_info = {"used": False, "error": str(exc)}
@@ -454,12 +460,18 @@ def _compute_global_macro_signal() -> tuple[float, dict[str, Any]]:
     try:
         mkts = fetch_global_markets()
         by_sym = {m["symbol"]: float(m["change_pct"]) for m in mkts}
+        required = {"^IXIC", "3033.HK", "^TNX", "CNY=X"}
+        missing = sorted(k for k in required if not math.isfinite(by_sym.get(k, math.nan)))
+        if len(missing) == len(required):
+            raise ValueError("外围信号全部缺失")
+        for key in missing:
+            by_sym[key] = 0.0
         nas = by_sym.get("^IXIC", 0.0)
         hktech = by_sym.get("3033.HK", 0.0)
         tnx = by_sym.get("^TNX", 0.0)
         cnh = by_sym.get("CNY=X", 0.0)
         raw = 0.40 * math.tanh(hktech / 2.2) + 0.35 * math.tanh(nas / 2.0) - 0.15 * math.tanh(tnx / 3.0) - 0.10 * math.tanh(cnh / 0.8)
-        return round(max(-1.0, min(1.0, raw)), 4), {"nasdaq_pct": nas, "hktech_pct": hktech, "us10y_pct": tnx, "cny_pct": cnh}
+        return round(max(-1.0, min(1.0, raw)), 4), {"missing": missing, "nasdaq_pct": nas, "hktech_pct": hktech, "us10y_pct": tnx, "cny_pct": cnh}
     except Exception as exc:
         return 0.0, {"error": str(exc)}
 
@@ -509,6 +521,8 @@ def run_meta_predict(
     use_kronos: bool = True,
     overrides: dict[str, Any] | None = None,
     auto_prereq: bool = True,
+    required_base_date: str | None = None,
+    macro_snapshot: tuple | None = None,
 ) -> dict[str, Any]:
     init_meta_db()
     ov = overrides or {}
@@ -528,6 +542,12 @@ def run_meta_predict(
         base_date = str(ov.get("base_date") or pd.Timestamp(df["date"].iloc[-1]).strftime("%Y-%m-%d"))
         base_close = round(float(ov.get("base_close") or df["close"].iloc[-1]), dec)
     horizon = max(1, min(int(horizon_days), 20))
+    if not math.isfinite(base_close) or base_close <= 0 or df.attrs.get("fallback_bar"):
+        raise ValueError("基准收盘价无效或行情为降级数据")
+    if required_base_date and (ov or base_date != required_base_date or
+                               datetime.now(CST).date().isoformat() != required_base_date or
+                               datetime.now(CST).strftime("%H:%M") < "15:10"):
+        raise ValueError(f"需要 {required_base_date} 的真实收盘日线")
     target_date = str(ov.get("target_date") or _next_business_date(base_date, horizon))
 
     with _connect() as conn:
@@ -549,6 +569,8 @@ def run_meta_predict(
         if "x_price_kronos" in ov:
             x_pk = float(ov["x_price_kronos"])
 
+    if required_base_date and use_kronos and not tech_meta.get("kronos", {}).get("used"):
+        raise ValueError("本地 Kronos 不可用，保留缺口以便重试")
     # 2b & 3. Market Sentiment & Market Turnover Flow
     if "x_capital_flow" in ov and "x_sentiment_cycle" in ov:
         x_flow = float(ov["x_capital_flow"])
@@ -560,13 +582,17 @@ def run_meta_predict(
         x_flow = round(max(-1.0, min(1.0, float(ov.get("x_capital_flow", 0.55 * stock_flow + 0.45 * mkt_flow)))), 4)
         x_sent = round(max(-1.0, min(1.0, float(ov.get("x_sentiment_cycle", sent_latest.get("sentiment_norm_score") or 0.0)))), 4)
 
+    if required_base_date and not sentiment_is_fresh(sent_latest, required_base_date):
+        raise ValueError("收盘情绪未通过当日对账")
     # 4. Global Macro
     if "x_global_macro" in ov:
         x_glob = float(ov["x_global_macro"])
         glob_meta: dict[str, Any] = {"source": "override"}
     else:
-        x_glob, glob_meta = _compute_global_macro_signal()
+        x_glob, glob_meta = macro_snapshot or _compute_global_macro_signal()
 
+    if required_base_date and (glob_meta.get("error") or glob_meta.get("missing")):
+        raise ValueError("外围行情不可用，保留缺口以便重试")
     # 5. Policy / Meetings / Xiaozuowen with half-life decay
     if "x_policy_rumor" in ov:
         x_ev = float(ov["x_policy_rumor"])
@@ -600,6 +626,10 @@ def run_meta_predict(
         regime = "缩量震荡行情"
 
     snapshot = {
+        "weight_version": w_row["id"],
+        "daily": bool(required_base_date),
+        "sentiment_fetched_at": sent_latest.get("fetched_at"),
+        "override": bool(ov),
         "tech": tech_meta,
         "sentiment": {
             "cycle_stage": cycle_stage,
@@ -614,6 +644,18 @@ def run_meta_predict(
 
     now_iso = datetime.now(CST).isoformat(timespec="seconds")
     with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if _latest_weight_row(conn)["id"] != w_row["id"]:
+            raise ValueError("计算期间权重已更新，请重试")
+        if not ov:
+            existing = conn.execute("""
+                SELECT * FROM meta_forecasts WHERE symbol=? AND base_date=? AND horizon_days=?
+                AND COALESCE(json_extract(feature_snapshot_json,'$.override'),0)=0
+                AND (json_extract(feature_snapshot_json,'$.daily')=1 OR created_at >= base_date || 'T15:10')
+                ORDER BY id LIMIT 1
+            """, (parsed.canonical_key, base_date, horizon)).fetchone()
+            if existing:
+                return {**dict(existing), "already_frozen": True}
         cur = conn.execute(
             """
             INSERT INTO meta_forecasts (
@@ -688,6 +730,8 @@ def evolve_meta_weights(
     settled_items: list[dict[str, Any]] = []
     skipped_count = 0
     price_cache: dict[str, pd.DataFrame] = {}
+    updates = []
+    due_count = 0
 
     for row in pending_rows:
         fid = int(row["id"])
@@ -700,6 +744,7 @@ def evolve_meta_weights(
                 skipped_count += 1
                 continue
 
+        due_count += 1
         if sym in overrides:
             actual_date = today_str if is_forced else t_date
             actual_close = float(overrides[sym])
@@ -723,18 +768,21 @@ def evolve_meta_weights(
                     cand = df[df["date_str"] >= t_date]
                 except Exception:
                     pass
-            if cand.empty:
+            if cand.empty or df.attrs.get("fallback_bar"):
                 skipped_count += 1
                 continue
             actual_row = cand.iloc[0]
             actual_date = str(actual_row["date_str"])
-            if actual_date == today_str and hhmm < "15:10":
+            if actual_date > today_str or (actual_date == today_str and hhmm < "15:10"):
                 skipped_count += 1
                 continue
             actual_close = float(actual_row["close"])
 
         base_close = float(row["base_close"])
-        actual_ret_pct = round((actual_close / base_close - 1.0) * 100.0, 2) if base_close > 0 else 0.0
+        if not all(math.isfinite(v) and v > 0 for v in (base_close, actual_close)):
+            skipped_count += 1
+            continue
+        actual_ret_pct = round((actual_close / base_close - 1.0) * 100.0, 2)
         pred_ret_pct = float(row["predicted_return_pct"])
         residual_pct = round(actual_ret_pct - pred_ret_pct, 2)
         direction = row["direction"]
@@ -793,18 +841,8 @@ def evolve_meta_weights(
                 f"精准命中（残差{residual_pct:+.2f}%）：「{EXPERT_LABELS_ZH[best_k]}」预判最准，已上调其权重。"
             )
 
-        evolved_iso = now_cst.isoformat(timespec="seconds")
-        with _connect() as conn:
-            conn.execute(
-                """
-                UPDATE meta_forecasts
-                SET status = 'settled', actual_date = ?, actual_close = ?,
-                    actual_return_pct = ?, residual_pct = ?, hit = ?, lesson_note = ?, evolved_at = ?
-                WHERE id = ?
-                """,
-                (actual_date, actual_close, actual_ret_pct, residual_pct, hit, lesson_note, evolved_iso, fid),
-            )
-            conn.commit()
+        updates.append((actual_date, actual_close, actual_ret_pct, residual_pct, hit, lesson_note,
+                        now_cst.isoformat(timespec="seconds"), int(is_forced or sym in overrides), fid))
         settled_items.append(
             {
                 "id": fid,
@@ -818,6 +856,17 @@ def evolve_meta_weights(
     new_weight_record = None
     if settled_items:
         with _connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if _latest_weight_row(conn)["id"] != cur_state["id"]:
+                raise ValueError("五维权重已变化，请重新结算")
+            updated = conn.executemany("""
+                UPDATE meta_forecasts SET status='settled', actual_date=?, actual_close=?,
+                    actual_return_pct=?, residual_pct=?, hit=?, lesson_note=?, evolved_at=?,
+                    settlement_override=?
+                WHERE id=? AND status='pending'
+            """, updates)
+            if updated.rowcount != len(updates):
+                raise ValueError("预测已被其他任务结算，本批取消")
             stats = conn.execute(
                 "SELECT COUNT(*) AS n, COALESCE(AVG(hit), 0.0) * 100.0 AS wr, COALESCE(AVG(ABS(residual_pct)), 0.0) AS mae FROM meta_forecasts WHERE status = 'settled'"
             ).fetchone()
@@ -854,6 +903,7 @@ def evolve_meta_weights(
                     note,
                 ),
             )
+            record_change(conn, "weights", 0, "五维权重", cur_state["id"], cur.lastrowid, note)
             conn.commit()
             w_row = conn.execute("SELECT * FROM meta_weights_history WHERE id = ?", (cur.lastrowid,)).fetchone()
             new_weight_record = dict(w_row) if w_row else None
@@ -871,6 +921,7 @@ def evolve_meta_weights(
 
     return {
         "evolved_count": len(settled_items),
+        "unresolved_count": due_count - len(settled_items),
         "skipped_count": skipped_count,
         "settled": settled_items,
         "current_weights": new_weight_record or cur_state,
@@ -912,7 +963,7 @@ def get_meta_overview() -> dict[str, Any]:
     with _connect() as conn:
         w_hist = [
             dict(r)
-            for r in conn.execute("SELECT * FROM meta_weights_history ORDER BY id ASC LIMIT 60").fetchall()
+            for r in conn.execute("SELECT * FROM (SELECT * FROM meta_weights_history ORDER BY id DESC LIMIT 60) ORDER BY id").fetchall()
         ]
         forecasts = [
             dict(r)
@@ -1047,6 +1098,7 @@ def run_meta_predict_watchlist(
     horizon_days: int = 1,
     use_kronos: bool = True,
     auto_prereq: bool = True,
+    required_base_date: str | None = None,
 ) -> dict[str, Any]:
     from .review_db import list_watchlist
 
@@ -1069,23 +1121,33 @@ def run_meta_predict_watchlist(
         pending_syms = {
             r["symbol"]
             for r in conn.execute(
-                "SELECT symbol FROM meta_forecasts WHERE status = 'pending' AND horizon_days = ?",
-                (horizon,),
+                """SELECT symbol FROM meta_forecasts WHERE horizon_days=? AND
+                   ((? IS NULL AND status='pending') OR
+                    (base_date=? AND COALESCE(json_extract(feature_snapshot_json,'$.override'),0)=0
+                     AND (json_extract(feature_snapshot_json,'$.daily')=1 OR created_at>=base_date || 'T15:10')))""",
+                (horizon, required_base_date, required_base_date),
             ).fetchall()
         }
 
     created: list[dict[str, Any]] = []
     skipped = 0
     failed: list[dict[str, str]] = []
+    macro_snapshot = None
     for w in items:
         sym = w["canonical_key"]
         if sym in pending_syms:
             skipped += 1
             continue
         try:
+            if macro_snapshot is None:
+                macro_snapshot = _compute_global_macro_signal()
             rec = run_meta_predict(
-                symbol=sym, horizon_days=horizon, use_kronos=use_kronos, auto_prereq=False
+                symbol=sym, macro_snapshot=macro_snapshot, horizon_days=horizon, use_kronos=use_kronos, auto_prereq=False,
+                required_base_date=required_base_date,
             )
+            if rec.get("already_frozen"):
+                skipped += 1
+                continue
             created.append(rec)
             pending_syms.add(sym)
         except Exception as exc:

@@ -648,28 +648,38 @@ def get_meta_alpha_trade_gate(
     min_settled: int = 20,
     min_hit_rate: float = 55.0,
 ) -> dict[str, Any]:
-    """Read latest evolved Meta-Alpha 5D weights & fresh forecasts to provide synergistic trade gating."""
+    """Only frozen one-session forecasts can qualify the model or affect a trade."""
+    from .meta_alpha import init_meta_db
+    from .trading_calendar import latest_session, future_sessions
+
+    init_meta_db()
+    now = datetime.now(CST)
+    session = latest_session(now)
+    if now.date() == session and now.strftime("%H:%M") < "15:10":
+        session = latest_session(now.replace(hour=0, minute=0))
+    base = session.isoformat()
+    target = future_sessions(base, 1)[0].date().isoformat()
     init_evolution_db()
     with _connect() as conn:
         w_row = conn.execute("SELECT * FROM meta_weights_history ORDER BY id DESC LIMIT 1").fetchone()
         if not w_row:
             return {"active": False, "reason": "Meta-Alpha 尚未完成权重进化", "market_bias": "neutral", "cap_delta_pct": 0.0, "symbol_signals": {}}
         w = dict(w_row)
-        settled_n = int(w.get("settled_samples") or 0)
-        hit_rate = float(w.get("cumulative_hit_rate") or 0.0)
-        cutoff_dt = (datetime.now(CST) - timedelta(days=4)).strftime("%Y-%m-%d")
-        f_rows = [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT symbol, name, base_date, horizon_days, direction, predicted_return_pct, up_probability
-                FROM meta_forecasts
-                WHERE base_date >= ?
-                ORDER BY id DESC
-                """,
-                (cutoff_dt,),
-            ).fetchall()
-        ]
+        stats = conn.execute("""
+            SELECT COUNT(*), COUNT(DISTINCT actual_date), AVG(hit)
+            FROM meta_forecasts WHERE status='settled' AND horizon_days=1
+            AND actual_date=target_date AND actual_date<=? AND settlement_override=0
+            AND json_extract(feature_snapshot_json,'$.daily')=1
+        """, (base,)).fetchone()
+        settled_n, dates_n = stats[:2]
+        hit_rate = float(stats[2] or 0) * 100
+        f_rows = [dict(r) for r in conn.execute("""
+            SELECT symbol, name, base_date, horizon_days, direction, predicted_return_pct, up_probability
+            FROM meta_forecasts WHERE status='pending' AND horizon_days=1 AND base_date=? AND target_date=?
+            AND json_extract(feature_snapshot_json,'$.daily')=1
+            AND json_extract(feature_snapshot_json,'$.weight_version')=?
+            ORDER BY id DESC
+        """, (base, target, w["id"]))]
 
     latest_by_sym: dict[str, dict[str, Any]] = {}
     for fr in f_rows:
@@ -677,7 +687,7 @@ def get_meta_alpha_trade_gate(
         if s not in latest_by_sym:
             latest_by_sym[s] = fr
 
-    active = settled_n >= min_settled and hit_rate >= min_hit_rate
+    active = dates_n >= min_settled and hit_rate >= min_hit_rate and bool(f_rows)
     mkt = latest_by_sym.get("XSHG:000001")
     market_bias = "neutral"
     cap_delta_pct = 0.0
@@ -720,6 +730,9 @@ def get_meta_alpha_trade_gate(
     return {
         "active": active,
         "settled_samples": settled_n,
+        "settled_dates": dates_n,
+        "pending_count": len(f_rows),
+        "weight_version": w["id"],
         "cumulative_hit_rate": round(hit_rate, 2),
         "mae_pct": w.get("mae_pct"),
         "bias_correction": w.get("bias_correction"),
@@ -737,7 +750,7 @@ def get_meta_alpha_trade_gate(
         "note": "；".join(note_parts) if note_parts else (
             f"Meta-Alpha 5维协同门控已就绪（{settled_n}笔结算 · 累计胜率 {hit_rate:.1f}%）"
             if active
-            else f"Meta-Alpha 门控待激活（需 ≥{min_settled} 笔结算且胜率 ≥{min_hit_rate:.0f}%，当前 {settled_n} 笔 / {hit_rate:.1f}%）"
+            else f"Meta-Alpha 门控待激活（需 ≥{min_settled} 个结算日、命中率 ≥{min_hit_rate:.0f}% 及有效预测，当前 {dates_n} 日 / {settled_n} 笔 / {hit_rate:.1f}% / 待验 {len(f_rows)} 笔）"
         ),
     }
 
@@ -750,10 +763,11 @@ def audit_active_factors_rolling_ic(
     pool_id: str = "ashare_core",
     rebalance_days: int = 5,
     auto_hibernate: bool = False,
+    loaded: tuple | None = None,
 ) -> dict[str, Any]:
     """Audit active factors on recent 40-day rolling RankIC using local Parquet/CSV cache (zero network stall)."""
     from .backtest_engine import _build_panel, _compute_factor_matrix
-    from .factor_engine import SEED_FACTORS, get_active_factors, toggle_factor_status
+    from .factor_engine import SEED_FACTORS, get_active_factors, hibernate_factor
     from .quant_universe import _load_meta, _read_cached_frame, get_pool_symbols, read_parquet_frames
 
     seed_names = {s["name"] for s in SEED_FACTORS}
@@ -761,14 +775,17 @@ def audit_active_factors_rolling_ic(
     if not active:
         return {"pool_id": pool_id, "audited": 0, "items": [], "hibernated": []}
 
-    pool_syms = [parse_symbol(s).canonical_key for s in get_pool_symbols(pool_id)]
-    frames = read_parquet_frames(symbols=pool_syms, min_bars=80)
-    for sym in pool_syms:
-        if sym not in frames:
-            df_c = _read_cached_frame(sym, min_bars=80, allow_stale=True)
-            if df_c is not None and not df_c.empty:
-                frames[sym] = df_c
-    meta = _load_meta()
+    if loaded:
+        frames, meta = loaded
+    else:
+        pool_syms = [parse_symbol(s).canonical_key for s in get_pool_symbols(pool_id)]
+        frames = read_parquet_frames(symbols=pool_syms, min_bars=80)
+        for sym in pool_syms:
+            if sym not in frames:
+                df_c = _read_cached_frame(sym, min_bars=80, allow_stale=True)
+                if df_c is not None and not df_c.empty:
+                    frames[sym] = df_c
+        meta = _load_meta()
     if len(frames) < 6:
         return {"pool_id": pool_id, "audited": 0, "items": [], "hibernated": [], "error": "本地行情池缓存不足"}
 
@@ -808,10 +825,10 @@ def audit_active_factors_rolling_ic(
                 health = "decaying"
 
             did_hibernate = False
-            if auto_hibernate and health == "decaying" and (not is_seed) and len(ics) >= 15:
-                toggle_factor_status(int(f["id"]), "candidate")
-                did_hibernate = True
-                hibernated.append({"id": int(f["id"]), "name": f["name"], "title": f["title"], "recent_40d_ic": recent_ic})
+            if auto_hibernate and health == "decaying" and not is_seed and len(ics) == 40:
+                did_hibernate = hibernate_factor(int(f["id"]), f"{pool_id} 近40个有效截面 IC {recent_ic}")
+                if did_hibernate:
+                    hibernated.append({"id": int(f["id"]), "name": f["name"], "title": f["title"], "recent_40d_ic": recent_ic})
 
             items.append(
                 {
@@ -972,7 +989,7 @@ def refresh_statistical_rules(cal: dict | None = None) -> list[dict[str, Any]]:
 
     # Rule 2: Meta-Alpha dominant vs weakest dimension
     weights = gate.get("weights") or {}
-    if gate.get("settled_samples", 0) >= 15 and weights:
+    if gate.get("active") and weights:
         dim_cn = {
             "price_kronos": "量价/Kronos",
             "capital_flow": "资金增量",
@@ -991,7 +1008,7 @@ def refresh_statistical_rules(cal: dict | None = None) -> list[dict[str, Any]]:
                     category="regime_risk",
                     condition_text=f"Meta-Alpha 在线权重已进化 {gate['settled_samples']} 笔（累计胜率 {gate['cumulative_hit_rate']}%）",
                     rule_text=f"当前市场主导因子为「{dim_cn.get(top_k, top_k)}」({top_v*100:.1f}%)，最弱维度为「{dim_cn.get(low_k, low_k)}」({low_v*100:.1f}%)，传闻信用度 {gate.get('rumor_reliability')}；多信号冲突时优先服从高权维度。",
-                    evidence={"weights": weights, "hit_rate": gate["cumulative_hit_rate"]},
+                    evidence={"weights": weights, "hit_rate": gate["cumulative_hit_rate"], "version": gate["weight_version"]},
                     confidence=min(0.90, 0.60 + gate["cumulative_hit_rate"] / 200.0),
                 )
             )
@@ -1038,7 +1055,7 @@ async def run_llm_reflexion(llm_model: str = "deepseek-flash") -> dict[str, Any]
 
     prompt = (
         "你是A股量化风控与投研反思官（Reflexion）。请根据以下真实预测错题、模拟盘亏损归因、Kronos校准统计与Meta-Alpha权重，"
-        "提炼 3 条高度可执行、不空洞、不重复的 IF-THEN 投研与交易铁律。\n\n"
+        "提炼 3 条高度可执行、不空洞、不重复的 IF-THEN 研判建议。\n\n"
         f"【Kronos 外挂校准】样本={cal.get('samples')}，历史平均偏差={cal.get('mean_bias_pct')}%，OOS MAE {cal.get('oos_mae_before')}%->{cal.get('oos_mae_after')}%\n"
         f"【Meta-Alpha 5维】累计胜率={gate.get('cumulative_hit_rate')}%，权重={json.dumps(gate.get('weights') or {}, ensure_ascii=False)}\n"
         f"【模拟盘真实亏损归因】\n" + ("\n".join(p_lines) if p_lines else "- 暂无") + "\n\n"
@@ -1096,12 +1113,19 @@ async def run_llm_reflexion(llm_model: str = "deepseek-flash") -> dict[str, Any]
 # 6. Unified Context Builders & Overview API
 # ============================================================================
 
+def _current_rules(cal, gate, active_only=False):
+    return [rule for rule in list_evolution_rules(active_only=active_only)
+            if (rule["rule_key"] != "auto_kronos_systematic_bias" or cal.get("active"))
+            and (rule["rule_key"] != "auto_meta_weight_hierarchy" or
+                 (gate.get("active") and rule["evidence"].get("version") == gate.get("weight_version")))]
+
+
 def build_trading_agent_evolution_brief(symbol: str | None = None) -> str:
     """Build a compact (~280 char) real-time evolution memory prefix for TradingAgents & Q&A."""
     try:
         gate = get_meta_alpha_trade_gate(symbols=[symbol] if symbol else None)
         cal = get_kronos_calibrator()
-        rules = [r for r in list_evolution_rules(active_only=True) if r["rule_key"] != "auto_kronos_systematic_bias" or cal.get("active")][:4]
+        rules = _current_rules(cal, gate, active_only=True)[:4]
 
         lines: list[str] = ["[系统自进化实时记忆（请在研判时参考）]"]
         if gate.get("weights"):
@@ -1117,14 +1141,14 @@ def build_trading_agent_evolution_brief(symbol: str | None = None) -> str:
                 f"2. Kronos 外挂残差校准已激活({cal.get('samples')}笔): 历史平均偏差 {float(cal.get('mean_bias_pct') or 0):+.2f}%，"
                 f"OOS MAE {cal.get('oos_mae_before')}%->{cal.get('oos_mae_after')}%，请勿盲信原始极值预测。"
             )
-        if symbol and symbol in (gate.get("symbol_signals") or {}):
+        if gate.get("active") and symbol and symbol in (gate.get("symbol_signals") or {}):
             sg = gate["symbol_signals"][symbol]
             lines.append(
-                f"3. 该标的最新 Meta-Alpha 5维信号({sg.get('base_date')}): {sg.get('direction')} {float(sg.get('expected_return_pct') or 0):+.2f}% (胜率 {float(sg.get('up_probability') or 0)*100:.0f}%)。"
+                f"3. 该标的最新 Meta-Alpha 5维信号({sg.get('base_date')}): {sg.get('direction')} {float(sg.get('expected_return_pct') or 0):+.2f}% (模型上涨概率 {float(sg.get('up_probability') or 0)*100:.0f}%)。"
             )
         if rules:
             r_txts = " | ".join(f"{r['condition_text']}=>{r['rule_text']}" for r in rules[:3])
-            lines.append(f"4. 生效策略铁律: {r_txts}")
+            lines.append(f"4. 研判建议（不作为交易指令） {r_txts}")
         return "\n".join(lines)
     except Exception:
         return ""
@@ -1160,11 +1184,12 @@ def get_evolution_hub_overview(refresh: bool = False) -> dict[str, Any]:
         cal = get_kronos_calibrator()
 
 
+    from .evolution_versions import recent_changes
+    with _connect() as conn:
+        versions = recent_changes(conn)
     attr = analyze_paper_trade_attribution()
     gate = get_meta_alpha_trade_gate()
-    rules = list_evolution_rules()
-    if not cal.get("active"):
-        rules = [r for r in rules if r["rule_key"] != "auto_kronos_systematic_bias"]
+    rules = _current_rules(cal, gate)
     factor_audit = None
     try:
         factor_audit = audit_active_factors_rolling_ic(pool_id="ashare_core", auto_hibernate=False)
@@ -1177,6 +1202,7 @@ def get_evolution_hub_overview(refresh: bool = False) -> dict[str, Any]:
         "paper_attribution": attr,
         "meta_trade_gate": gate,
         "factor_rolling_audit": factor_audit,
+        "versions": versions,
         "rules": rules,
         "active_rules_count": sum(1 for r in rules if r.get("active")),
     }

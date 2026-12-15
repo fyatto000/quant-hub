@@ -2978,7 +2978,7 @@ async function runQuantScreen() {
           fusionBits.push(`PRISM-VQ 路由：<b>${escapeHtml(moe.active_regime_label)}</b>${topF ? ` (${escapeHtml(topF)})` : ""}`);
         }
         if (data.industry_neutralize) {
-          fusionBits.push(`MAD缩尾+${data.industry_mapped_count > 0 ? `行业中性化(${data.industry_mapped_count}标)` : "截面秩中性"}`);
+          fusionBits.push(`MAD 缩尾 · 行业已映射 ${data.industry_mapped_count} 只 · 最新截面各因子至少中性化 ${data.industry_neutralized_count || 0}/${data.pool_size} 只（${data.industry_group_count || 0} 组，每组 ≥3 只）`);
         }
         if (parity) {
           fusionBits.push(`5层退出(${escapeHtml(parity.rebalance_mode)}) 硬止损${parity.stop_loss_triggers ?? 0} · 移动止盈${parity.trailing_stop_triggers ?? 0} · 深缓冲换仓${parity.buffer_rotations ?? 0} · 滞涨清理${parity.dead_money_exits ?? 0} · 基本面覆盖 ${parity.fundamental_known ?? 0}/${parity.fundamental_checks ?? 0} · 换手 ${bt.avg_turnover_pct ?? "--"}%`);
@@ -3058,8 +3058,9 @@ async function loadFactorLibrary() {
                   <strong>${escapeHtml(f.title)}</strong>
                   <span class="muted">(${escapeHtml(f.name)} · ${escapeHtml(f.category)})</span>
                 </div>
-                <button class="btn btn-secondary btn-xs btn-toggle-factor" data-id="${f.id}" type="button">
-                  ${f.status === "active" ? "停用" : "启用入库"}
+                <button class="btn btn-secondary btn-xs btn-toggle-factor" data-id="${f.id}" type="button"
+                    data-status="${escapeHtml(f.status)}" ${f.status === "rejected" ? "disabled" : ""}>
+                  ${f.status === "active" ? "停用" : f.status === "rejected" ? "已淘汰" : "手动启用"}
                 </button>
               </div>
               <div class="factor-meta">${escapeHtml(metricText)}</div>
@@ -3078,9 +3079,11 @@ async function loadFactorLibrary() {
   }
 }
 
-async function toggleFactor(factorId) {
-  await fetch(`/api/quant/factors/${factorId}/toggle`, { method: "POST" });
-  await loadFactorLibrary();
+async function toggleFactor(factorId, status) {
+  if (status === "candidate" && !await showConfirmModal("该因子尚未通过自动晋升或已因衰减休眠。确认手动启用并让它参与选股？", {title:"手动启用候选因子"})) return;
+  const res = await fetch(`/api/quant/factors/${factorId}/toggle`, { method: "POST" });
+  if (!res.ok) await showNoticeModal((await res.json()).detail || "切换失败", {type:"error"});
+  await Promise.allSettled([loadFactorLibrary(), loadEvolutionHub()]);
 }
 
 const COND_PRESET_MAP = {
@@ -3628,7 +3631,7 @@ async function runDailyEvolve() {
   const controller = new AbortController();
   state.rdAbort = controller;
   setRdBusyUi(true, "daily");
-  statusEl.textContent = "正在执行每日闭环：结算昨日预测 → 同步最新收盘 → 错题驱动进化 1 轮...";
+  statusEl.textContent = "正在执行每日闭环：到期结算 → 锁定五维预测 → 收盘审计与因子验证...";
   logEl.innerHTML = "";
 
   const appendLog = (html, cls = "") => {
@@ -3640,7 +3643,7 @@ async function runDailyEvolve() {
     const res = await fetch("/api/quant/daily/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ pool_id, llm_model, rebalance_days }),
+      body: JSON.stringify({ pool_id, llm_model, rebalance_days, use_ai: Boolean($("daily-ai")?.checked) }),
       signal: controller.signal,
     });
     if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
@@ -3653,11 +3656,11 @@ async function runDailyEvolve() {
         statusEl.textContent = ev.message;
       } else if (ev.type === "daily_settle") {
         const wr = ev.win_rate_pct === null || ev.win_rate_pct === undefined ? "暂无" : `${ev.win_rate_pct}%`;
-        appendLog(`🎯 到期预测结算：新结算 <b>${ev.settled_count}</b> 条，未到期 ${ev.skipped_count} 条，累计胜率 <b>${wr}</b>，错题 ${ev.mistakes_count} 条`, "ok");
+        appendLog(`🎯 到期预测结算：新结算 <b>${ev.settled_count}</b> 条，暂未结算 ${ev.skipped_count} 条，累计胜率 <b>${wr}</b>，错题 ${ev.mistakes_count} 条`, "ok");
       } else if (ev.type === "daily_sync") {
         appendLog(`📥 收盘行情强制同步：加载 <b>${ev.loaded}/${ev.requested}</b> 只，最新日期 <b>${ev.latest_date || "--"}</b>`, "ok");
       } else if (ev.type === "rd_round_start") {
-        appendLog(`🔄 启动今日 1 轮错题驱动 RD-Agent 因子研发...`);
+        appendLog(`🔄 启动今日因子验证...`);
       } else if (ev.type === "rd_hypothesis") {
         appendLog(`💡 <b>[${escapeHtml(ev.name)}] ${escapeHtml(ev.title)}</b><br><span class="muted">${escapeHtml(ev.hypothesis)}</span>`);
       } else if (ev.type === "rd_code") {
@@ -3672,6 +3675,8 @@ async function runDailyEvolve() {
         statusEl.textContent = "每日复盘与进化完成";
         loadReviewDashboard();
         loadFactorLibrary();
+        loadEvolutionHub();
+        loadMetaOverview();
         runQuantScreen();
       } else if (ev.type === "rd_error") {
         appendLog(`❌ ${escapeHtml(ev.message)}`, "err");
@@ -5029,7 +5034,7 @@ function renderEvolutionHub(hub) {
   }
   if ($("ev-gate-sub")) {
     $("ev-gate-sub").textContent = gate.active
-      ? `${gate.settled_samples}笔进化 · 已接入自动买卖门控 & AI 研判`
+      ? `${gate.settled_dates} 个结算日 · ${gate.settled_samples} 笔 · 当前有效 ${gate.pending_count} 笔`
       : (gate.note || "等待结算样本");
   }
 
@@ -5084,14 +5089,29 @@ function renderEvolutionHub(hub) {
                   ? "badge-rejected"
                   : "";
             const icTxt = it.recent_40d_ic != null ? `${it.recent_40d_ic >= 0 ? "+" : ""}${Number(it.recent_40d_ic).toFixed(3)}` : "--";
-            return `<span class="badge-pill ${cls}" style="font-size:11px;" title="${escapeHtml(it.name)} 近40日正IC占比 ${it.recent_pos_rate_pct ?? "--"}%">${escapeHtml(it.title)} IC ${icTxt}</span>`;
+            return `<span class="badge-pill ${cls}" style="font-size:11px;" title="${escapeHtml(it.name)} 近40日正IC占比 ${it.recent_pos_rate_pct ?? "--"}%">${escapeHtml(it.title)} IC ${icTxt} · ${it.samples || 0}/40${it.is_seed ? " · 种子免休眠" : ""}${it.error ? " · " + escapeHtml(it.error) : ""}</span>`;
           })
           .join("")
       : `<span class="muted">暂无因子近40日审计数据</span>`;
   }
 
+  const versions = $("ev-versions");
+  if (versions) {
+    const label = { active: "活跃", disabled: "停用", candidate: "候选", rejected: "淘汰" };
+    const format = (value) => escapeHtml(label[value] || String(value));
+    versions.innerHTML = (hub.versions || []).map(v => {
+      const action = v.reverted_at ? "已回退" : v.can_revert
+        ? `<button type="button" class="btn btn-secondary btn-xs" data-revert="${Number(v.id)}">回退</button>`
+        : "已有新版";
+      return `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid #ffffff12">
+        <div style="min-width:0;overflow-wrap:anywhere"><b>${escapeHtml(v.label)}</b> · ${format(v.prior)} → ${format(v.current)}
+          <div class="muted">${escapeHtml(v.created_at.slice(0,16).replace("T"," "))} · ${escapeHtml(v.reason)}</div>
+        </div><span style="flex:none">${action}</span></div>`;
+    }).join("") || "暂无变更。晋升、休眠或权重更新后将显示在此处。";
+  }
+
   const activeCnt = rules.filter((r) => r.active).length;
-  if ($("ev-rules-badge")) $("ev-rules-badge").textContent = `${activeCnt} 条生效`;
+  if ($("ev-rules-badge")) $("ev-rules-badge").textContent = `${activeCnt} 条启用`;
   const rulesEl = $("ev-rules-list");
   if (rulesEl) {
     rulesEl.innerHTML = rules.length
@@ -5106,7 +5126,7 @@ function renderEvolutionHub(hub) {
             </div>`,
           )
           .join("")
-      : `<div class="muted">暂无策略铁律，点击上方「刷新全闭环诊断」或「AI 提炼策略铁律」生成。</div>`;
+      : `<div class="muted">暂无研判建议，点击上方「刷新全闭环诊断」或「AI 提炼研判建议」生成。</div>`;
   }
 }
 
@@ -5145,15 +5165,15 @@ async function runEvolutionReflexion() {
     if (!res.ok) throw new Error(data.detail || "AI 反思提炼失败");
     await loadEvolutionHub(false);
     await showNoticeModal(
-      `已从近期预测错题与模拟盘真实亏损中提炼 ${data.distilled_count || 0} 条可执行策略铁律，并自动同步至 TradingAgents AI 研判记忆！`,
-      { title: "AI 策略铁律提炼完成", type: "success" },
+      `已从近期预测错题与模拟盘亏损中提炼 ${data.distilled_count || 0} 条研判建议，并自动同步至 TradingAgents AI 研判记忆！`,
+      { title: "AI 研判建议提炼完成", type: "success" },
     );
   } catch (err) {
-    await showNoticeModal(`AI 策略铁律提炼失败：${err.message}`, { title: "提炼失败", type: "error" });
+    await showNoticeModal(`AI 研判建议提炼失败：${err.message}`, { title: "提炼失败", type: "error" });
   } finally {
     if (btn) {
       btn.disabled = false;
-      btn.textContent = "🧠 AI 提炼策略铁律";
+      btn.textContent = "🧠 AI 提炼研判建议";
     }
   }
 }
@@ -5225,7 +5245,7 @@ async function runMetaPredict() {
     if (!res.ok) throw new Error(data.detail || "预测失败");
     renderMetaOverview(data.overview);
     const stepsTxt = (data.prereq_steps || []).length ? `（已自动前置：${data.prereq_steps.join(" · ")}）` : "";
-    $("meta-status").textContent = `已冻结 5 维快照入库：#${data.forecast?.id}，到期日 ${data.forecast?.target_date}${stepsTxt}`;
+    $("meta-status").textContent = `${data.forecast?.already_frozen ? "保留已冻结的收盘快照" : "已冻结 5 维快照入库"}：#${data.forecast?.id}，到期日 ${data.forecast?.target_date}${stepsTxt}`;
   } catch (err) {
     $("meta-status").textContent = `5 维预测失败: ${err.message}`;
   } finally {
@@ -5678,6 +5698,21 @@ function initEvents() {
       await showNoticeModal(err.message, {title:"校准模式", type:"err"});
     } finally { btn.disabled = false; }
   });
+  $("ev-versions")?.addEventListener("click", async (event) => {
+    const btn = event.target.closest("button[data-revert]");
+    if (!btn || !await showConfirmModal("恢复这次变更之前的因子状态或五维权重？预测、结算和模拟成交记录会保留。", {title:"确认回退"})) return;
+    btn.disabled = true;
+    try {
+      const response = await fetch(`/api/evolution/versions/${Number(btn.dataset.revert)}/revert`, {method:"POST"});
+      if (!response.ok) throw new Error((await response.json()).detail || "回退失败");
+      await Promise.allSettled([loadEvolutionHub(), loadFactorLibrary(), loadMetaOverview()]);
+    } catch (err) {
+      await showNoticeModal(err.message, {title:"回退失败", type:"error"});
+      await loadEvolutionHub();
+    } finally {
+      btn.disabled = false;
+    }
+  });
   $("btn-ev-hub-refresh")?.addEventListener("click", () => loadEvolutionHub(true));
   $("btn-ev-hub-reflexion")?.addEventListener("click", runEvolutionReflexion);
   $("ev-rules-list")?.addEventListener("click", async (e) => {
@@ -5869,7 +5904,7 @@ function initEvents() {
   $("factor-list").addEventListener("click", (e) => {
     const btn = e.target.closest(".btn-toggle-factor");
     if (!btn) return;
-    toggleFactor(Number(btn.dataset.id));
+    toggleFactor(Number(btn.dataset.id), btn.dataset.status);
   });
 
   initDashboardEvents();
@@ -6662,6 +6697,13 @@ function renderSchedulerSummary(sched) {
   }
   const r = sched.last_result || {};
   el.textContent = `最近执行：${String(sched.last_run_at).slice(0, 19).replace("T", " ")} (${sched.last_trigger === "scheduled" ? "定时" : "手动"}) · 成功 ${r.ok_count ?? 0} / 失败 ${r.fail_count ?? 0}`;
+  const step = r.steps?.daily_evolution;
+  if (step?.ok) {
+    const d = step.summary;
+    const status = { skipped: "已有研究", exhausted: "模板用完", active: "晋升", candidate: "候选", rejected: "淘汰" };
+    el.textContent += ` · 五维结算 ${d.evolved}，新增 ${d.created}，保留 ${d.frozen} · 休眠 ${d.hibernated} · ${status[d.decision] || "已验证"}`;
+  }
+  if (step?.error) el.textContent += " · " + step.error;
 }
 
 async function loadSystemOverview() {
@@ -6678,6 +6720,7 @@ async function loadSystemOverview() {
     if ($("st-sentiment")) $("st-sentiment").checked = tasks.sentiment !== false;
     if ($("st-settle")) $("st-settle").checked = tasks.settle_review !== false;
     if ($("st-meta")) $("st-meta").checked = tasks.meta_evolve !== false;
+    if ($("st-daily")) $("st-daily").checked = Boolean(tasks.daily_evolution);
     if ($("st-mtm")) $("st-mtm").checked = tasks.paper_mtm !== false;
     if ($("st-monitor")) $("st-monitor").checked = tasks.monitor_scan !== false;
     if ($("st-backup")) $("st-backup").checked = tasks.auto_backup !== false;
@@ -6738,6 +6781,7 @@ async function saveSchedulerSettings() {
           sentiment: Boolean($("st-sentiment")?.checked),
           settle_review: Boolean($("st-settle")?.checked),
           meta_evolve: Boolean($("st-meta")?.checked),
+          daily_evolution: Boolean($("st-daily")?.checked),
           paper_mtm: Boolean($("st-mtm")?.checked),
           monitor_scan: Boolean($("st-monitor")?.checked),
           auto_backup: Boolean($("st-backup")?.checked),

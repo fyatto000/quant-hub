@@ -706,21 +706,13 @@ def _winsorize_and_neutralize(
     cols = list(mat.columns)
 
     ind_groups: list[np.ndarray] = []
-    rest_idx = np.arange(n_cols, dtype=np.int64)
     if industry_neutralize and industry_map:
         buckets: dict[str, list[int]] = {}
-        mapped_set: set[int] = set()
         for j, sym in enumerate(cols):
             ind = industry_map.get(sym)
             if ind:
                 buckets.setdefault(ind, []).append(j)
-                mapped_set.add(j)
-        for idxs in buckets.values():
-            if len(idxs) >= 3:
-                ind_groups.append(np.asarray(idxs, dtype=np.int64))
-            else:
-                mapped_set.difference_update(idxs)
-        rest_idx = np.asarray([j for j in range(n_cols) if j not in mapped_set], dtype=np.int64)
+        ind_groups = [np.asarray(idx, dtype=np.int64) for idx in buckets.values() if len(idx) >= 3]
 
     for i in range(n_rows):
         row = arr[i]
@@ -739,11 +731,6 @@ def _winsorize_and_neutralize(
                 gmask = np.isfinite(gv)
                 if int(np.sum(gmask)) >= 3:
                     row[grp[gmask]] -= float(np.mean(gv[gmask]))
-            if len(rest_idx) >= 3:
-                rv = row[rest_idx]
-                rmask = np.isfinite(rv)
-                if int(np.sum(rmask)) >= 3:
-                    row[rest_idx[rmask]] -= float(np.mean(rv[rmask]))
 
     cleaned = pd.DataFrame(arr, index=mat.index, columns=mat.columns)
     return _rank_normalize(cleaned)
@@ -1099,6 +1086,7 @@ def run_multi_factor_screener(
     risk_at, industry_at = point_in_time_fundamentals(panel["symbols"], dates)
     panel["fundamental_risk_at"] = risk_at
     industry_map = industry_at.get(dates[-1], {}) if industry_neutralize else {}
+    coverage = []
 
     factor_mats: dict[str, pd.DataFrame] = {}
     norm_mats: dict[str, pd.DataFrame] = {}
@@ -1131,6 +1119,13 @@ def run_multi_factor_screener(
             for dt, mapping in industry_at.items():
                 if dt in mat.index:
                     normalized.loc[dt] = _winsorize_and_neutralize(mat.loc[[dt]], mapping).iloc[0]
+        counts = {}
+        for sym, value in mat.loc[dates[-1]].items():
+            sector = industry_map.get(sym)
+            if sector and np.isfinite(value):
+                counts[sector] = counts.get(sector, 0) + 1
+        valid_counts = [n for n in counts.values() if n >= 3]
+        coverage.append((sum(valid_counts), len(valid_counts)))
         norm_mats[fname] = normalized
         ic_by_factor[fname] = compute_fast_rank_ic(norm_mats[fname], panel["net_fwd"])
 
@@ -1261,6 +1256,8 @@ def run_multi_factor_screener(
             "top_k": top_k,
             "industry_neutralize": bool(industry_neutralize),
             "industry_mapped_count": len(industry_map),
+            "industry_neutralized_count": min((n for n, _ in coverage), default=0),
+            "industry_group_count": min((g for _, g in coverage), default=0),
             "use_factor_momentum": bool(use_factor_momentum),
             "rebalance_mode": policy.rebalance_mode,
             "regime_moe": regime_moe,

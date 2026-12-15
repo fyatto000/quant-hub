@@ -734,7 +734,7 @@ def quant_toggle_factor(factor_id: int):
     try:
         return toggle_factor_status(factor_id)
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(status_code=404 if "not found" in str(exc) else 409, detail=str(exc)) from exc
 
 
 @app.post("/api/quant/screen")
@@ -776,6 +776,7 @@ async def quant_rd_stream(req: RdEvolutionRequest):
 
 
 class DailyEvolveRequest(BaseModel):
+    use_ai: bool = False
     pool_id: str = "ashare_core"
     llm_model: Literal["deepseek-flash", "deepseek-v4-pro"] = "deepseek-flash"
     rebalance_days: int = Field(5, ge=3, le=20)
@@ -785,6 +786,7 @@ class DailyEvolveRequest(BaseModel):
 async def quant_daily_stream(req: DailyEvolveRequest):
     return StreamingResponse(
         stream_daily_evolve(
+            use_ai=req.use_ai,
             pool_id=req.pool_id,
             llm_model=req.llm_model,
             rebalance_days=req.rebalance_days,
@@ -1221,6 +1223,16 @@ def evolution_hub_overview(refresh: bool = False):
     from .evolution_hub import get_evolution_hub_overview
 
     return get_evolution_hub_overview(refresh=refresh)
+
+
+@app.post("/api/evolution/versions/{version_id}/revert")
+def revert_evolution_version(version_id: int):
+    from .evolution_versions import revert_change
+
+    try:
+        return revert_change(version_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.post("/api/evolution/calibration")

@@ -140,3 +140,23 @@ test("the paper page sends the adaptive exit selection and preview flag", async 
   await run("runPaperAutoTrade(true)");
   assert.match(run('$("paper-auto-plan").innerHTML'),/预览 #42/);
 });
+
+test("evolution history escapes descriptions, distinguishes seed protection and limits reverts", () => {
+  const { run } = loadPage();
+  run(`renderEvolutionHub({
+    factor_rolling_audit: {items:[{name:"seed", title:"test", is_seed:true, samples:40}]},
+    versions: [{id:7,prior:"candidate",current:"active",created_at:"2026-12-15",label:"<tag>",reason:"<script>",can_revert:1},
+               {id:8,prior:"1",current:"2",created_at:"2026-12-15",label:"weights",reason:"",reverted_at:"today"}]
+  })`);
+  const html = run('$("ev-versions").innerHTML');
+  assert.match(html, /data-revert="7"/);
+  assert.doesNotMatch(html, /<tag>|<script>|data-revert="8"/);
+  assert.match(html, /已回退/);
+  assert.match(run('$("ev-fac-health-list").innerHTML'), /40\/40 · 种子免休眠/);
+});
+
+test("scheduler displays a failed research step", () => {
+  const { run } = loadPage();
+  run('renderSchedulerSummary({last_run_at:"today", last_result:{steps:{daily_evolution:{ok:false,error:"行情未齐"}}}})');
+  assert.match(run('$("sched-last-summary").textContent'), /行情未齐/);
+});

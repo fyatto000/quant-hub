@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -322,33 +323,38 @@ def settle_due_predictions(horizon_days: int | None = None) -> dict[str, Any]:
                 candidates = df[df["date_str"] >= target_date]
             except Exception:
                 pass
-        if candidates.empty:
+        if candidates.empty or df.attrs.get("fallback_bar"):
             skipped_items.append({"id": row["id"], "symbol": sym, "reason": f"尚无 >= {target_date} 的收盘数据"})
             continue
 
         actual_row = candidates.iloc[0]
         actual_date = str(actual_row["date_str"])
-        if actual_date == today_str and hhmm < "15:10":
+        if actual_date > today_str or (actual_date == today_str and hhmm < "15:10"):
             skipped_items.append({"id": row["id"], "symbol": sym, "reason": "今日尚未收盘结算"})
             continue
 
         actual_close = float(actual_row["close"])
         base_close = float(row["base_close"])
+        if not all(math.isfinite(v) and v > 0 for v in (base_close, actual_close)):
+            skipped_items.append({"id": row["id"], "symbol": sym, "reason": "无效收盘价"})
+            continue
         actual_ret = round((actual_close / base_close - 1.0) * 100.0, 2)
         hit, error_note = _evaluate_hit(row["direction"], actual_ret)
         settled_at = now_cst.isoformat(timespec="seconds")
 
         with _connect() as conn:
-            conn.execute(
+            changed = conn.execute(
                 """
                 UPDATE predictions
                 SET status = 'settled', actual_date = ?, actual_close = ?, actual_return_pct = ?,
                     hit = ?, error_note = ?, settled_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status = 'pending'
                 """,
                 (actual_date, actual_close, actual_ret, hit, error_note, settled_at, row["id"]),
             )
             conn.commit()
+            if changed.rowcount != 1:
+                continue
             updated = conn.execute("SELECT * FROM predictions WHERE id = ?", (row["id"],)).fetchone()
             if updated:
                 settled_items.append(dict(updated))

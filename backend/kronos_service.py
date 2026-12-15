@@ -194,6 +194,7 @@ class KronosService:
             "device": self._device,
             "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU",
             "last_date": last_date.strftime("%Y-%m-%d"),
+            "fallback_bar": bool(df.attrs.get("fallback_bar")),
             "last_close": round(last_close, decimals),
             "prev_close": round(prev_close, decimals),
             "today_change_pct": today_change_pct,

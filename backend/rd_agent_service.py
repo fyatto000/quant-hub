@@ -4,6 +4,8 @@ import asyncio
 import json
 import math
 import re
+import threading
+from datetime import datetime
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -27,12 +29,14 @@ from .factor_engine import (
     save_factor,
     save_rd_run,
 )
-from .quant_universe import POOLS, load_pool_frames, sync_pool_data
+from .quant_universe import POOLS, load_pool_frames, get_pool_symbols
+from .trading_calendar import CST, latest_session, is_session
 from .review_db import get_review_summary, settle_due_predictions
 from .validation_gate import evaluate_validation_gate
 
 DEEPSEEK_API_URL = "https://api.deepseek.com/v1/chat/completions"
 _ACTIVE_EVOLVE_TASK: str | None = None
+_EVOLVE_LOCK = threading.Lock()
 
 
 def _sse(payload: dict[str, Any]) -> str:
@@ -214,6 +218,35 @@ def _format_context_prompt(
     return "\n".join(parts)
 
 
+def _local_proposal(factors):
+    """Finite, causal hypotheses. Never retry the same code as a new experiment."""
+    seen = {f["code"].strip() for f in factors}
+    for window in (20, 10, 40, 60):
+        for key, title, expr in (
+            ("eff", "趋势效率", "r.rolling(n).sum() / (r.abs().rolling(n).sum() + 1e-8)"),
+            ("risk", "下行波动调整动量", "c.pct_change(n) / (r.clip(upper=0).rolling(n).std() + 1e-8)"),
+            ("reversal", "偏离均线反转", "(c.rolling(n).mean() - c) / (c.rolling(n).std() + 1e-8)"),
+        ):
+            code = ("def compute_factor(df):\n    c = df['close'].astype(float)\n"
+                    f"    r = c.pct_change()\n    n = {window}\n    return {expr}")
+            if code not in seen:
+                return dict(name=f"local_{key}_{window}", title=f"{window}日{title}",
+                            hypothesis=f"检验{window}日{title}与后续持有期收益的正向关系", code=code)
+    return None
+
+
+def _eligible_for_promotion(gate, health):
+    return gate["passed"] and gate["dsr_passed"] and health.get("nan_ratio_pct", 100) <= 45.0
+
+
+def _check_pool(frames, meta, errors, expected, requested):
+    stale = [key for key, df in frames.items() if df.empty or df.attrs.get("fallback_bar")
+             or meta.get(key, {}).get("source") == "cached_stale"
+             or str(df["date"].iloc[-1])[:10] != expected]
+    if errors or stale or len(frames) < max(6, requested):
+        raise ValueError(f"{expected} 行情未齐，载入 {len(frames)}/{requested}，过期 {len(stale)}，错误 {len(errors)}，暂停因子变更")
+
+
 async def stream_rd_evolution(
     pool_id: str = "etf_core",
     rounds: int = 2,
@@ -221,6 +254,9 @@ async def stream_rd_evolution(
     rebalance_days: int = 5,
     focus_note: str = "",
     _nested: bool = False,
+    _loaded: tuple | None = None,
+    _daily_key: str | None = None,
+    _local: bool = False,
 ) -> AsyncIterator[str]:
     global _ACTIVE_EVOLVE_TASK
     rounds = max(1, min(rounds, 5))
@@ -230,7 +266,7 @@ async def stream_rd_evolution(
 
     acquired = False
     if not _nested:
-        if _ACTIVE_EVOLVE_TASK:
+        if not _EVOLVE_LOCK.acquire(blocking=False):
             yield _sse(
                 {
                     "type": "rd_error",
@@ -243,7 +279,7 @@ async def stream_rd_evolution(
 
     try:
         try:
-            api_key = _read_deepseek_key()
+            api_key = "" if _local else _read_deepseek_key()
         except Exception as exc:
             yield _sse({"type": "rd_error", "message": str(exc)})
             return
@@ -269,7 +305,7 @@ async def stream_rd_evolution(
                 pass
 
         yield _sse({"type": "rd_status", "message": f"正在异步加载 {POOLS[pool_id]['label']} 行情与构建验证面板..."})
-        frames, meta, sync_errors = await asyncio.to_thread(
+        frames, meta, sync_errors = _loaded or await asyncio.to_thread(
             load_pool_frames, pool_id=pool_id, lookback_days=480, force_refresh=False
         )
         if not _nested and frames:
@@ -285,9 +321,8 @@ async def stream_rd_evolution(
                     )
             except Exception:
                 pass
-        if len(frames) < 6:
-            yield _sse({"type": "rd_error", "message": f"有效行情标的不足 ({len(frames)})，请先同步行情池"})
-            return
+        _check_pool(frames, meta, sync_errors, latest_session(datetime.now(CST)).isoformat(),
+                    len(get_pool_symbols(pool_id)))
 
         panel = await asyncio.to_thread(_build_panel, frames, meta, rebalance_days=rebalance_days)
         active_factors = await asyncio.to_thread(get_active_factors)
@@ -302,6 +337,8 @@ async def stream_rd_evolution(
             return mats
 
         active_matrices = await asyncio.to_thread(_precompute_active)
+        if len(active_matrices) != len(active_factors):
+            raise ValueError("活跃因子计算不完整，暂停相关性检验及晋升")
         review_sum = await asyncio.to_thread(get_review_summary, limit=15)
         mistakes = review_sum.get("mistakes", [])
         paper_feedback = ""
@@ -335,7 +372,7 @@ async def stream_rd_evolution(
             )
 
             try:
-                proposal = await _call_deepseek(
+                proposal = _local_proposal(all_factors_snapshot) if _local else await _call_deepseek(
                     api_key,
                     llm_model,
                     [system_msg, {"role": "user", "content": user_prompt}],
@@ -346,6 +383,9 @@ async def stream_rd_evolution(
                 round_feedback.append(err_msg)
                 continue
 
+            if not proposal:
+                yield _sse({"type": "rd_status", "message": "本地研究模板已全部检验，跳过重复试验"})
+                break
             name = str(proposal.get("name") or f"rd_factor_r{rno}").strip()
             title = str(proposal.get("title") or name).strip()
             hypothesis = str(proposal.get("hypothesis") or "").strip()
@@ -384,7 +424,7 @@ async def stream_rd_evolution(
                     break
                 except (FactorSecurityError, LookaheadBiasError, FactorExecutionError, Exception) as exc:
                     last_err = str(exc)
-                    if attempt >= 2:
+                    if _local or attempt >= 2:
                         break
                     yield _sse(
                         {
@@ -419,7 +459,7 @@ async def stream_rd_evolution(
                     save_factor,
                     name=name,
                     title=title,
-                    category="rd_agent",
+                    category="local" if _local else "rd_agent", daily_key=_daily_key,
                     hypothesis=hypothesis,
                     code=code,
                     status="rejected",
@@ -455,7 +495,7 @@ async def stream_rd_evolution(
             excess_ann = metrics.get("oos_excess_ann_return_pct") or 0.0
             hold_ic = metrics.get("holdout_rank_ic") or 0.0
             hold_excess = metrics.get("holdout_excess_ann_return_pct") or 0.0
-            perm_p = float(metrics.get("perm_p_value") or 1.0)
+            perm_p = float(metrics["perm_p_value"] if metrics.get("perm_p_value") is not None else 1.0)
             dsr_p = float(metrics.get("dsr_prob") or 0.0)
             trials_n = int(metrics.get("n_trials") or len(all_factors_snapshot) + 1)
 
@@ -478,7 +518,7 @@ async def stream_rd_evolution(
             if health.get("health_warnings"):
                 health_note = f" | 分布健康提示：{'；'.join(health['health_warnings'])}"
 
-            if gate["passed"] and float(health.get("nan_ratio_pct") or 0.0) <= 45.0:
+            if _eligible_for_promotion(gate, health):
                 decision = "active"
                 promoted_count += 1
                 feedback = (
@@ -486,7 +526,7 @@ async def stream_rd_evolution(
                     f"Holdout 留出 IC={hold_ic:+.4f}(超额{hold_excess:+.1f}%), 排列检验 p={perm_p:.3f}, "
                     f"DSR={dsr_p * 100:.0f}%, 最大相关性={max_corr:.2f} (<0.85)。{health_note}"
                 )
-            elif gate["grade"] == "C" or (gate["passed"] and float(health.get("nan_ratio_pct") or 0.0) > 45.0):
+            elif gate["grade"] == "C" or gate["passed"]:
                 decision = "candidate"
                 feedback = (
                     f"存入候选池 [质检 {gate['grade']} 级]：OOS RankIC={oos_ic:+.4f}, Holdout IC={hold_ic:+.4f}, p={perm_p:.3f}（未全过严格晋升门槛："
@@ -501,7 +541,7 @@ async def stream_rd_evolution(
                 save_factor,
                 name=name,
                 title=title,
-                category="rd_agent",
+                category="local" if _local else "rd_agent", daily_key=_daily_key,
                 hypothesis=hypothesis,
                 code=code,
                 status=decision,
@@ -558,100 +598,110 @@ async def stream_rd_evolution(
     finally:
         if acquired:
             _ACTIVE_EVOLVE_TASK = None
+            _EVOLVE_LOCK.release()
 
 
 async def stream_daily_evolve(
     pool_id: str = "ashare_core",
     llm_model: str = "deepseek-flash",
     rebalance_days: int = 5,
+    use_ai: bool = False,
 ) -> AsyncIterator[str]:
+    from .evolution_hub import audit_active_factors_rolling_ic, refresh_statistical_rules
+    from .meta_alpha import evolve_meta_weights, run_meta_predict_watchlist
+    from .sentiment_service import ensure_fresh_sentiment, sentiment_is_fresh
+
     global _ACTIVE_EVOLVE_TASK
     if pool_id not in POOLS:
         yield _sse({"type": "rd_error", "message": f"未知资产池: {pool_id}"})
         return
-
-    if _ACTIVE_EVOLVE_TASK:
-        yield _sse(
-            {
-                "type": "rd_error",
-                "message": f"已有任务「{_ACTIVE_EVOLVE_TASK}」正在运行，请等待其完成或停止后再试。",
-            }
-        )
+    if not _EVOLVE_LOCK.acquire(blocking=False):
+        yield _sse({"type": "rd_error", "message": f"已有任务「{_ACTIVE_EVOLVE_TASK}」正在运行"})
         return
 
-    _ACTIVE_EVOLVE_TASK = "每日一键复盘与进化"
+    _ACTIVE_EVOLVE_TASK = "每日复盘与进化"
     try:
+        now = datetime.now(CST)
+        if not is_session(now.date()) or now.strftime("%H:%M") < "15:10":
+            raise ValueError("每日进化仅在交易日北京时间 15:10 收盘确认后运行")
+        day = now.date().isoformat()
+        result = {"pool_id": pool_id, "date": day, "promoted": 0}
         yield _sse({"type": "daily_started", "pool_id": pool_id, "pool_label": POOLS[pool_id]["label"]})
-        yield _sse({"type": "rd_status", "message": "正在异步结算到期预测并核对历史错题..."})
+        yield _sse({"type": "rd_status", "message": "正在结算到期预测及五维权重"})
         settled = await asyncio.to_thread(settle_due_predictions)
         summary = await asyncio.to_thread(get_review_summary, limit=15)
-        yield _sse(
-            {
-                "type": "daily_settle",
-                "settled_count": settled.get("settled_count", 0),
-                "skipped_count": settled.get("skipped_count", 0),
-                "win_rate_pct": summary.get("win_rate_pct"),
-                "pending_count": summary.get("pending_count", 0),
-                "mistakes_count": len(summary.get("mistakes") or []),
-            }
-        )
+        result["settled"] = settled.get("settled_count", 0)
+        yield _sse({"type": "daily_settle", "settled_count": result["settled"],
+                    "skipped_count": settled.get("skipped_count", 0), "win_rate_pct": summary.get("win_rate_pct"),
+                    "pending_count": summary.get("pending_count", 0), "mistakes_count": len(summary.get("mistakes") or [])})
+        if settled.get("skipped_count"):
+            raise ValueError(f"复盘有 {settled['skipped_count']} 笔到期未确认，请核对日线后重试")
+        learned = await asyncio.to_thread(evolve_meta_weights, auto_prereq=False)
+        result["evolved"] = learned["evolved_count"]
+        if learned["unresolved_count"]:
+            raise ValueError(f"五维预测还有 {learned['unresolved_count']} 笔到期行情未确认，补齐后重试")
 
-        yield _sse({"type": "rd_status", "message": f"正在异步同步 {POOLS[pool_id]['label']} 收盘日线并更新 Parquet..."})
-        sync_res = await asyncio.to_thread(sync_pool_data, pool_id=pool_id, lookback_days=480, force_refresh=True)
-        yield _sse(
-            {
-                "type": "daily_sync",
-                "pool_id": pool_id,
-                "pool_label": sync_res.get("pool_label"),
-                "loaded": sync_res.get("loaded", 0),
-                "requested": sync_res.get("requested", 0),
-                "latest_date": sync_res.get("latest_date"),
-            }
-        )
-
-        yield _sse({"type": "rd_status", "message": "正在执行全闭环进化巡检（Kronos 残差校准 + 模拟盘实盘归因 + 活跃因子近40日滚动IC健康审计）..."})
-        try:
-            from .evolution_hub import audit_active_factors_rolling_ic, refresh_statistical_rules
-
-            await asyncio.to_thread(refresh_statistical_rules)
-            f_audit = await asyncio.to_thread(
-                audit_active_factors_rolling_ic,
-                pool_id=pool_id,
-                rebalance_days=rebalance_days,
-                auto_hibernate=True,
-            )
-            hib = f_audit.get("hibernated") or []
-            hib_txt = f"，自动休眠 {len(hib)} 个衰减非种子因子" if hib else ""
-            yield _sse(
-                {
-                    "type": "rd_status",
-                    "message": (
-                        f"闭环巡检完成：活跃因子近40日健康 {f_audit.get('healthy_count', 0)} / 观察 {f_audit.get('watch_count', 0)} / "
-                        f"衰减 {f_audit.get('decaying_count', 0)}{hib_txt}，已更新 Kronos 校准与实盘亏损归因。"
-                    ),
-                }
-            )
-        except Exception:
-            pass
-
-        wr = summary.get("win_rate_pct")
-        wr_text = f"{wr}%" if wr is not None else "暂无"
-        focus_note = (
-            f"今日每日自动进化：当前复盘样本胜率 {wr_text}，请重点针对近期错题本中的假突破/追高失误"
-            f"设计高胜率低回撤新因子。"
-        )
-        async for chunk in stream_rd_evolution(
-            pool_id=pool_id,
-            rounds=1,
-            llm_model=llm_model,
-            rebalance_days=rebalance_days,
-            focus_note=focus_note,
-            _nested=True,
-        ):
-            yield chunk
-
-        yield _sse({"type": "daily_done", "pool_id": pool_id})
+        yield _sse({"type": "rd_status", "message": "核验收盘情绪，生成自选股下一交易日五维预测"})
+        sentiment, _, msg = await asyncio.to_thread(ensure_fresh_sentiment)
+        if not sentiment_is_fresh(sentiment, day):
+            raise ValueError(f"情绪对账失败，暂停生成预测。{msg}")
+        batch = await asyncio.to_thread(run_meta_predict_watchlist, auto_prereq=False, required_base_date=day)
+        result.update(created=batch["created_count"], frozen=batch["skipped_count"])
+        yield _sse({"type": "rd_status", "message": f"五维结算 {result['evolved']} 笔，新增 {result['created']} 笔，保留已冻结 {result['frozen']} 笔"})
+        if batch["failed_count"]:
+            first = batch["failed"][0]
+            raise ValueError(f"五维预测 {batch['failed_count']} 笔失败，{first['symbol']} {first['error']}，重试仅补缺")
+        yield _sse({"type": "rd_status", "message": "正在同步收盘日线并检查行情完整性"})
+        loaded = await asyncio.to_thread(load_pool_frames, pool_id=pool_id, lookback_days=480, force_refresh=True)
+        frames, meta, errors = loaded
+        requested = len(get_pool_symbols(pool_id))
+        _check_pool(frames, meta, errors, day, requested)
+        yield _sse({"type": "daily_sync", "pool_id": pool_id, "loaded": len(frames),
+                    "requested": requested, "latest_date": day})
+        await asyncio.to_thread(refresh_statistical_rules)
+        audit = await asyncio.to_thread(audit_active_factors_rolling_ic, pool_id=pool_id,
+                                        rebalance_days=rebalance_days, auto_hibernate=True, loaded=(frames, meta))
+        if audit.get("error") or any(it["health"] == "error" for it in audit["items"]):
+            raise ValueError(audit.get("error") or "因子审计异常，请检查健康度详情")
+        result["hibernated"] = len(audit["hibernated"])
+        yield _sse({"type": "rd_status", "message": f"已刷新校准及模拟盘归因，审计 {audit['audited']} 个因子，休眠 {result['hibernated']} 个"})
+        key = f"{day}/{pool_id}/{rebalance_days}"
+        prior = next((f for f in await asyncio.to_thread(list_factors) if f.get("daily_key") == key), None)
+        if prior:
+            result["decision"] = "skipped"
+            yield _sse({"type": "rd_status", "message": "本交易日该池与周期已有研究记录，跳过重复生成"})
+        else:
+            async for chunk in stream_rd_evolution(
+                pool_id=pool_id, rounds=1, llm_model=llm_model if use_ai else "local",
+                rebalance_days=rebalance_days, focus_note="针对近期错题检验新假设",
+                _nested=True, _loaded=loaded, _daily_key=key, _local=not use_ai,
+            ):
+                event = json.loads(chunk.removeprefix("data: "))
+                yield chunk
+                if event["type"] == "rd_error":
+                    return
+                if event["type"] == "rd_done":
+                    result["promoted"] = event["promoted_count"]
+                    result["decision"] = event["results"][0]["decision"] if event["results"] else "exhausted"
+            if "decision" not in result:
+                raise RuntimeError("研究流程未返回验证结果")
+        yield _sse({"type": "daily_done", **result})
     except Exception as exc:
-        yield _sse({"type": "rd_error", "message": f"每日一键复盘与进化异常: {exc}"})
+        yield _sse({"type": "rd_error", "message": f"每日进化未完成，{exc}"})
     finally:
         _ACTIVE_EVOLVE_TASK = None
+        _EVOLVE_LOCK.release()
+
+
+async def run_daily_research() -> dict:
+    """Consume the same workflow as the manual SSE endpoint, without a paid LLM."""
+    result = None
+    async for chunk in stream_daily_evolve():
+        event = json.loads(chunk.removeprefix("data: "))
+        if event["type"] == "rd_error":
+            raise RuntimeError(event["message"])
+        if event["type"] == "daily_done":
+            result = event
+    if not result:
+        raise RuntimeError("每日进化未完成")
+    return result

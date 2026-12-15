@@ -396,7 +396,8 @@
             </label>
             <input id="rd-focus" class="quant-focus-input" type="text" placeholder="可选研究偏好，如：量价背离低回撤 / ETF轮动" />
             <button id="btn-rd-run" class="btn btn-amber" type="button">启动 RD-Agent 自动进化</button>
-            <button id="btn-daily-evolve" class="btn btn-primary" type="button">🌙 每日一键复盘与进化</button>
+            <label class="muted"><input id="daily-ai" type="checkbox" /> 每日进化使用 DeepSeek（消耗额度）</label>
+            <button id="btn-daily-evolve" title="交易日北京时间 15:10 后运行，默认使用本地因子模板" class="btn btn-primary" type="button">🌙 每日一键复盘与进化</button>
             <button id="btn-rd-stop" class="btn btn-secondary btn-xs hidden" type="button">⏹ 停止进化</button>
           </div>
           <span id="quant-status" class="muted">就绪：点击「同步行情池」或「量化选股与回测」</span>
@@ -1073,13 +1074,13 @@
           <div class="pane-header">
             <div>
               <h2>全系统闭环进化中枢</h2>
-              <div class="hub-topics">外挂残差校准 · 模拟盘盈亏归因 · 因子近40日IC · 策略铁律</div>
+              <div class="hub-topics">外挂残差校准 · 模拟盘盈亏归因 · 因子近40日IC · 研判建议</div>
               <div id="ev-hub-subtitle" class="muted" style="font-size:12px;margin-top:4px;">保留 Kronos 原始权重。各预测周期分别验证，未通过时使用原始预测。</div>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button id="btn-calibration-mode" class="btn btn-secondary btn-xs" type="button" disabled>校准状态加载中</button>
               <button id="btn-ev-hub-refresh" class="btn btn-secondary btn-xs" type="button">🔄 刷新全闭环诊断</button>
-              <button id="btn-ev-hub-reflexion" class="btn btn-amber btn-xs" type="button">🧠 AI 提炼策略铁律</button>
+              <button id="btn-ev-hub-reflexion" class="btn btn-amber btn-xs" type="button">🧠 AI 提炼研判建议</button>
             </div>
           </div>
 
@@ -1108,17 +1109,21 @@
 
           <div class="evolution-diagnostics">
             <div style="background:rgba(255,255,255,0.02);border:1px solid rgba(255,255,255,0.07);border-radius:12px;padding:12px;">
-              <div style="font-weight:700;margin-bottom:8px;">💸 模拟盘真实亏损归因 & 因子近40日健康度</div>
+              <div style="font-weight:700;margin-bottom:8px;">💸 模拟盘亏损归因 & 因子近40日健康度</div>
               <div id="ev-paper-attr-list" style="font-size:12px;display:flex;flex-direction:column;gap:6px;">
                 <div class="muted">加载中...</div>
               </div>
+              <details style="margin-top:10px;font-size:12px">
+                <summary style="cursor:pointer;color:#f2d594">进化记录与回退 · 最近 15 次</summary>
+                <div id="ev-versions" style="max-height:245px;overflow:auto"></div>
+              </details>
               <div id="ev-fac-health-list" style="margin-top:10px;padding-top:10px;border-top:1px solid rgba(255,255,255,0.07);font-size:12px;display:flex;flex-wrap:wrap;gap:6px;"></div>
             </div>
 
             <div style="background:rgba(255,255,255,0.02);border:1px solid rgba(255,255,255,0.07);border-radius:12px;padding:12px;">
               <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-                <div style="font-weight:700;">📜 生效策略铁律 (Reflexion · 自动注入 AI 研判)</div>
-                <span id="ev-rules-badge" class="badge-pill badge-active" style="font-size:11px;">0 条生效</span>
+                <div style="font-weight:700;">AI 研判建议 · 仅作上下文，不强制执行交易</div>
+                <span id="ev-rules-badge" class="badge-pill badge-active" style="font-size:11px;">0 条启用</span>
               </div>
               <div id="ev-rules-list" style="font-size:12px;display:flex;flex-direction:column;gap:8px;max-height:260px;overflow-y:auto;">
                 <div class="muted">加载中...</div>
@@ -1313,6 +1318,8 @@
           <label class="bento-check-pill"><input id="st-mtm" type="checkbox" checked /> 4. 模拟盘估值止损扫描</label>
           <label class="bento-check-pill"><input id="st-monitor" type="checkbox" checked /> 5. 监控规则预警与推送</label>
           <label class="bento-check-pill"><input id="st-backup" type="checkbox" checked /> 6. SQLite 自动热备份</label>
+          <label class="bento-check-pill"><input id="st-daily" type="checkbox" /> 7. 收盘研究与进化</label>
+          <span class="muted">第 7 项包含前 3 项，交易日北京时间 15:10 后运行。冻结自选股预测，在 A 股核心池验证本地因子，不调用付费大模型、不下单。</span>
         </div>
         <div class="sched-actions-row">
           <button id="btn-sched-save" class="btn btn-primary btn-xs" type="button">💾 保存定时设置</button>
@@ -1444,7 +1451,7 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=paper-exit2"></script>
+  <script src="/static/app.js?v=p2-research"></script>
   <script src="/static/nebula_ui.js?v=stable2"></script>
 </body>
 </html>
