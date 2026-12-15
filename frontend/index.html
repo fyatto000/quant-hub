@@ -153,7 +153,7 @@
       <div class="workbench-watchbar">
         <span class="strip-label">我的自选</span>
         <span id="watchlist-preload-badge" class="muted" style="font-size:11px;white-space:nowrap;"></span>
-        <button id="btn-batch-kronos-watch" class="btn btn-amber btn-xs" type="button" title="一键对全部自选运行 Kronos GPU 1/3/5 天预测并自动锁定入库">全自选1/3/5天入库</button>
+        <button id="btn-batch-kronos-watch" class="btn btn-amber btn-xs" type="button" title="一键对全部自选运行 Kronos GPU 1/2/3/5 天预测并自动锁定入库">全自选1/2/3/5天入库</button>
         <label class="bento-check-pill" style="font-size:11px;padding:3px 8px;white-space:nowrap;" title="勾选后用最新行情重新预测并覆盖今日已入库的同周期 Kronos 记录（不影响 AI 研判记录）"><input id="opt-batch-overwrite" type="checkbox" /> 覆盖今日旧Kronos</label>
         <div id="watchlist-bar" class="watchlist" tabindex="0"></div>
       </div>
@@ -176,6 +176,7 @@
               <label>预测天数
                 <select id="pred-len">
                   <option value="1">1 天 (次日)</option>
+                  <option value="2">2 天</option>
                   <option value="3">3 天</option>
                   <option value="5" selected>5 天</option>
                   <option value="10">10 天</option>
@@ -637,6 +638,7 @@
           <select id="settle-horizon-filter" title="筛选要结算的预测周期天数">
             <option value="" selected>全部到期周期</option>
             <option value="1">仅 1 天 (次日)</option>
+            <option value="2">仅 2 天</option>
             <option value="3">仅 3 天</option>
             <option value="5">仅 5 天</option>
             <option value="10">仅 10 天</option>
@@ -838,7 +840,7 @@
               <input id="p-ord-tp" type="number" step="0.01" placeholder="止盈价(可选)" />
               <input id="p-ord-rationale" type="text" placeholder="建仓理由 / 来源" />
             </div>
-            <div id="paper-risk-banner" class="risk-banner">模拟盘支持 1 股起自由下单测试（A股实盘通常为 100 股/1 手起买）；当日买入冻结，次日自动解锁可卖。</div>
+            <div id="paper-risk-banner" class="risk-banner">模拟盘支持 1 股起自由下单测试（A股实盘通常为 100 股/1 手起买）；当日买入冻结，下一交易日解锁可卖。</div>
             <div class="paper-qty-row">
               <button id="btn-paper-submit" class="btn btn-amber" type="button">提交模拟委托（风控校验）</button>
               <div class="paper-qty-pills" aria-label="快捷股数">
@@ -875,11 +877,23 @@
                 <option value="icir">ICIR 多因子合成</option>
                 <option value="lgbm">LightGBM 滚动预测</option>
               </select>
+              <select id="p-forecast-exit" aria-label="预测止盈方式">
+                <option value="adaptive" selected>预测止盈 · 动态三至五成</option>
+                <option value="half">预测止盈 · 固定五成</option>
+                <option value="alert">预测止盈 · 仅提示</option>
+                <option value="full">预测止盈 · 全部可卖</option>
+                <option value="off">关闭预测止盈</option>
+              </select>
+              <button id="btn-paper-forecast" class="btn btn-secondary btn-xs" type="button">更新持仓 1 / 2 日预测</button>
               <button id="btn-paper-auto-preview" class="btn btn-secondary btn-xs" type="button">预览量化买卖方案</button>
               <button id="btn-paper-auto-exec" class="btn btn-primary btn-xs" type="button">一键自动模拟买卖</button>
             </div>
+            <div class="muted" style="font-size:12px;line-height:1.6;margin:8px 0">
+              预测止盈按单只持仓的可卖股数计算。两个期限上涨概率均 ≤ 35%，相对现价均预计跌 ≥ 0.5%，其中至少一个跌 ≥ 2%，扣费后仍盈利才触发。仅在执行模拟调仓时卖出。
+              <details><summary style="cursor:pointer;color:var(--gold-bright)">动态减仓怎么算</summary>满足条件减三成。若按较大跌幅计算会回吐至少一半净浮盈、影响账户净值至少 0.5%，或两个期限均预计跌 ≥ 2% 且上涨概率均 ≤ 25%，则减五成。同一交易日最多触发一次。两项预测都相对现价计算，来自同一模型。以上阈值为模拟试验参数。</details>
+            </div>
             <div id="paper-auto-plan" class="auto-plan-box">
-              <div class="muted">仅当组合验证通过（A/B 级）且数据与风控校验有效时，才允许自动开仓、加仓和排名轮动。未通过时仍会按有效报价检查止损和止盈。</div>
+              <div class="muted">仅当组合验证通过（A/B 级）且数据与风控校验有效时，才允许自动开仓、加仓和排名轮动。未通过时仍会按有效报价检查止损、止盈及所选的预测止盈规则。</div>
             </div>
             <details id="paper-audit" hidden style="margin-top:10px">
               <summary style="cursor:pointer;color:var(--gold-bright)">最近 5 次模拟调仓校验</summary>
@@ -1059,10 +1073,11 @@
           <div class="pane-header">
             <div>
               <h2>全系统闭环进化中枢</h2>
-              <div class="hub-topics">外挂残差校准 · 实盘盈亏归因 · 因子近40日IC · 策略铁律</div>
-              <div id="ev-hub-subtitle" class="muted" style="font-size:12px;margin-top:4px;">不改动冻结 Kronos 权重，通过 5 条真实闭环持续驱动选股因子、自动买卖与 AI 研判共同进化。</div>
+              <div class="hub-topics">外挂残差校准 · 模拟盘盈亏归因 · 因子近40日IC · 策略铁律</div>
+              <div id="ev-hub-subtitle" class="muted" style="font-size:12px;margin-top:4px;">保留 Kronos 原始权重。各预测周期分别验证，未通过时使用原始预测。</div>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="btn-calibration-mode" class="btn btn-secondary btn-xs" type="button" disabled>校准状态加载中</button>
               <button id="btn-ev-hub-refresh" class="btn btn-secondary btn-xs" type="button">🔄 刷新全闭环诊断</button>
               <button id="btn-ev-hub-reflexion" class="btn btn-amber btn-xs" type="button">🧠 AI 提炼策略铁律</button>
             </div>
@@ -1075,12 +1090,12 @@
               <div class="muted" id="ev-cal-sub" style="font-size:11px;margin-top:3px;">等待样本</div>
             </div>
             <div class="kpi">
-              <div class="kpi-label">模拟盘实盘盈亏归因</div>
+              <div class="kpi-label">模拟盘盈亏归因</div>
               <div class="kpi-val" id="ev-paper-kpi">--</div>
               <div class="muted" id="ev-paper-sub" style="font-size:11px;margin-top:3px;">自动反哺 RD-Agent</div>
             </div>
             <div class="kpi">
-              <div class="kpi-label">Meta-Alpha 实盘/AI 联动</div>
+              <div class="kpi-label">Meta-Alpha 模拟盘/AI 联动</div>
               <div class="kpi-val" id="ev-gate-kpi">--</div>
               <div class="muted" id="ev-gate-sub" style="font-size:11px;margin-top:3px;">协同门控状态</div>
             </div>
@@ -1429,7 +1444,7 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=paper-gate1"></script>
+  <script src="/static/app.js?v=paper-exit2"></script>
   <script src="/static/nebula_ui.js?v=stable2"></script>
 </body>
 </html>

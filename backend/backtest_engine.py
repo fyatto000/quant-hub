@@ -17,7 +17,7 @@ from .factor_engine import (
     update_factor_metrics,
     verify_no_lookahead,
 )
-from .fundamentals_store import load_fundamentals_df
+from .fundamentals_store import point_in_time_fundamentals
 from .quant_universe import POOLS, load_pool_frames
 from .strategy_policy import (
     PortfolioPolicy,
@@ -198,6 +198,7 @@ def _simulate_slice_portfolio(
     take_profit_triggers = 0
     buffer_rotations = 0
     dead_money_exits = 0
+    fund_checks = fund_known = fund_exits = 0
     held_through_count = 0
     anti_chase_filtered = 0
 
@@ -268,6 +269,10 @@ def _simulate_slice_portfolio(
                 f_rank = rank_lookup.get(sym)
                 f_score = float(sorted_scores.loc[sym]) if sym in sorted_scores.index else None
 
+                flags = panel.get("fundamental_risk_at", {}).get(sig_dt, {})
+                if not is_etf_map.get(sym, False):
+                    fund_checks += 1
+                    fund_known += int(sym in flags)
                 action, _sell_frac, reason = evaluate_holding_exit(
                     pnl_pct,
                     sym in top_rank_set,
@@ -281,13 +286,15 @@ def _simulate_slice_portfolio(
                     deep_rank_cutoff=deep_rank_cutoff,
                     factor_score=f_score,
                     hold_days=h_days,
-                    has_fundamental_risk=False,
+                    has_fundamental_risk=flags.get(sym, False),
                     rank_available=f_rank is not None,
                 )
                 if action == "sell_full":
                     exited_this_bar.add(sym)
                     if "[L1硬止损]" in reason:
                         stop_loss_triggers += 1
+                    elif "[L2基本面排雷]" in reason:
+                        fund_exits += 1
                     elif "[L3移动止盈]" in reason:
                         trailing_stop_triggers += 1
                     elif "[L5滞涨清理]" in reason:
@@ -335,12 +342,16 @@ def _simulate_slice_portfolio(
 
             total_w = sum(new_weights.values())
             if total_w > 1e-8:
-                new_weights = {s: w / total_w for s, w in new_weights.items()}
+                # Keep cash after a reduction. Normalizing would silently buy the sold half back.
+                total_w = min(1.0, total_w)
                 if not prev_weights:
                     turnover = 1.0
                 else:
                     all_syms = set(prev_weights) | set(new_weights)
-                    turnover = 0.5 * sum(abs(new_weights.get(s, 0.0) - prev_weights.get(s, 0.0)) for s in all_syms)
+                    cash_delta = abs(total_w - sum(prev_weights.values()))
+                    turnover = 0.5 * (cash_delta + sum(
+                        abs(new_weights.get(s, 0.0) - prev_weights.get(s, 0.0)) for s in all_syms
+                    ))
 
                 gross_r = 0.0
                 surviving_state: dict[str, dict[str, float]] = {}
@@ -471,7 +482,10 @@ def _simulate_slice_portfolio(
     }
     if policy is not None:
         stats["policy_parity"] = {
-            "parity_version": "QuantDinger-V2.5-6Repo",
+            "parity_version": "asof-v1",
+            "fundamental_checks": fund_checks,
+            "fundamental_known": fund_known,
+            "fundamental_exits": fund_exits,
             "rebalance_mode": policy.rebalance_mode,
             "stop_loss_pct": policy.stop_loss_pct,
             "etf_stop_loss_pct": policy.etf_stop_loss_pct,
@@ -679,26 +693,6 @@ def compute_max_factor_corr(
 def _rank_normalize(mat: pd.DataFrame) -> pd.DataFrame:
     ranked = mat.rank(axis=1, pct=True)
     return ranked * 2.0 - 1.0
-
-
-def _load_industry_map(symbols: list[str]) -> dict[str, str]:
-    """Read cached symbol -> industry map from Parquet without network calls."""
-    if not symbols:
-        return {}
-    try:
-        df = load_fundamentals_df(symbols=symbols)
-        if df.empty or "industry" not in df.columns:
-            return {}
-        ind_map: dict[str, str] = {}
-        for _, row in df.iterrows():
-            sym = str(row.get("symbol") or "").strip()
-            ind = str(row.get("industry") or "").strip()
-            is_etf = bool(row.get("is_etf", False))
-            if sym and ind and not is_etf:
-                ind_map[sym] = ind
-        return ind_map
-    except Exception:
-        return {}
 
 
 def _winsorize_and_neutralize(
@@ -1102,7 +1096,9 @@ def run_multi_factor_screener(
     dates = panel["dates"]
     split_idx = int(len(dates) * 0.55)
     total_trials = max(1, len(list_factors()))
-    industry_map = _load_industry_map(panel["symbols"]) if industry_neutralize else {}
+    risk_at, industry_at = point_in_time_fundamentals(panel["symbols"], dates)
+    panel["fundamental_risk_at"] = risk_at
+    industry_map = industry_at.get(dates[-1], {}) if industry_neutralize else {}
 
     factor_mats: dict[str, pd.DataFrame] = {}
     norm_mats: dict[str, pd.DataFrame] = {}
@@ -1130,11 +1126,12 @@ def run_multi_factor_screener(
         fname = f["name"]
         title_by_name[fname] = f["title"]
         factor_mats[fname] = mat
-        norm_mats[fname] = _winsorize_and_neutralize(
-            mat,
-            industry_map=industry_map,
-            industry_neutralize=bool(industry_neutralize and industry_map),
-        )
+        normalized = _winsorize_and_neutralize(mat, industry_neutralize=False)
+        if industry_neutralize:
+            for dt, mapping in industry_at.items():
+                if dt in mat.index:
+                    normalized.loc[dt] = _winsorize_and_neutralize(mat.loc[[dt]], mapping).iloc[0]
+        norm_mats[fname] = normalized
         ic_by_factor[fname] = compute_fast_rank_ic(norm_mats[fname], panel["net_fwd"])
 
         factor_summaries.append(

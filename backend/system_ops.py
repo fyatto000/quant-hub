@@ -12,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .trading_calendar import is_session
 from .config import DATA_DIR, DB_PATH
 from .meta_alpha import evolve_meta_weights
 from .monitor_service import scan_monitor_rules
@@ -486,7 +487,7 @@ async def scheduler_loop() -> None:
             if not cfg.get("enabled"):
                 continue
             now_cst = datetime.now(CST)
-            if cfg.get("weekdays_only", True) and now_cst.weekday() >= 5:
+            if cfg.get("weekdays_only", True) and not is_session(now_cst.date()):
                 continue
             today_str = now_cst.strftime("%Y-%m-%d")
             if cfg.get("last_run_date") == today_str:

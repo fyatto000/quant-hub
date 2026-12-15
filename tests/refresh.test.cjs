@@ -114,3 +114,29 @@ test("paper audit shows interrupted runs distinctly from zero fills and previews
   assert.match(html,/预览/);
   assert.match(html,/&lt;bad&gt;/);
 });
+
+test("forecast exits remain visible when new buys are gated and preserve alert-only meaning", () => {
+  const {run} = loadPage();
+  const html = run(`renderPaperAutoPlan({pool_id:"ashare_core",dry_run:true,
+    execution_gate:{allow_buy:false,grade:"D",reasons:["组合验证未通过"]},
+    forecast_exits:[{name:"测试<持仓>",note:"净盈利 134.88",mode:"alert",triggered:true}]
+  }); $("paper-auto-plan").innerHTML`);
+  assert.match(html,/预测止盈 · 1 只满足条件/);
+  assert.match(html,/测试&lt;持仓&gt; · 仅提示 · 净盈利 134.88/);
+  assert.match(html,/暂停开仓和加仓/);
+  assert.doesNotMatch(html,/auto-plan-item sell/);
+});
+
+test("the paper page sends the adaptive exit selection and preview flag", async () => {
+  const {run,context,state} = loadPage();
+  state.paperAccountId = 4;
+  context.fetch = async (url, options) => {
+    assert.equal(url,"/api/paper/accounts/4/auto-trade");
+    const body = JSON.parse(options.body);
+    assert.equal(body.forecast_exit_mode,"adaptive");
+    assert.equal(body.dry_run,true);
+    return {ok:true, json:async()=>({audit_id:42,dry_run:true,execution_gate:{allow_buy:true,reasons:[]}})};
+  };
+  await run("runPaperAutoTrade(true)");
+  assert.match(run('$("paper-auto-plan").innerHTML'),/预览 #42/);
+});

@@ -11,6 +11,7 @@ import akshare as ak
 import httpx
 import pandas as pd
 
+from .trading_calendar import latest_session
 from .config import DATA_DIR, DB_PATH, OHLCV_CACHE_DIR
 from .market_data import (
     _EM_HEADERS,
@@ -88,16 +89,7 @@ def init_sentiment_db() -> None:
 
 
 def _recent_trade_date_str() -> str:
-    now_cst = datetime.now(CST)
-    d = now_cst.date()
-    if d.weekday() >= 5:
-        while d.weekday() >= 5:
-            d = d - timedelta(days=1)
-    elif now_cst.hour < 9 or (now_cst.hour == 9 and now_cst.minute < 30):
-        d = d - timedelta(days=1)
-        while d.weekday() >= 5:
-            d = d - timedelta(days=1)
-    return d.strftime("%Y-%m-%d")
+    return latest_session(datetime.now(CST)).isoformat()
 
 
 def _classify_sentiment_cycle(

@@ -13,11 +13,11 @@ import pandas as pd
 
 from .config import DATA_DIR, DB_PATH
 from .market_data import parse_symbol
+from .trading_calendar import future_sessions
 
 CST = timezone(timedelta(hours=8))
 
-_CALIBRATOR_META_KEY = "kronos_calibrator_v1"
-_CALIBRATOR_CACHE: dict[str, Any] | None = None
+_CALIBRATOR_META_KEY = "kronos_calibrator_v2"
 
 
 def _connect() -> sqlite3.Connection:
@@ -118,196 +118,163 @@ def _solve_ridge(X: np.ndarray, y: np.ndarray, reg_lambda: float = 10.0) -> np.n
     return np.linalg.solve(lhs, rhs)
 
 
-def fit_kronos_calibrator(min_samples: int = 20) -> dict[str, Any]:
-    """Fit a lightweight causal Ridge residual calibrator on settled Kronos predictions."""
-    global _CALIBRATOR_CACHE
-    init_evolution_db()
-    now_iso = datetime.now(CST).isoformat(timespec="seconds")
+def _settled_revision(conn: sqlite3.Connection) -> str:
+    row = conn.execute(
+        "SELECT COUNT(*), MAX(id), MAX(settled_at) FROM predictions WHERE status='settled'"
+    ).fetchone()
+    return "|".join(map(str, row))
 
-    with _connect() as conn:
-        rows = [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT id, symbol, base_date, horizon_days, direction,
-                       expected_return_pct, up_probability, actual_return_pct, hit
-                FROM predictions
-                WHERE status = 'settled'
-                  AND source_engine LIKE '%Kronos%'
-                  AND source_engine NOT LIKE '%TradingAgents%'
-                  AND expected_return_pct IS NOT NULL
-                  AND actual_return_pct IS NOT NULL
-                ORDER BY base_date ASC, id ASC
-                """
-            ).fetchall()
-        ]
-        sent_map: dict[str, float] = {}
-        try:
-            for sr in conn.execute(
-                "SELECT trade_date, sentiment_score FROM market_sentiment_daily"
-            ).fetchall():
-                if sr["trade_date"] and sr["sentiment_score"] is not None:
-                    sent_map[str(sr["trade_date"])] = float(sr["sentiment_score"])
-        except Exception:
-            pass
 
-    n = len(rows)
-    if n < min_samples:
-        state = {
-            "updated_at": now_iso,
-            "active": False,
-            "status": "collecting",
-            "samples": n,
-            "min_samples": min_samples,
-            "note": f"已收集 {n}/{min_samples} 条 Kronos 结算样本，满 {min_samples} 条后自动激活外挂校准器",
-        }
-        _write_meta(_CALIBRATOR_META_KEY, state)
-        _CALIBRATOR_CACHE = state
-        return state
+def _split_calibration(rows: list[dict]) -> tuple[list, list, list]:
+    dates = sorted({r["base_date"] for r in rows})
+    tune_day, test_day = dates[int(len(dates) * .6)], dates[int(len(dates) * .8)]
+    train = [r for r in rows if r["base_date"] < tune_day and r["known_day"] < tune_day]
+    tune = [r for r in rows if tune_day <= r["base_date"] < test_day and r["known_day"] < test_day]
+    test = [r for r in rows if r["base_date"] >= test_day]
+    return train, tune, test
 
-    X_list: list[np.ndarray] = []
-    y_ret: list[float] = []
-    y_up: list[float] = []
-    raw_preds: list[float] = []
-    raw_probs: list[float] = []
-    horizons: list[int] = []
 
-    for r in rows:
-        exp_r = float(r["expected_return_pct"])
-        up_p = float(r["up_probability"]) if r["up_probability"] is not None else (0.6 if exp_r >= 0 else 0.4)
-        h = int(r["horizon_days"] or 1)
-        act_r = max(-30.0, min(30.0, float(r["actual_return_pct"])))
-        sent = sent_map.get(str(r["base_date"] or ""))
-        X_list.append(
-            _extract_calibrator_features(
-                expected_return_pct=exp_r,
-                up_probability=up_p,
-                horizon_days=h,
-                symbol=str(r["symbol"]),
-                sentiment_score=sent,
-            )
-        )
-        y_ret.append(act_r)
-        y_up.append(1.0 if act_r > 0.0 else 0.0)
-        raw_preds.append(exp_r)
-        raw_probs.append(up_p)
-        horizons.append(h)
+def _fit_horizon(rows: list[dict], minimum: int) -> dict:
+    n_dates = len({r["base_date"] for r in rows})
+    result = dict(samples=len(rows), dates=n_dates, active=False, status="collecting",
+                  sentiment_missing=sum(r.get("sentiment_at_lock") is None for r in rows))
+    if len(rows) < minimum or n_dates < 20:
+        return result
+    train, tune, test = _split_calibration(rows)
+    counts = [len({r["base_date"] for r in part}) for part in (train, tune, test)]
+    result.update(train_samples=len(train), tune_samples=len(tune), oos_samples=len(test),
+                  purged=len(rows)-len(train)-len(tune)-len(test), date_counts=counts)
+    if any(n < need for n, need in zip(counts, (10, 3, 4))):
+        return result
 
-    X = np.vstack(X_list)
-    y_r = np.asarray(y_ret, dtype=np.float64)
-    y_u = np.asarray(y_up, dtype=np.float64)
-    raw_arr = np.asarray(raw_preds, dtype=np.float64)
-    raw_p_arr = np.asarray(raw_probs, dtype=np.float64)
+    def arrays(part):
+        x = np.vstack([_extract_calibrator_features(
+            expected_return_pct=r["expected_return_pct"], up_probability=r["up_probability"],
+            horizon_days=r["horizon_days"], symbol=r["symbol"], sentiment_score=r.get("sentiment_at_lock"),
+        ) for r in part])
+        return (x, *(np.array([r[key] for r in part], dtype=float)
+                     for key in ("actual_return_pct", "expected_return_pct", "up_probability")))
 
-    # Strict chronological train/holdout split (70% / 30%) for anti-overfit verification
-    split = max(12, int(n * 0.70))
-    if n - split < 6:
-        split = max(10, n - 6)
-    X_tr, y_tr = X[:split], y_r[:split]
-    X_te, y_te = X[split:], y_r[split:]
-    raw_te = raw_arr[split:]
+    x, y, _, _ = arrays(train)
+    vx, vy, _, _ = arrays(tune)
+    def predict(matrix, weights):
+        return np.clip(matrix @ weights, -15, 15)
 
-    # Choose optimal Ridge lambda on chronological OOS split
-    best_lam = 15.0
-    best_oos_mae = float("inf")
-    for lam in (5.0, 15.0, 40.0, 100.0):
-        w_try = _solve_ridge(X_tr, y_tr, reg_lambda=lam)
-        pred_te = np.clip(X_te @ w_try, -15.0, 15.0)
-        mae_try = float(np.mean(np.abs(pred_te - y_te)))
-        if mae_try < best_oos_mae:
-            best_oos_mae = mae_try
-            best_lam = lam
+    def loss(reg):
+        fitted = _solve_ridge(x, y, reg)
+        return np.mean(np.abs(predict(vx, fitted) - vy))
 
-    w_tr = _solve_ridge(X_tr, y_tr, reg_lambda=best_lam)
-    pred_te = np.clip(X_te @ w_tr, -15.0, 15.0)
+    lam = min((5., 15., 40., 100.), key=loss)
+    # Freeze both models before inspecting either test window.
+    x, y, _, prob = arrays(train + tune)
+    weights = _solve_ridge(x, y, lam)
+    px = np.column_stack([np.ones(len(x)), prob - .5, predict(x, weights) / 5])
+    prob_weights = _solve_ridge(px, (y > 0).astype(float), max(12., lam))
+    tx, actual, raw, raw_prob = arrays(test)
+    pred = predict(tx, weights)
+    prob_x = np.column_stack([np.ones(len(tx)), raw_prob - .5, pred / 5])
+    pred_prob = np.clip(prob_x @ prob_weights, .08, .92)
+    def direction_hits(r, p, threshold, probability):
+        return np.where((r >= threshold) & (p >= probability), actual > 0,
+                        np.where((r <= -threshold) & (p <= 1-probability+1e-12), actual < 0, abs(actual) <= 1))
+    dates = sorted({r["base_date"] for r in test})
+    cut = dates[len(dates)//2]
+    earlier = np.array([r["base_date"] < cut for r in test])
+    windows = []
+    for mask in (earlier, ~earlier):
+        before = float(np.mean(abs(raw[mask]-actual[mask])))
+        after = float(np.mean(abs(pred[mask]-actual[mask])))
+        raw_brier = np.mean((raw_prob[mask] - (actual[mask] > 0)) ** 2)
+        cal_brier = np.mean((pred_prob[mask] - (actual[mask] > 0)) ** 2)
+        windows.append(dict(samples=int(mask.sum()), raw_mae=before, cal_mae=after,
+                            raw_brier=float(raw_brier), cal_brier=float(cal_brier),
+                            passed=bool(after < before and cal_brier <= raw_brier)))
+    raw_acc = float(direction_hits(raw, raw_prob, 0., .55).mean()*100)
+    cal_acc = float(direction_hits(pred, pred_prob, .45, .54).mean()*100)
+    active = all(w["passed"] for w in windows) and cal_acc >= raw_acc
+    result.update(active=active, status="active" if active else "observing", reg_lambda=lam,
+                  test_start=dates[0], test_end=dates[-1], windows=windows,
+                  weights_ret=weights.tolist(), weights_prob=prob_weights.tolist(),
+                  raw_mae=float(abs(raw-actual).mean()), cal_mae=float(abs(pred-actual).mean()),
+                  oos_dir_acc_before=raw_acc, oos_dir_acc_after=cal_acc,
+                  mean_bias_pct=float((raw-actual).mean()))
+    return result
 
-    oos_mae_before = round(float(np.mean(np.abs(raw_te - y_te))), 3)
-    oos_mae_after = round(float(np.mean(np.abs(pred_te - y_te))), 3)
 
-    def _dir_acc(preds: np.ndarray, actuals: np.ndarray) -> float:
-        hits = 0
-        for p_v, a_v in zip(preds, actuals):
-            if p_v > 0.35:
-                hits += 1 if a_v > 0 else 0
-            elif p_v < -0.35:
-                hits += 1 if a_v < 0 else 0
-            else:
-                hits += 1 if abs(a_v) <= 1.0 else 0
-        return round(hits / max(1, len(actuals)) * 100.0, 1)
-
-    oos_dir_before = _dir_acc(raw_te, y_te)
-    oos_dir_after = _dir_acc(pred_te, y_te)
-
-    # Fit final weights on full settled sample using the validated lambda
-    w_full = _solve_ridge(X, y_r, reg_lambda=best_lam)
-
-    # Fit simple linear-clamped probability calibrator on [1, up_p - 0.5, calibrated_ret]
-    full_cal_ret = np.clip(X @ w_full, -15.0, 15.0)
-    P_X = np.column_stack([np.ones(n), raw_p_arr - 0.5, full_cal_ret / 5.0])
-    w_prob = _solve_ridge(P_X, y_u, reg_lambda=max(12.0, best_lam))
-
-    # Per-horizon diagnostic stats
-    horizon_stats: dict[str, dict[str, Any]] = {}
-    for h_val in sorted(set(horizons)):
-        idx = [i for i, hv in enumerate(horizons) if hv == h_val]
-        if not idx:
-            continue
-        r_sub = raw_arr[idx]
-        a_sub = y_r[idx]
-        c_sub = full_cal_ret[idx]
-        horizon_stats[str(h_val)] = {
-            "samples": len(idx),
-            "raw_mean_pred": round(float(np.mean(r_sub)), 2),
-            "actual_mean": round(float(np.mean(a_sub)), 2),
-            "mean_bias_pct": round(float(np.mean(r_sub - a_sub)), 2),
-            "raw_mae": round(float(np.mean(np.abs(r_sub - a_sub))), 2),
-            "cal_mae": round(float(np.mean(np.abs(c_sub - a_sub))), 2),
-        }
-
-    mean_bias_all = round(float(np.mean(raw_arr - y_r)), 2)
-    mae_improved = oos_mae_after <= oos_mae_before * 1.02
-    active = bool(mae_improved and n >= min_samples)
-
-    note = (
-        f"样本外 MAE 从 {oos_mae_before:.2f}% 降至 {oos_mae_after:.2f}%（方向胜率 {oos_dir_before:.1f}%→{oos_dir_after:.1f}%），"
-        f"历史系统偏差 {mean_bias_all:+.2f}%（正值表示 Kronos 偏乐观）"
-        if active
-        else f"样本外未优于原始输出 ({oos_mae_before:.2f}% vs {oos_mae_after:.2f}%)，暂保持观察态不强行覆盖"
-    )
-
-    state = {
-        "updated_at": now_iso,
-        "active": active,
-        "status": "active" if active else "observing",
-        "samples": n,
-        "train_samples": split,
-        "oos_samples": n - split,
-        "reg_lambda": best_lam,
-        "weights_ret": [round(float(v), 6) for v in w_full.tolist()],
-        "weights_prob": [round(float(v), 6) for v in w_prob.tolist()],
-        "feature_names": ["intercept", "raw_ret", "up_prob_centered", "horizon_scaled", "is_etf", "is_index", "sentiment_z"],
-        "oos_mae_before": oos_mae_before,
-        "oos_mae_after": oos_mae_after,
-        "mae_reduction_pct": round((oos_mae_before - oos_mae_after) / max(0.01, oos_mae_before) * 100.0, 1),
-        "oos_dir_acc_before": oos_dir_before,
-        "oos_dir_acc_after": oos_dir_after,
-        "mean_bias_pct": mean_bias_all,
-        "horizon_stats": horizon_stats,
-        "note": note,
-    }
-    _write_meta(_CALIBRATOR_META_KEY, state)
-    _CALIBRATOR_CACHE = state
+def _calibration_view(state: dict) -> dict:
+    selection = _read_meta("kronos_calibration_selection") or {}
+    if selection.get("mode") == "raw":
+        return {**state, "active": False, "status": "paused", "note": "已手动回退原始预测，暂停应用校准"}
     return state
 
 
+def set_calibration_enabled(enabled: bool) -> dict:
+    _write_meta("kronos_calibration_selection", {"mode": "auto" if enabled else "raw"})
+    return get_kronos_calibrator()
+
+
+def fit_kronos_calibrator(min_samples: int = 20) -> dict[str, Any]:
+    """Each horizon needs its own disjoint training, tuning and forward-test dates."""
+    init_evolution_db()
+    now = datetime.now(CST)
+    with _connect() as conn:
+        revision = _settled_revision(conn)
+        rows = [dict(r) for r in conn.execute(
+            """SELECT * FROM predictions WHERE status='settled' AND source_engine='Kronos-GPU'
+               ORDER BY base_date, id""")]
+    grouped = {}
+    for row in rows:
+        try:
+            created = datetime.fromisoformat(row["created_at"]).astimezone(CST)
+            settled = datetime.fromisoformat(row["settled_at"]).astimezone(CST)
+            base, actual = row["base_date"], row["actual_date"]
+            horizon = int(row["horizon_days"])
+            if not (1 <= horizon <= 20 and base == created.date().isoformat() < row["target_date"]
+                    <= actual <= settled.date().isoformat() and created < settled <= now):
+                continue
+            if not (0 <= row["up_probability"] <= 1 and math.isfinite(row["expected_return_pct"])
+                    and math.isfinite(row["actual_return_pct"])):
+                continue
+            parse_symbol(row["symbol"])
+        except (ValueError, TypeError, AttributeError):
+            continue
+        row["known_day"] = settled.date().isoformat()
+        grouped.setdefault(str(horizon), []).append(row)
+    stats = {h: _fit_horizon(group, min_samples) for h, group in grouped.items()}
+    samples = sum(v["samples"] for v in stats.values())
+    days = len({r["base_date"] for g in grouped.values() for r in g})
+    active = [h for h, v in stats.items() if v["active"]]
+    tested = [v for v in stats.values() if v.get("windows")]
+    state = dict(version="v2", revision=revision, updated_at=now.isoformat(timespec="seconds"),
+                 samples=samples, excluded=len(rows)-samples, dates=days, min_samples=min_samples,
+                 horizon_stats=stats, active=bool(active), active_horizons=active,
+                 sentiment_missing=sum(v["sentiment_missing"] for v in stats.values()),
+                 status="active" if active else "observing" if tested else "collecting",
+                 note=f"{days} 个预测日 · 各周期至少 20 日，隔离跨期标签后还需足够训练、调参和测试日期")
+    if tested:
+        if active:
+            tested = [stats[h] for h in active]
+        n = sum(v["oos_samples"] for v in tested)
+        def mean(key):
+            return sum(v[key]*v["oos_samples"] for v in tested)/n
+        before, after = mean("raw_mae"), mean("cal_mae")
+        state.update(oos_samples=n, oos_mae_before=round(before, 3), oos_mae_after=round(after, 3),
+                     oos_dir_acc_before=round(mean("oos_dir_acc_before"), 1),
+                     oos_dir_acc_after=round(mean("oos_dir_acc_after"), 1),
+                     mean_bias_pct=round(mean("mean_bias_pct"), 3),
+                     mae_reduction_pct=round(100*(before-after)/max(before, .000001), 1),
+                     note=("通过的预测周期（交易日） " + "、".join(active)) if active
+                     else "两个测试窗口未同时通过误差、概率及方向校验，保留原始预测")
+    _write_meta(_CALIBRATOR_META_KEY, state)
+    return _calibration_view(state)
+
+
 def get_kronos_calibrator() -> dict[str, Any]:
-    global _CALIBRATOR_CACHE
-    if _CALIBRATOR_CACHE is not None:
-        return _CALIBRATOR_CACHE
     cached = _read_meta(_CALIBRATOR_META_KEY)
     if cached:
-        _CALIBRATOR_CACHE = cached
-        return cached
+        with _connect() as conn:
+            if cached.get("revision") == _settled_revision(conn):
+                return _calibration_view(cached)
     return fit_kronos_calibrator()
 
 
@@ -317,26 +284,29 @@ def calibrate_kronos_prediction(
     horizon_days: int,
     raw_expected_return_pct: float,
     raw_up_probability: float,
+    base_date: str | None = None,
     sentiment_score: float | None = None,
 ) -> dict[str, Any]:
     """Apply the fitted online residual calibrator to a raw Kronos prediction."""
-    model = get_kronos_calibrator()
-    if sentiment_score is None:
-        try:
-            from .sentiment_service import get_latest_sentiment
-
-            ls = get_latest_sentiment(limit=1)
-            latest = ls.get("latest") or {}
-            if latest.get("sentiment_score") is not None:
-                sentiment_score = float(latest["sentiment_score"])
-        except Exception:
-            sentiment_score = None
-
+    state = get_kronos_calibrator()
+    model = (state.get("horizon_stats") or {}).get(str(horizon_days), {})
+    if sentiment_score is None and base_date:
+        from .review_db import known_sentiment
+        with _connect() as conn:
+            sentiment_score = known_sentiment(conn, base_date, datetime.now(CST))
+    if not state.get("active") or not model.get("active"):
+        model = {**model, "active": False,
+                 "note": state["note"] if not state.get("active") else f"{horizon_days} 日校准未通过，保留原始预测"}
+    else:
+        before, after = model["raw_mae"], model["cal_mae"]
+        model = {**model, "oos_mae_before": round(before, 3), "oos_mae_after": round(after, 3),
+                 "mae_reduction_pct": round((before-after)*100/max(before, 1e-9), 1)}
     if not model.get("active") or not model.get("weights_ret"):
         return {
             "active": False,
             "samples": int(model.get("samples") or 0),
             "raw_expected_return_pct": round(float(raw_expected_return_pct), 2),
+            "sentiment_missing": sentiment_score is None,
             "calibrated_expected_return_pct": round(float(raw_expected_return_pct), 2),
             "raw_up_probability": round(float(raw_up_probability), 4),
             "calibrated_up_probability": round(float(raw_up_probability), 4),
@@ -370,6 +340,7 @@ def calibrate_kronos_prediction(
         "active": True,
         "samples": int(model.get("samples") or 0),
         "raw_expected_return_pct": round(float(raw_expected_return_pct), 2),
+        "sentiment_missing": sentiment_score is None,
         "calibrated_expected_return_pct": round(cal_ret, 2),
         "raw_up_probability": round(float(raw_up_probability), 4),
         "calibrated_up_probability": round(cal_prob, 4),
@@ -389,7 +360,7 @@ def calibrate_kronos_prediction(
 
 def _parse_exit_layer(rationale: str | None) -> str:
     txt = str(rationale or "")
-    for tag in ("L1硬止损", "L2基本面排雷", "L3移动止盈", "L4目标止盈", "L5积极轮动", "L5深缓冲轮动", "L5滞涨清理", "L5缓冲走弱"):
+    for tag in ("预测止盈", "L1硬止损", "L2基本面排雷", "L3移动止盈", "L4目标止盈", "L5积极轮动", "L5深缓冲轮动", "L5滞涨清理", "L5缓冲走弱"):
         if tag in txt:
             return tag
     if "止损" in txt:
@@ -430,11 +401,13 @@ def _post_exit_follow_through(symbol: str, sell_date: str, sell_price: float) ->
         if df is None or df.empty:
             return None, "待验证"
         dts = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
-        after = df[dts > sell_date]
-        if after.empty:
-            return None, "刚卖出待观察"
-        ref_idx = min(4, len(after) - 1)
-        ref_close = float(after.iloc[ref_idx]["close"])
+        target = future_sessions(sell_date, 5)[-1].date()
+        now = datetime.now(CST)
+        mature = target < now.date() or (target == now.date() and now.strftime("%H:%M") >= "15:10")
+        observed = df[dts == target.isoformat()]
+        if not mature or observed.empty:
+            return None, "未满 5 个交易日或缺少目标日收盘价"
+        ref_close = float(observed.iloc[-1]["close"])
         chg = round((ref_close / sell_price - 1.0) * 100.0, 2)
         if chg <= -1.5:
             return chg, "有效躲跌"
@@ -489,7 +462,7 @@ def analyze_paper_trade_attribution(account_id: int | None = None) -> dict[str, 
             "worst_losses": [],
             "exit_layer_stats": [],
             "stress_dates": [],
-            "suggestions": ["尚无已成交模拟盘卖出记录，产生实盘清仓后将自动生成盈亏归因与参数进化建议。"],
+            "suggestions": ["尚无已成交模拟盘卖出记录，产生模拟清仓后将自动生成盈亏归因与参数进化建议。"],
         }
 
     # Replay weighted-average cost per symbol to extract every realized sell event
@@ -631,7 +604,7 @@ def analyze_paper_trade_attribution(account_id: int | None = None) -> dict[str, 
     if worst_losses:
         top_l = worst_losses[0]
         suggestions.append(
-            f"最大单票实盘亏损为 {top_l['name']}({top_l['symbol']}) {top_l['realized_pnl']:+.0f}元 ({top_l['realized_pnl_pct']:+.2f}%)，已自动注入 RD-Agent 下一轮避坑研发提示。"
+            f"最大单票模拟盘亏损为 {top_l['name']}({top_l['symbol']}) {top_l['realized_pnl']:+.0f}元 ({top_l['realized_pnl_pct']:+.2f}%)，已自动注入 RD-Agent 下一轮避坑研发提示。"
         )
     if early_rate is not None and early_rate >= 45.0 and verified_total >= 3:
         suggestions.append(
@@ -801,7 +774,7 @@ def audit_active_factors_rolling_ic(
 
     panel = _build_panel(frames, meta, rebalance_days=rebalance_days)
     fwd = panel["gross_fwd"]
-    recent_dates = fwd.index[-45:-rebalance_days] if len(fwd.index) > 50 else fwd.index[:-rebalance_days]
+    recent_dates = fwd.index[fwd.notna().sum(axis=1) >= 6][::-1]
 
     items: list[dict[str, Any]] = []
     hibernated: list[dict[str, Any]] = []
@@ -820,6 +793,8 @@ def audit_active_factors_rolling_ic(
                     c = float(x[valid].rank().corr(y[valid].rank()))
                     if math.isfinite(c):
                         ics.append(c)
+                        if len(ics) == 40:
+                            break
             recent_ic = round(float(np.mean(ics)), 4) if ics else None
             recent_pos_rate = round(sum(1 for v in ics if v > 0) / len(ics) * 100.0, 1) if ics else None
             is_seed = f["name"] in seed_names
@@ -960,19 +935,21 @@ def toggle_evolution_rule(rule_id: int, active: bool) -> dict[str, Any]:
     return out
 
 
-def refresh_statistical_rules() -> list[dict[str, Any]]:
+def refresh_statistical_rules(cal: dict | None = None) -> list[dict[str, Any]]:
     """Deterministically distill verifiable IF-THEN rules from real DB stats (0 LLM cost, <50ms)."""
-    cal = fit_kronos_calibrator()
+    cal = cal or fit_kronos_calibrator()
     attr = analyze_paper_trade_attribution()
     gate = get_meta_alpha_trade_gate()
     created: list[dict[str, Any]] = []
 
     # Rule 1: Kronos systematic bias rule (overall or strongest horizon bias)
-    if cal.get("samples", 0) >= 20 and cal.get("mean_bias_pct") is not None:
+    if cal.get("active") and cal.get("mean_bias_pct") is not None:
         bias = float(cal["mean_bias_pct"])
         h_stats = cal.get("horizon_stats") or {}
         worst_h, worst_h_bias = None, 0.0
         for hk, hv in h_stats.items():
+            if not hv["active"]:
+                continue
             hb = float(hv.get("mean_bias_pct") or 0.0)
             if int(hv.get("samples") or 0) >= 10 and abs(hb) > abs(worst_h_bias):
                 worst_h, worst_h_bias = hk, hb
@@ -987,7 +964,7 @@ def refresh_statistical_rules() -> list[dict[str, Any]]:
                     source="auto_stats",
                     category="kronos_bias",
                     condition_text=f"Kronos-GPU 预测（{cal['samples']}笔 · {scope_txt}）",
-                    rule_text=f"Kronos 在该周期呈现{side_txt}（{ref_b:+.2f}%），外挂残差校准已将样本外 MAE 从 {cal.get('oos_mae_before')}% 降至 {cal.get('oos_mae_after')}%（-{cal.get('mae_reduction_pct')}%），研判应优先采用校准值，{act_txt}。",
+                    rule_text=f"Kronos 在该周期呈现{side_txt}（{ref_b:+.2f}%），仅在有独立验证且已启用校准的周期参考校准值，{act_txt}。",
                     evidence={"samples": cal["samples"], "mean_bias_pct": bias, "horizon_bias": {worst_h: worst_h_bias} if worst_h else {}, "oos_mae_after": cal.get("oos_mae_after")},
                     confidence=min(0.92, 0.65 + cal["samples"] / 500.0),
                 )
@@ -1028,7 +1005,7 @@ def refresh_statistical_rules() -> list[dict[str, Any]]:
                 rule_key="auto_paper_real_loss_lesson",
                 source="auto_stats",
                 category="paper_loss",
-                condition_text=f"模拟盘实盘已清仓 {attr.get('closed_count', 0)} 只（总实盈亏 {attr.get('realized_pnl_total', 0):+.0f}元）",
+                condition_text=f"模拟盘已清仓 {attr.get('closed_count', 0)} 只（总实盈亏 {attr.get('realized_pnl_total', 0):+.0f}元）",
                 rule_text=f"近期真金白银主要回撤来自 {top_names}；对该类高弹性板块在退潮分歧期必须严控单票仓位、跌破 L1/L3 纪律坚决离场，禁止逆势摊平。",
                 evidence={"worst_losses": worst[:3], "dodge_rate": attr.get("dodge_crash_rate_pct")},
                 confidence=0.82,
@@ -1060,7 +1037,7 @@ async def run_llm_reflexion(llm_model: str = "deepseek-flash") -> dict[str, Any]
     ]
 
     prompt = (
-        "你是A股量化风控与投研反思官（Reflexion）。请根据以下真实预测错题、模拟盘实盘亏损归因、Kronos校准统计与Meta-Alpha权重，"
+        "你是A股量化风控与投研反思官（Reflexion）。请根据以下真实预测错题、模拟盘亏损归因、Kronos校准统计与Meta-Alpha权重，"
         "提炼 3 条高度可执行、不空洞、不重复的 IF-THEN 投研与交易铁律。\n\n"
         f"【Kronos 外挂校准】样本={cal.get('samples')}，历史平均偏差={cal.get('mean_bias_pct')}%，OOS MAE {cal.get('oos_mae_before')}%->{cal.get('oos_mae_after')}%\n"
         f"【Meta-Alpha 5维】累计胜率={gate.get('cumulative_hit_rate')}%，权重={json.dumps(gate.get('weights') or {}, ensure_ascii=False)}\n"
@@ -1124,10 +1101,7 @@ def build_trading_agent_evolution_brief(symbol: str | None = None) -> str:
     try:
         gate = get_meta_alpha_trade_gate(symbols=[symbol] if symbol else None)
         cal = get_kronos_calibrator()
-        rules = list_evolution_rules(active_only=True)[:4]
-        if not rules:
-            refresh_statistical_rules()
-            rules = list_evolution_rules(active_only=True)[:4]
+        rules = [r for r in list_evolution_rules(active_only=True) if r["rule_key"] != "auto_kronos_systematic_bias" or cal.get("active")][:4]
 
         lines: list[str] = ["[系统自进化实时记忆（请在研判时参考）]"]
         if gate.get("weights"):
@@ -1166,7 +1140,7 @@ def build_rd_agent_paper_feedback_text() -> str:
         for w in (attr.get("worst_losses") or [])[:4]:
             post_txt = f"，卖后5日 {w['post_exit_5d_pct']:+.1f}%({w['verdict']})" if w.get("post_exit_5d_pct") is not None else ""
             lines.append(
-                f"- 实盘亏损 {w['name']}({w['symbol']}): 实亏 {w['realized_pnl']:+.0f}元 ({w['realized_pnl_pct']:+.2f}%)，触发 {w['exit_layer']}{post_txt}"
+                f"- 模拟盘亏损 {w['name']}({w['symbol']}): 实亏 {w['realized_pnl']:+.0f}元 ({w['realized_pnl_pct']:+.2f}%)，触发 {w['exit_layer']}{post_txt}"
             )
         if attr.get("stress_dates"):
             sd = "、".join(f"{d['date']}({d['daily_return_pct']:+.2f}%)" for d in attr["stress_dates"][:3])
@@ -1181,15 +1155,16 @@ def get_evolution_hub_overview(refresh: bool = False) -> dict[str, Any]:
     init_evolution_db()
     if refresh:
         cal = fit_kronos_calibrator()
-        refresh_statistical_rules()
+        refresh_statistical_rules(cal)
     else:
         cal = get_kronos_calibrator()
-        if not list_evolution_rules():
-            refresh_statistical_rules()
+
 
     attr = analyze_paper_trade_attribution()
     gate = get_meta_alpha_trade_gate()
     rules = list_evolution_rules()
+    if not cal.get("active"):
+        rules = [r for r in rules if r["rule_key"] != "auto_kronos_systematic_bias"]
     factor_audit = None
     try:
         factor_audit = audit_active_factors_rolling_ic(pool_id="ashare_core", auto_hibernate=False)

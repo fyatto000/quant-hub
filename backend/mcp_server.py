@@ -21,8 +21,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "horizons": {
                     "type": "array",
                     "items": {"type": "integer", "minimum": 1, "maximum": 20},
-                    "default": [1, 3, 5],
-                    "description": "预测交易日周期列表，默认 [1, 3, 5]",
+                    "default": [1, 2, 3, 5],
+                    "description": "预测交易日周期列表，默认 [1, 2, 3, 5]",
                 },
                 "auto_lock": {
                     "type": "boolean",

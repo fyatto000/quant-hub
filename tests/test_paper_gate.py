@@ -244,3 +244,77 @@ class PaperGateTests(unittest.TestCase):
         self.assert_locked(result)
         self.assertIn("基本面", result["freshness_warning"])
         self.assertEqual(result["executed_orders"], [])
+
+    def paired_forecast(self, price, changes=(-1, -2), probs=(.30, .30)):
+        from backend import review_db
+        with patch.object(review_db, "_connect", return_value=self.db), patch.object(
+                review_db, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromisoformat(STAMP)
+            for h, (change, prob) in enumerate(zip(changes, probs), 1):
+                review_db.record_prediction(dict(
+                    symbol=SYM, name="测试", base_date=DAY, base_close=price,
+                    horizon_days=h, direction="bearish", expected_return_pct=change,
+                    up_probability=prob, source_engine="Kronos-GPU", rationale="paired", overwrite=True,
+                ), batch_key="test-pair")
+
+    def test_forecast_reduces_at_peak_and_blocks_repeat(self):
+        self.hold(10.30)
+        self.paired_forecast(10.30)
+        preview = self.rebalance(True)
+        self.assertEqual(preview["sell_plan"][0]["qty"], 500)
+        self.assertEqual(preview["buy_plan"], [])
+        self.assertFalse(preview["executed_orders"])
+        res = self.rebalance()
+        self.assertEqual([o["qty"] for o in res["executed_orders"]], [500])
+        order = res["executed_orders"][0]
+        self.assertIn("预测止盈", order["rationale"])
+        self.assertAlmostEqual(res["forecast_exits"][0]["net_profit"], order["net_amount"] - 500*10.01, 2)
+        self.assertFalse(self.rebalance()["executed_orders"])
+        with self.assertRaisesRegex(ValueError, "重复减仓"):
+            paper.place_paper_order(1, SYM, "sell", 200, price=10.30, source="auto_quant", rationale="[预测止盈]")
+
+    def test_adaptive_trim_and_manual_choices(self):
+        self.hold(11)
+        self.paired_forecast(11)
+        for mode, qty in (("adaptive", 300), ("half", 500), ("full", 1000), ("alert", 0), ("off", 0)):
+            res = paper.run_auto_quant_rebalance(1, pool_id="ashare_core", forecast_exit_mode=mode)
+            self.assertEqual(sum(o["qty"] for o in res["sell_plan"]), qty)
+        self.paired_forecast(11, (-2, -2.5), (.2, .25))
+        self.assertEqual(self.rebalance(True)["sell_plan"][0]["qty"], 500)
+
+    def test_bad_or_stale_forecast_skipped(self):
+        self.hold(10.30)
+        for change, prob in [((-1, -1.99), (.2, .2)), ((.1, -2.1), (.2, .2)), ((-1, -2), (.2, .4))]:
+            self.paired_forecast(10.30, change, prob)
+            self.assertFalse(self.rebalance(True)["sell_plan"])
+        for field, value in (("batch_key", "mixed"), ("created_at", DAY+"T12:00:00+08:00"),
+                             ("target_date", "2026-12-31"), ("base_close", 11), ("up_probability", None)):
+            self.paired_forecast(10.30)
+            self.db.execute(f"UPDATE predictions SET {field}=? WHERE horizon_days=1", (value,))
+            self.db.commit()
+            self.assertFalse(self.rebalance(True)["sell_plan"], field)
+
+    def test_no_forecast_sales_on_frozen_or_negative_net(self):
+        self.hold(10.02)
+        self.paired_forecast(10.02)
+        self.assertFalse(self.rebalance(True)["sell_plan"])
+        self.hold(10.30, locked=True)
+        self.paired_forecast(10.30)
+        # Only the original 1000 are sellable.
+        self.assertEqual(self.rebalance(True)["sell_plan"][0]["qty"], 500)
+        self.db.execute("UPDATE paper_positions SET available_qty=0,locked_today_qty=total_qty")
+        self.db.commit()
+        self.assertFalse(self.rebalance(True)["sell_plan"])
+
+    def test_forecast_reduction_independent_of_entry_gate_never_weakens_stop(self):
+        self.hold(10.30)
+        self.paired_forecast(10.30)
+        self.validation.update(grade="D", passed=False)
+        res = self.rebalance(True)
+        self.assert_locked(res)
+        self.assertEqual(res["sell_plan"][0]["qty"], 500)
+        self.db.execute("UPDATE paper_positions SET stop_loss_price=10.4")
+        self.db.commit()
+        res = self.rebalance()
+        self.assertEqual([o["qty"] for o in res["executed_orders"]], [1000])
+        self.assertIn("L1", res["sell_plan"][0]["reason"])

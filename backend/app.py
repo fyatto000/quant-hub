@@ -449,7 +449,7 @@ def kronos_forecast(req: ForecastRequest):
 
 
 class BatchWatchlistForecastRequest(BaseModel):
-    horizons: list[int] = Field(default_factory=lambda: [1, 3, 5])
+    horizons: list[int] = Field(default_factory=lambda: [1, 2, 3, 5])
     auto_lock: bool = True
     overwrite: bool = False
     sample_count: int = Field(12, ge=3, le=20)
@@ -829,6 +829,7 @@ class PaperRiskUpdateRequest(BaseModel):
 
 
 class PaperAutoTradeRequest(BaseModel):
+    forecast_exit_mode: Literal["adaptive", "off", "alert", "half", "full"] = "adaptive"
     pool_id: Literal["etf_core", "ashare_core", "mixed_all", "ashare_broad", "all_local"] = "mixed_all"
     top_n: int = Field(4, ge=1, le=8)
     dry_run: bool = True
@@ -924,6 +925,7 @@ def paper_auto_trade(account_id: int, req: PaperAutoTradeRequest | None = None):
             rebalance_mode=payload.rebalance_mode,
             model_type=payload.model_type,
             industry_neutralize=payload.industry_neutralize,
+            forecast_exit_mode=payload.forecast_exit_mode,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1219,6 +1221,13 @@ def evolution_hub_overview(refresh: bool = False):
     from .evolution_hub import get_evolution_hub_overview
 
     return get_evolution_hub_overview(refresh=refresh)
+
+
+@app.post("/api/evolution/calibration")
+def evolution_calibration(req: EvolutionRuleToggleRequest):
+    from .evolution_hub import set_calibration_enabled
+
+    return set_calibration_enabled(req.active)
 
 
 @app.post("/api/evolution/reflexion")

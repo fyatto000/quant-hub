@@ -1359,7 +1359,7 @@ async function runKronosForecast() {
     if ($("kpi-up-prob-cal")) {
       $("kpi-up-prob-cal").textContent =
         cal && cal.active
-          ? `外挂校准胜率 ${(Number(cal.calibrated_up_probability || 0) * 100).toFixed(1)}% (${cal.samples}笔)`
+          ? `校准上涨概率 ${(Number(cal.calibrated_up_probability || 0) * 100).toFixed(1)}% (${cal.samples}笔)`
           : "";
     }
     if ($("kpi-exp-ret-cal")) {
@@ -1461,6 +1461,7 @@ async function lockCurrentKronosForecast() {
       symbol: f.canonical_key,
       direction,
       horizon_days: f.pred_len,
+      base_date: f.last_date, base_close: f.last_close, name: f.name,
       confidence,
       support_price: Number(minP10.toFixed(decimals)),
       resistance_price: Number(maxP90.toFixed(decimals)),
@@ -1560,9 +1561,9 @@ async function batchForecastWatchlist() {
     ? "已勾选「覆盖今日旧Kronos」：将强制拉取当前最新价格重新计算，并覆盖更新今日已入库的同周期 Kronos 记录（不影响 AI 研判记录）。"
     : "未勾选覆盖：已有同标的同周期 Kronos 记录将自动跳过不重复（如需用尾盘价重算覆盖，请先勾选旁边的「覆盖今日旧Kronos」）。";
   const ok = await showConfirmModal(
-    `将为全部 ${count} 支自选标的依次执行 Kronos GPU 多周期预测（1 天 / 3 天 / 5 天），并自动锁定入复盘库。\n\n${modeHint}\n\n预计耗时约 15~35 秒，是否立即启动？`,
+    `将为全部 ${count} 支自选标的依次执行 Kronos GPU 多周期预测（1 天 / 2 天 / 3 天 / 5 天），并自动锁定入复盘库。\n\n${modeHint}\n\n预计耗时约 15~35 秒，是否立即启动？`,
     {
-      title: overwrite ? "⚡ 全自选 1/3/5 天重新预测并覆盖入库" : "⚡ 一键全自选 1/3/5 天批量预测入库",
+      title: overwrite ? "⚡ 全自选 1/2/3/5 天重新预测并覆盖入库" : "⚡ 一键全自选 1/2/3/5 天批量预测入库",
       type: "info",
       okText: overwrite ? "强制刷新并覆盖入库" : "立即批量预测入库",
       cancelText: "取消",
@@ -1574,40 +1575,40 @@ async function batchForecastWatchlist() {
   const statusEl = $("active-meta");
   if (btn) {
     btn.disabled = true;
-    btn.textContent = overwrite ? `⏳ 覆盖重算 ${count} 标...` : `⏳ 正在预测 ${count} 标(1/3/5天)...`;
+    btn.textContent = overwrite ? `⏳ 覆盖重算 ${count} 标...` : `⏳ 正在预测 ${count} 标(1/2/3/5天)...`;
   }
   if (statusEl) {
     statusEl.textContent = overwrite
-      ? `正在拉取全部 ${count} 支自选最新行情并覆盖重算 Kronos GPU (1/3/5天)...`
-      : `正在对全部 ${count} 支自选批量执行 Kronos GPU (1/3/5天) 并自动锁定入库...`;
+      ? `正在拉取全部 ${count} 支自选最新行情并覆盖重算 Kronos GPU (1/2/3/5天)...`
+      : `正在对全部 ${count} 支自选批量执行 Kronos GPU (1/2/3/5天) 并自动锁定入库...`;
   }
 
   try {
     const res = await fetch("/api/kronos/batch-watchlist", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ horizons: [1, 3, 5], auto_lock: true, overwrite, sample_count: 12 }),
+      body: JSON.stringify({ horizons: [1, 2, 3, 5], auto_lock: true, overwrite, sample_count: 12 }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "批量预测入库失败");
     await loadReviewDashboard();
     const summaryMsg =
       `共扫描 ${data.total_symbols} 支自选（耗时 ${data.elapsed_s} 秒）：\n` +
-      `• 新锁定入库：${data.locked_count} 条（1/3/5 天周期）\n` +
+      `• 新锁定入库：${data.locked_count} 条（1/2/3/5 天周期）\n` +
       `• 覆盖更新：${data.overwritten_count} 条\n` +
       `• 已有同周期跳过：${data.skipped_duplicate_count} 条` +
       (data.error_count ? `\n• 失败标的：${data.error_count} 只` : "");
     if (statusEl) {
       statusEl.textContent = `全自选批量预测完成：新入库 ${data.locked_count} 条，覆盖更新 ${data.overwritten_count} 条，跳过重复 ${data.skipped_duplicate_count} 条（${data.elapsed_s}s）`;
     }
-    await showNoticeModal(summaryMsg, { title: "全自选 1/3/5 天入库完成", type: "ok" });
+    await showNoticeModal(summaryMsg, { title: "全自选 1/2/3/5 天入库完成", type: "ok" });
   } catch (err) {
     if (statusEl) statusEl.textContent = `批量预测失败: ${err.message}`;
     await showNoticeModal(err.message, { title: "批量预测异常", type: "err" });
   } finally {
     if (btn) {
       btn.disabled = false;
-      btn.textContent = "全自选1/3/5天入库";
+      btn.textContent = "全自选1/2/3/5天入库";
     }
   }
 }
@@ -2621,7 +2622,7 @@ function renderReviewAnalytics(data) {
         const recs = data.records || [];
         const matched = it.kind === "engine"
           ? recs.filter((r) => (r.engine_family || "") === it.key)
-          : recs.filter((r) => (it.key === "other" ? ![1, 3, 5].includes(Number(r.horizon_days || 0)) : Number(r.horizon_days || 0) === it.key));
+          : recs.filter((r) => (it.key === "other" ? ![1, 2, 3, 5].includes(Number(r.horizon_days || 0)) : Number(r.horizon_days || 0) === it.key));
         openReviewDrilldown(`${it.label} 正确率明细 (${it.wr}% · ${it.hits}/${it.settled})`, matched);
       });
     } else {
@@ -2980,7 +2981,7 @@ async function runQuantScreen() {
           fusionBits.push(`MAD缩尾+${data.industry_mapped_count > 0 ? `行业中性化(${data.industry_mapped_count}标)` : "截面秩中性"}`);
         }
         if (parity) {
-          fusionBits.push(`5层退出(${escapeHtml(parity.rebalance_mode)}) 硬止损${parity.stop_loss_triggers ?? 0} · 移动止盈${parity.trailing_stop_triggers ?? 0} · 深缓冲换仓${parity.buffer_rotations ?? 0} · 滞涨清理${parity.dead_money_exits ?? 0} · 换手 ${bt.avg_turnover_pct ?? "--"}%`);
+          fusionBits.push(`5层退出(${escapeHtml(parity.rebalance_mode)}) 硬止损${parity.stop_loss_triggers ?? 0} · 移动止盈${parity.trailing_stop_triggers ?? 0} · 深缓冲换仓${parity.buffer_rotations ?? 0} · 滞涨清理${parity.dead_money_exits ?? 0} · 基本面覆盖 ${parity.fundamental_known ?? 0}/${parity.fundamental_checks ?? 0} · 换手 ${bt.avg_turnover_pct ?? "--"}%`);
         }
         const fusionHtml = fusionBits.length
           ? `<div class="muted" style="margin-top:2px;">${fusionBits.join(" · ")}</div>`
@@ -4092,7 +4093,7 @@ function renderPaperAutoPlan(plan) {
 
   const gate = plan.execution_gate;
   const locked = gate?.allow_buy !== true;
-  const status = locked ? "仅检查持仓价格风控 · 暂停开仓和加仓" : "允许按风控预算买入";
+  const status = locked ? "保留止损和止盈 · 暂停开仓和加仓" : "允许按风控预算买入";
   const reasons = gate?.reasons || [plan.freshness_warning || "未获取执行校验结果"];
   const validation = gate?.validation_reasons || [];
   const warnHtml = `<div class="prereq-strip${locked ? " warn" : ""}" role="status">
@@ -4158,7 +4159,13 @@ function renderPaperAutoPlan(plan) {
 
   const vetoHtml = vetoes.length
     ? `<div class="muted">Meta-Alpha 已拒绝买入 ${escapeHtml(vetoes.join("、"))}</div>` : "";
-  box.innerHTML = warnHtml + headerHtml + sellHtml + buyHtml + reasonHtml + holdHtml + t1Html + chaseHtml + vetoHtml;
+  const signals = plan.forecast_exits || [];
+  const signalsHtml = signals.length
+    ? `<details style="margin:8px 0" ${signals.some(s => s.triggered) ? "open" : ""}>
+        <summary style="color:var(--gold-bright);cursor:pointer">预测止盈 · ${signals.filter(s => s.triggered).length} 只满足条件</summary>
+        ${signals.map(s => `<div class="muted">${escapeHtml(s.name)} · ${s.mode === "alert" ? "仅提示 · " : ""}${escapeHtml(s.note)}</div>`).join("")}
+      </details>` : "";
+  box.innerHTML = warnHtml + headerHtml + signalsHtml + sellHtml + buyHtml + reasonHtml + holdHtml + t1Html + chaseHtml + vetoHtml;
 }
 
 async function runPaperAutoTrade(dryRun = true) {
@@ -4185,6 +4192,7 @@ async function runPaperAutoTrade(dryRun = true) {
         top_n,
         dry_run: dryRun,
         allow_odd_lots: true,
+        forecast_exit_mode: $("p-forecast-exit")?.value || "adaptive",
         rebalance_mode,
         model_type,
         industry_neutralize: true,
@@ -4991,9 +4999,13 @@ function renderEvolutionHub(hub) {
     $("ev-cal-kpi").className = `kpi-val ${cal.active ? "up" : ""}`;
   }
   if ($("ev-cal-sub")) {
-    $("ev-cal-sub").textContent = cal.active
-      ? `误差下降 ${cal.mae_reduction_pct}% · 方向胜率 ${cal.oos_dir_acc_before}%→${cal.oos_dir_acc_after}% (${cal.samples}笔)`
-      : (cal.note || "样本积累中");
+    $("ev-cal-sub").textContent = `${cal.note || "样本积累中"} · 缺情绪 ${cal.sentiment_missing || 0} 笔`;
+  }
+  if ($("btn-calibration-mode")) {
+    const btn = $("btn-calibration-mode");
+    btn.disabled = false;
+    btn.dataset.paused = String(cal.status === "paused");
+    btn.textContent = cal.status === "paused" ? "恢复按周期验证" : "回退原始预测";
   }
 
   if ($("ev-paper-kpi")) {
@@ -5048,11 +5060,15 @@ function renderEvolutionHub(hub) {
               </div>`,
           )
           .join("")
-      : `<div class="muted">暂无实盘清仓亏损记录。</div>`;
+      : `<div class="muted">暂无模拟盘清仓亏损记录。</div>`;
     const sugHtml = sugs.length
       ? `<div class="muted" style="margin-top:4px;line-height:1.5;">💡 ${sugs.map((s) => escapeHtml(s)).join(" ")}</div>`
       : "";
-    attrEl.innerHTML = lossHtml + sugHtml;
+    const exits = (attr.exit_layer_stats || []).find(row => row.exit_layer === "预测止盈");
+    const exitsHtml = exits
+      ? `<div class="muted">预测止盈 ${exits.count} 笔 · 已实现 ¥${Number(exits.total_realized_pnl).toFixed(2)} · 满 5 日 ${exits.verified_count} 笔 · 躲跌 ${exits.dodge_crash_count} / 卖早 ${exits.sold_early_count}</div>`
+      : "";
+    attrEl.innerHTML = exitsHtml + lossHtml + sugHtml;
   }
 
   const facEl = $("ev-fac-health-list");
@@ -5524,10 +5540,37 @@ function initEvents() {
       if ($("p-ord-qty")) $("p-ord-qty").value = pill.dataset.qty || "100";
     });
   });
+  $("btn-paper-forecast")?.addEventListener("click", async (event) => {
+    const btn = event.currentTarget;
+    const snap = state.paperSnapshot;
+    const symbols = (snap?.positions || []).map(p => p.canonical_key);
+    if (!symbols.length || snap.account.id !== state.paperAccountId) {
+      return showNoticeModal("请先确认当前账户有持仓。", {title:"更新持仓预测", type:"info"});
+    }
+    const ok = await showConfirmModal(
+      `对 ${symbols.length} 只持仓重新运行 Kronos，写入并覆盖同基准日的 1 日和 2 日待结算预测。复盘库由所有模拟账户共享。本操作不会下单。`,
+      { title:"更新持仓预测", okText:"重新预测并覆盖", type:"warn" });
+    if (!ok) return;
+    btn.disabled = true;
+    try {
+      const res = await fetch("/api/kronos/batch-watchlist", {
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({symbols, horizons:[1,2], auto_lock:true, overwrite:true, sample_count:20})
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "预测失败");
+      const errors = (data.errors || []).map(e => e.symbol).join("、");
+      if (snap.account.id === state.paperAccountId) $("paper-auto-plan").textContent = "预测已更新，请重新预览方案。";
+      await showNoticeModal(`完成 ${data.forecasted_count}/${symbols.length} 只持仓的预测。${errors ? "失败标的 " + errors : ""} 请预览调仓方案查看触发情况。`,
+        {title:"持仓预测结果", type:errors ? "warn" : "ok"});
+    } catch (err) {
+      await showNoticeModal(err.message, {title:"持仓预测失败", type:"err"});
+    } finally { btn.disabled = false; }
+  });
   $("btn-paper-auto-preview")?.addEventListener("click", () => runPaperAutoTrade(true));
   $("btn-paper-auto-exec")?.addEventListener("click", async () => {
     const ok = await showConfirmModal(
-      "执行时会重新校验最新数据和组合评级，结果可能与预览不同。未通过时暂停买入和排名轮动，但仍可能按有效报价执行模拟止损或止盈。确认执行？",
+      `本次选择「${$("p-forecast-exit").selectedOptions[0].textContent}」。执行时会重新校验，结果可能与预览不同。未通过组合验证时暂停买入和排名轮动，仍可能模拟止损、止盈。预测止盈与已有退出规则不叠加，按较大卖出数量执行。确认执行？`,
       { title: "确认运行量化自动模拟交易", type: "info", okText: "立即自动买卖" },
     );
     if (ok) runPaperAutoTrade(false);
@@ -5621,6 +5664,20 @@ function initEvents() {
   $("btn-meta-predict-all")?.addEventListener("click", runMetaPredictWatchlist);
   $("btn-meta-evolve")?.addEventListener("click", runMetaEvolve);
   $("btn-meta-export")?.addEventListener("click", exportA800Dataset);
+  $("btn-calibration-mode")?.addEventListener("click", async (event) => {
+    const btn = event.currentTarget;
+    const active = btn.dataset.paused === "true";
+    btn.disabled = true;
+    try {
+      const res = await fetch("/api/evolution/calibration", {
+        method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({active})
+      });
+      if (!res.ok) throw new Error("更新校准模式失败");
+      await loadEvolutionHub(false);
+    } catch (err) {
+      await showNoticeModal(err.message, {title:"校准模式", type:"err"});
+    } finally { btn.disabled = false; }
+  });
   $("btn-ev-hub-refresh")?.addEventListener("click", () => loadEvolutionHub(true));
   $("btn-ev-hub-reflexion")?.addEventListener("click", runEvolutionReflexion);
   $("ev-rules-list")?.addEventListener("click", async (e) => {

@@ -19,6 +19,7 @@ import yfinance as yf
 from pytdx.config.hosts import hq_hosts
 from pytdx.hq import TdxHq_API
 
+from .trading_calendar import is_session, latest_session
 from .config import DATA_DIR, DB_PATH, OHLCV_CACHE_DIR
 from .data_providers import OHLCVProvider, provider_registry
 
@@ -342,9 +343,9 @@ def _fetch_yfinance_ohlcv(parsed: ParsedSymbol, lookback_days: int) -> tuple[str
     existing_dates = set(pd.to_datetime(df["date"]).dt.normalize()) if not df.empty else set()
 
     has_recent_gap = False
-    if not df.empty and now_cst.weekday() < 5:
-        recent_bdays = pd.bdate_range(end=max(expected_dt, max_dt or expected_dt), periods=5)
-        # Flag if recent weekday window is missing any date between the first and last existing bars in that window
+    if not df.empty and is_session(now_cst.date()):
+        recent_bdays = [d for d in pd.date_range(end=max(expected_dt, max_dt or expected_dt), periods=24)
+                        if is_session(d.date())][-5:]
         present_recent = [d for d in recent_bdays if d in existing_dates]
         if len(present_recent) >= 1 and present_recent[-1] > present_recent[0]:
             span_days = [d for d in recent_bdays if present_recent[0] <= d <= present_recent[-1]]
@@ -353,7 +354,7 @@ def _fetch_yfinance_ohlcv(parsed: ParsedSymbol, lookback_days: int) -> tuple[str
     intraday_active = (
         max_dt is not None
         and max_dt == today_dt
-        and now_cst.weekday() < 5
+        and is_session(now_cst.date())
         and ((now_cst.hour > 9 or (now_cst.hour == 9 and now_cst.minute >= 25)))
     )
 
@@ -854,14 +855,7 @@ def _fetch_sina_ohlcv(parsed: ParsedSymbol, lookback_days: int) -> pd.DataFrame:
 
 
 def _expected_latest_trade_date() -> pd.Timestamp:
-    now_cst = datetime.now(CST)
-    d = now_cst.date()
-    if d.weekday() < 5 and (now_cst.hour > 9 or (now_cst.hour == 9 and now_cst.minute >= 30)):
-        return pd.Timestamp(d)
-    d = d - timedelta(days=1)
-    while d.weekday() >= 5:
-        d = d - timedelta(days=1)
-    return pd.Timestamp(d)
+    return pd.Timestamp(latest_session(datetime.now(CST)))
 
 
 def _fetch_live_intraday_bar(parsed: ParsedSymbol) -> dict[str, Any] | None:
@@ -951,7 +945,7 @@ def _patch_intraday_bar_if_needed(
     parsed: ParsedSymbol, df: pd.DataFrame, best_src: str
 ) -> tuple[pd.DataFrame, str]:
     now_cst = datetime.now(CST)
-    if now_cst.weekday() >= 5:
+    if not is_session(now_cst.date()):
         return df, best_src
     hhmm = now_cst.strftime("%H:%M")
     if hhmm < "09:30":
@@ -985,7 +979,7 @@ def _patch_intraday_bar_if_needed(
 
 def _active_ohlcv_cache_ttl() -> float:
     now_cst = datetime.now(CST)
-    if now_cst.weekday() < 5:
+    if is_session(now_cst.date()):
         hhmm = now_cst.hour * 60 + now_cst.minute
         if (9 * 60 + 25) <= hhmm <= (15 * 60 + 10):
             return 180.0
@@ -1829,7 +1823,7 @@ def _recent_weekdays_cst(count: int = 4) -> list[str]:
     d = datetime.now(CST).date()
     dates: list[str] = []
     while len(dates) < count:
-        if d.weekday() < 5:
+        if is_session(d):
             dates.append(d.strftime("%Y-%m-%d"))
         d = d - timedelta(days=1)
     return list(reversed(dates))
@@ -2146,7 +2140,7 @@ def _fetch_domestic_index_turnover(skip_tdx: bool = False) -> dict[str, dict[str
 
 def _active_turnover_cache_ttl() -> float:
     now_cst = datetime.now(CST)
-    if now_cst.weekday() < 5:
+    if is_session(now_cst.date()):
         hhmm = now_cst.hour * 60 + now_cst.minute
         if (9 * 60 + 20) <= hhmm <= (15 * 60 + 20):
             return 120.0

@@ -15,6 +15,7 @@ import httpx
 import numpy as np
 import pandas as pd
 
+from .trading_calendar import future_sessions
 from .config import DATA_DIR, DB_PATH
 from .kronos_service import kronos_service
 from .market_data import KNOWN_SYMBOL_NAMES, fetch_daily_ohlcv, fetch_global_markets, parse_symbol
@@ -464,7 +465,7 @@ def _compute_global_macro_signal() -> tuple[float, dict[str, Any]]:
 
 
 def _next_business_date(base_date: str, horizon_days: int) -> str:
-    dates = pd.bdate_range(start=pd.Timestamp(base_date) + pd.Timedelta(days=1), periods=max(1, horizon_days))
+    dates = future_sessions(base_date, max(1, horizon_days))
     return dates[-1].strftime("%Y-%m-%d")
 
 

@@ -9,8 +9,10 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from .trading_calendar import held_sessions, is_session
 from .config import DATA_DIR, DB_PATH
 from .market_data import KNOWN_SYMBOL_NAMES, fetch_daily_ohlcv, parse_symbol
+from .forecast_exit import forecast_exit, reduced_today, sell_amounts
 from .paper_gate import evaluate_paper_gate, valid_meta_gate
 from .strategy_policy import (
     PortfolioPolicy,
@@ -182,6 +184,8 @@ def _today_cst() -> tuple[str, str]:
 
 
 def _roll_t1_unlock(conn: sqlite3.Connection, account_id: int, today_str: str) -> None:
+    if not is_session(datetime.fromisoformat(today_str).date()):
+        return
     need_unlock = conn.execute(
         """
         SELECT 1 FROM paper_positions
@@ -711,6 +715,15 @@ def place_paper_order(
         ref_price = round(float(df["close"].iloc[-1]), decimals)
 
     with _connect() as conn:
+        if source == "auto_quant":
+            if not is_session(datetime.fromisoformat(today_str).date()):
+                raise ValueError("休市日不执行自动模拟委托")
+            # Check again under the SQLite write lock in case two previews raced.
+            conn.execute("BEGIN IMMEDIATE")
+            if (side_clean == "buy" or "[预测止盈]" in rationale) and reduced_today(
+                conn, account_id, parsed.canonical_key, today_str
+            ):
+                raise ValueError("今日已经预测止盈，禁止重复减仓或自动买回")
         acc = conn.execute("SELECT * FROM paper_accounts WHERE id = ?", (account_id,)).fetchone()
         if not acc:
             raise ValueError(f"模拟盘账户不存在: {account_id}")
@@ -726,7 +739,6 @@ def place_paper_order(
         slip = float(acc["slippage_bps"]) / 10000.0
         comm_rate = float(acc["commission_rate"])
         min_comm = float(acc["min_commission"])
-        tax_rate = 0.0 if parsed.is_etf else float(acc["stamp_duty_rate"])
 
         if side_clean == "buy":
             fill_price = round(ref_price * (1.0 + slip), 4)
@@ -814,11 +826,10 @@ def place_paper_order(
                 _log_blocked_order(conn, account_id, today_str, now_iso, parsed.canonical_key, sym_name, "sell", qty_int, ref_price, reason, source, rationale)
                 raise ValueError(f"T+1 风控拦截：{reason}")
 
-            fill_price = round(ref_price * (1.0 - slip), 4)
-            gross = round(fill_price * qty_int, 2)
-            fee = round(max(min_comm, gross * comm_rate), 2)
-            tax = round(gross * tax_rate, 2)
-            proceeds = round(gross - fee - tax, 2)
+            fill_price, gross, fee, tax, proceeds = sell_amounts(ref_price, qty_int, acc, parsed.is_etf)
+            if source == "auto_quant" and "[预测止盈]" in rationale:
+                if round(proceeds - float(pos["avg_cost"]) * qty_int, 2) <= 0:
+                    raise ValueError("持仓成本变化，预计卖出后不再盈利")
             new_cash = round(float(acc["cash"]) + proceeds, 2)
             conn.execute("UPDATE paper_accounts SET cash = ? WHERE id = ?", (new_cash, account_id))
 
@@ -1031,16 +1042,23 @@ def run_auto_quant_rebalance(
     rebalance_mode: str = "balanced",
     model_type: str = "prism_moe",
     industry_neutralize: bool = True,
+    forecast_exit_mode: str = "adaptive",
 ) -> dict[str, Any]:
     """Generate and optionally execute an end-to-end quantitative paper rebalance."""
     from .backtest_engine import run_multi_factor_screener
     from .sentiment_service import _recent_trade_date_str, ensure_fresh_sentiment, sentiment_is_fresh
 
     mode = "active_rotation" if str(rebalance_mode or "").strip() == "active_rotation" else "balanced"
+    if not 1 <= top_n <= 8:
+        raise ValueError("自动调仓持仓数应为 1 至 8")
+    if forecast_exit_mode not in ("adaptive", "alert", "half", "full", "off"):
+        raise ValueError("未知的预测止盈方式")
     if model_type not in ("prism_moe", "icir", "lgbm"):
         raise ValueError("未知的自动调仓模型")
     prereq_steps: list[str] = []
     expected_td = _recent_trade_date_str()
+    if not dry_run and _today_cst()[0] != expected_td:
+        raise ValueError("开盘前或休市日仅可预览，暂不执行自动模拟委托")
     try:
         latest_sent, _, _ = ensure_fresh_sentiment(max_intraday_age_s=300.0)
     except Exception:
@@ -1057,7 +1075,7 @@ def run_auto_quant_rebalance(
             pool_id=pool_id,
             model_type=model_type,
             rebalance_days=5,
-            top_k=max(5, min(10, top_n + 2)),
+            top_k=top_n,
             force_refresh=True,
             industry_neutralize=industry_neutralize,
             use_factor_momentum=True,
@@ -1134,29 +1152,27 @@ def run_auto_quant_rebalance(
     projected_sell_cash = 0.0
     projected_sold_mv = 0.0
     pos_by_sym: dict[str, dict[str, Any]] = {p["canonical_key"]: p for p in positions}
-    exiting_syms: set[str] = set()
+    with _connect() as conn:
+        exiting_syms = {r[0] for r in conn.execute(
+            """SELECT canonical_key FROM paper_orders WHERE account_id=? AND trade_date=?
+               AND source='auto_quant' AND side='sell' AND risk_status='passed'
+               AND instr(rationale, '[预测止盈]') > 0""", (account_id, expected_td)
+        )}
     rank_cutoff = max(6, top_n + policy.rank_buffer)
     deep_rank_cutoff = max(10, top_n + policy.deep_rank_buffer)
     all_ranks = screener["all_ranks"] if allow_buy else {}
     regime_key = map_sentiment_cycle_to_regime(cycle_stage)
-
-    today_str, _ = _today_cst()
-    today_dt = datetime.strptime(today_str, "%Y-%m-%d").date()
-
-    def _calc_hold_trade_days(buy_date_s: str) -> int:
-        try:
-            bdt = datetime.strptime(str(buy_date_s)[:10], "%Y-%m-%d").date()
-            if bdt >= today_dt:
-                return 0
-            days = 0
-            cur = bdt + timedelta(days=1)
-            while cur <= today_dt:
-                if cur.weekday() < 5:
-                    days += 1
-                cur += timedelta(days=1)
-            return days
-        except Exception:
-            return 0
+    signals = {}
+    if positions and forecast_exit_mode != "off":
+        decision_at = datetime.fromisoformat(_today_cst()[1])
+        with _connect() as conn:
+            for pos in positions:
+                key = pos["canonical_key"]
+                if key in refreshed:
+                    signals[key] = forecast_exit(
+                        conn, pos, acc, mode=forecast_exit_mode, is_etf=parse_symbol(key).is_etf,
+                        day=expected_td, now=decision_at, equity=float(summary["total_equity"]),
+                    )
 
     for p in positions:
         sym = p["canonical_key"]
@@ -1172,7 +1188,7 @@ def run_auto_quant_rebalance(
         peak_px = max(float(p.get("peak_price") or 0.0), avg_cost, last_px)
         peak_pnl_pct = round(((peak_px / avg_cost) - 1.0) * 100.0, 2) if avg_cost > 0 else pnl_pct
         dd_from_peak_pct = round(max(0.0, (1.0 - last_px / peak_px) * 100.0), 2) if peak_px > 0 else 0.0
-        hold_days = _calc_hold_trade_days(str(p.get("last_buy_date") or ""))
+        hold_days = held_sessions(str(p.get("last_buy_date") or ""), expected_td)
         parsed_pos = parse_symbol(sym)
         rk_info = all_ranks.get(sym) or {}
         factor_rank = int(rk_info["rank"]) if rk_info.get("rank") is not None else None
@@ -1209,6 +1225,15 @@ def run_auto_quant_rebalance(
         else:
             sell_qty = 0
 
+        # A forecast must never weaken an existing stop or cause a second order.
+        signal = signals.get(sym)
+        if signal and (signal.get("already_reduced") or signal.get("avoid_add")):
+            exiting_syms.add(sym)
+        if signal and signal["triggered"]:
+            if signal["qty"] > sell_qty:
+                sell_qty, reason = signal["qty"], signal["note"]
+            elif sell_qty > 0:
+                signal["note"] += "。本次按原有退出条件执行，不叠加卖出"
         if not reason:
             rk_disp = factor_rank
             hold_reason = (
@@ -1217,7 +1242,7 @@ def run_auto_quant_rebalance(
                 else f"位于排名缓冲带 #{rk_disp}（前 {deep_rank_cutoff} 内 · 浮盈亏 {pnl_pct:+.2f}% · 最高 {peak_pnl_pct:+.1f}% · 回撤 -{dd_from_peak_pct:.1f}% · 持仓{hold_days}日），暂保留控换手"
             )
             if factor_rank is None:
-                hold_reason = f"无可执行排名，仅检查价格风控（浮盈亏 {pnl_pct:+.2f}%），本次未触发"
+                hold_reason = f"无可执行排名，检查持仓风控（浮盈亏 {pnl_pct:+.2f}%），本次未触发"
             hold_diagnostics.append(
                 {
                     "symbol": sym,
@@ -1240,12 +1265,12 @@ def run_auto_quant_rebalance(
                     "symbol": sym,
                     "name": name,
                     "total_qty": total_qty,
-                    "reason": f"{reason}；受 A股 T+1 限制今日买入冻结，明日解锁后再执行",
+                    "reason": f"{reason}；受 A股 T+1 限制今日买入冻结，下一交易日解锁后需重新评估",
                 }
             )
         elif sell_qty > 0:
             est_val = round(sell_qty * last_px, 2)
-            projected_sell_cash += est_val * 0.999
+            projected_sell_cash += sell_amounts(last_px, sell_qty, acc, parsed_pos.is_etf)[-1]
             projected_sold_mv += est_val
             sell_plan.append(
                 {
@@ -1362,6 +1387,7 @@ def run_auto_quant_rebalance(
     # A null result on a non-preview run indicates interrupted execution.
     _, now_iso = _today_cst()
     audit_plan = {
+        "forecast_version": "paired-v1", "forecast_exit_mode": forecast_exit_mode, "forecast_exits": list(signals.values()),
         "mode": mode, "top_n": top_n, "industry_neutralize": industry_neutralize,
         "sentiment_date": sent_date, "sentiment_score": sent_score, "cycle_stage": cycle_stage,
         "factors": [f.get("name") for f in (screener.get("active_factors") or []) if isinstance(f, dict)],
@@ -1434,6 +1460,8 @@ def run_auto_quant_rebalance(
         "policy_parity": screener["backtest"].get("policy_parity") if isinstance(screener.get("backtest"), dict) else None,
         "audit_id": audit_id,
         "execution_gate": gate,
+        "forecast_exit_mode": forecast_exit_mode,
+        "forecast_exits": list(signals.values()),
         "mtm_refreshed": not stale_positions,
         "mtm_risk_alerts": mtm_alerts,
         "prereq_steps": prereq_steps,
