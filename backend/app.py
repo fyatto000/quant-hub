@@ -737,6 +737,24 @@ def quant_toggle_factor(factor_id: int):
         raise HTTPException(status_code=404 if "not found" in str(exc) else 409, detail=str(exc)) from exc
 
 
+def _quality_report(online: bool):
+    from .market_quality import inspect
+    try:
+        return inspect(online)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/quant/market-quality")
+def local_market_quality():
+    return _quality_report(False)
+
+
+@app.post("/api/quant/market-quality")
+def cross_check_market_quality():
+    return _quality_report(True)
+
+
 @app.get("/api/quant/shadow")
 def shadow_summary():
     from .shadow_lab import overview

@@ -38,6 +38,7 @@ SUPPORTED_PROVIDERS: tuple[str, ...] = (
 )
 
 TASK_KEYS: tuple[str, ...] = (
+    "market_quality",
     "sentiment",
     "settle_review",
     "meta_evolve",
@@ -60,6 +61,7 @@ DEFAULT_SCHEDULER_CFG: dict[str, Any] = {
         "daily_evolution": False,
         "strategy_comparison": False,
         "shadow_forward": False,
+        "market_quality": False,
         "paper_mtm": True,
         "monitor_scan": True,
         "auto_backup": True,
@@ -360,8 +362,8 @@ def save_scheduler_config(payload: dict[str, Any]) -> dict[str, Any]:
         for tk in TASK_KEYS:
             if tk in tasks_in:
                 cfg["tasks"][tk] = bool(tasks_in[tk])
-    if any(cfg["tasks"][k] for k in ("daily_evolution", "strategy_comparison", "shadow_forward")) and cfg["run_time"] < "15:10":
-        raise ValueError("收盘研究、策略对照或影子记账需设置在北京时间 15:10 或之后")
+    if any(cfg["tasks"][k] for k in ("daily_evolution", "strategy_comparison", "shadow_forward", "market_quality")) and cfg["run_time"] < "15:10":
+        raise ValueError("收盘研究、策略对照、行情质检或影子记账需设置在北京时间 15:10 或之后")
     _write_meta_json("scheduler_config", cfg)
     return cfg
 
@@ -405,7 +407,10 @@ def run_after_close_pipeline(
             selected = [k for k in selected if k not in {"sentiment", "settle_review", "meta_evolve"}]
 
         for step_name in selected:
-            if step_name == "sentiment":
+            if step_name == "market_quality":
+                from .market_quality import scheduled
+                _exec(step_name, scheduled)
+            elif step_name == "sentiment":
                 _exec(
                     "sentiment",
                     lambda: (

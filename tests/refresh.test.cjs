@@ -405,3 +405,27 @@ test("P12 renders order costs, T+1 and deferred positions without injecting stoc
   assert.doesNotMatch(html,/<unsafe>|<bad>|undefined|NaN/);
   assert.match(run("executionHtml(null)"),/下次收盘/);
 });
+
+test("P13 local and remote quality checks are distinct and errors preserve the last report", async () => {
+  const {run,context} = loadPage();
+  const calls=[];
+  context.fetch=async (url,opts)=>{
+    calls.push([url,opts.method]);
+    if (opts.method==="POST") return {ok:false,json:async()=>({detail:"15:10 后"})};
+    return {ok:true,json:async()=>({size:2,blocked:1,confirmed:0,single:1,corrected:1,warnings:0,
+      day:"2026-12-15",rows:[{symbol:"<bad>",source:"sina",errors:["<script>"],notes:[]},
+        {symbol:"A",source:"tencent",close:2,corrected_volume:true,errors:[],notes:[]}]})};
+  };
+  await run("updateMarketQuality()");
+  const html=run('$("quality-results").innerHTML');
+  assert.match(html,/已换算为股/);
+  assert.match(html,/单源待核/);
+  assert.doesNotMatch(html,/<bad>|<script>|NaN|undefined/);
+  await run("updateMarketQuality(true)");
+  assert.deepEqual(calls,[["/api/quant/market-quality","GET"],["/api/quant/market-quality","POST"]]);
+  assert.equal(run('$("quality-results").innerHTML'),html);
+  assert.equal(run('$("quality-cross").disabled'),false);
+  assert.match(run('$("quality-status").textContent'),/15:10/);
+  assert.match(run('settlementBasisHtml({base_close:10,settlement_base:9})'),/9.0000/);
+  assert.equal(run('settlementBasisHtml({base_close:10})'),"");
+});

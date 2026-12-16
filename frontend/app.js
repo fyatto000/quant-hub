@@ -2776,7 +2776,7 @@ async function loadReviewDashboard() {
             return `<tr>
               <td>#${r.id}</td>
               <td><b>${escapeHtml(r.name || "")}</b><br><span class="muted">${escapeHtml(r.symbol)}</span></td>
-              <td>${r.base_date}<br><span class="muted">${basePxText}</span></td>
+              <td>${r.base_date}<br><span class="muted">${basePxText}</span>${settlementBasisHtml(r)}</td>
               <td>${r.target_date}<br><span class="muted">${r.horizon_days || "--"}天周期</span></td>
               <td>${dirLabel}</td>
               <td>${engineBadgeHtml(r.source_engine, r.engine_family)}</td>
@@ -3315,6 +3315,53 @@ function riskOverlayHtml(r) {
       自 ${esc(r.start)} 起跟随动态预算权重，仅在新冻结时调整。压力测试按计划全额成交估算，未分类股票归入同一行业。情景损失不代表实际损失上限。
       <div class="lab-grid"><table><thead><tr><th>组合</th><th>冻结日</th><th>同期对照（元）</th><th>风险组合（元）</th><th>冻结依据</th></tr></thead><tbody>${budgets}</tbody></table></div></details>
   </section>`;
+}
+
+function marketQualityHtml(data) {
+  const source = s => ({sina:"新浪",tencent:"腾讯"})[s] || "—";
+  const stats = [["研究股票池",data.size],["双源价格通过",data.confirmed],["单源待核",data.single],
+    ["需拦截或补齐",data.blocked],["有提示",data.warnings],["旧缓存单位已修正",data.corrected]];
+  const rows = data.rows.map(row=>{
+    const c = row.check;
+    const result = row.errors.length ? "拦截" : c ? "通过" : "单源";
+    const notes = [...row.errors,...row.notes];
+    if (row.corrected_volume) notes.push("已换算为股");
+    return `<tr><td>${escapeHtml(row.symbol)}</td><td>${source(row.source)}</td>
+      <td>${row.close == null ? "—" : Number(row.close).toFixed(2)}</td>
+      <td>${c ? source(c.secondary)+" · "+Number(c.peer_close).toFixed(2) : "—"}</td>
+      <td>${c ? Number(c.gap_pct).toFixed(3)+"%" : "—"}</td>
+      <td>${c ? escapeHtml(c.checked_at.slice(11,19)) : "—"}</td>
+      <td class="${row.errors.length ? "lab-gain" : ""}">${result}</td>
+      <td>${escapeHtml(notes.join(" · ") || "—")}</td></tr>`;
+  }).join("");
+  return `<div class="budget-stats">${stats.map(([k,v])=>`<div>${k}<b>${Number(v)}</b></div>`).join("")}</div>
+    <details class="lab-method" ${data.blocked ? "open" : ""}><summary>逐股核对 · ${escapeHtml(data.day)} · 异常优先</summary>
+    <div class="lab-grid"><table><thead><tr><th>股票</th><th>主源</th><th>收盘价</th><th>对照源</th>
+    <th>价差</th><th>核对时间</th><th>结果</th><th>说明</th></tr></thead><tbody>${rows}</tbody></table></div></details>`;
+}
+
+async function updateMarketQuality(online=false) {
+  const local = $("quality-local"), cross = $("quality-cross"), status = $("quality-status");
+  if (local.disabled || cross.disabled) return;
+  local.disabled = cross.disabled = true;
+  status.textContent = online ? "正在补齐前复权行情并逐只请求第二来源…" : "正在检查本地日线…";
+  try {
+    const res = await fetch("/api/quant/market-quality",{method:online ? "POST" : "GET"});
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "日线检查失败");
+    $("quality-results").innerHTML = marketQualityHtml(data);
+    status.textContent = data.day+" · "+(online ? "联网核对完成" : "本地检查完成，包含同日已保存的核验结果");
+  } catch (err) {
+    status.textContent = "本次质检未完成 · "+err.message;
+  } finally {
+    local.disabled = cross.disabled = false;
+  }
+}
+
+function settlementBasisHtml(row) {
+  if (row.settlement_base == null || row.base_close == null ||
+      Math.abs(Number(row.settlement_base)-Number(row.base_close)) < .00001) return "";
+  return `<br><span class="muted">复权结算基准 ${Number(row.settlement_base).toFixed(4)}</span>`;
 }
 
 function executionHtml(e) {
@@ -5501,7 +5548,7 @@ function renderMetaOverview(data) {
                 : `${fmtPct(r.actual_return_pct)} (残差 ${fmtPct(r.residual_pct)})`;
             return `<tr>
               <td>#${r.id} <b>${escapeHtml(r.name)}</b><br><span class="muted">${escapeHtml(r.symbol)}</span></td>
-              <td>${r.base_date} → ${r.target_date}<br><span class="muted">基准 ${r.base_close}</span></td>
+              <td>${r.base_date} → ${r.target_date}<br><span class="muted">基准 ${r.base_close}</span>${settlementBasisHtml(r)}</td>
               <td>${escapeHtml(r.regime)}<br><b class="${r.predicted_return_pct >= 0 ? "up" : "down"}">${fmtPct(r.predicted_return_pct)}</b> (${(Number(r.up_probability) * 100).toFixed(0)}%)</td>
               <td>${act}</td>
               <td>${st}</td>
@@ -6392,6 +6439,8 @@ function initEvents() {
 
   $("btn-quant-sync").addEventListener("click", syncQuantPool);
   $("btn-quant-screen").addEventListener("click", runQuantScreen);
+  $("quality-local").addEventListener("click", () => updateMarketQuality());
+  $("quality-cross").addEventListener("click", () => updateMarketQuality(true));
   $("shadow-run").addEventListener("click", () => updateShadow(true));
   $("lab-review").addEventListener("click", () => updateLab("review"));
   $("lab-ensemble").addEventListener("click", () => updateLab("ensemble"));
@@ -7267,6 +7316,8 @@ function renderSchedulerSummary(sched) {
     el.textContent += ` · 五维结算 ${d.evolved}，新增 ${d.created}，保留 ${d.frozen} · 休眠 ${d.hibernated} · ${status[d.decision] || "已验证"}`;
   }
   if (step?.error) el.textContent += " · " + step.error;
+  const quality = r.steps?.market_quality;
+  if (quality) el.textContent += " · 行情核验 " + (quality.error || `双源通过 ${quality.summary.confirmed}，单源 ${quality.summary.single}，拦截 ${quality.summary.blocked}`);
   const shadow = r.steps?.shadow_forward;
   if (shadow) el.textContent += " · 影子记账 " + (shadow.error || shadow.summary?.action || "已完成");
   const comparison = r.steps?.strategy_comparison;
@@ -7288,6 +7339,7 @@ async function loadSystemOverview() {
     if ($("st-settle")) $("st-settle").checked = tasks.settle_review !== false;
     if ($("st-meta")) $("st-meta").checked = tasks.meta_evolve !== false;
     if ($("st-daily")) $("st-daily").checked = Boolean(tasks.daily_evolution);
+    if ($("st-quality")) $("st-quality").checked = Boolean(tasks.market_quality);
     if ($("st-shadow")) $("st-shadow").checked = Boolean(tasks.shadow_forward);
     if ($("st-comparison")) $("st-comparison").checked = Boolean(tasks.strategy_comparison);
     if ($("st-mtm")) $("st-mtm").checked = tasks.paper_mtm !== false;
@@ -7351,6 +7403,7 @@ async function saveSchedulerSettings() {
           settle_review: Boolean($("st-settle")?.checked),
           meta_evolve: Boolean($("st-meta")?.checked),
           daily_evolution: Boolean($("st-daily")?.checked),
+          market_quality: Boolean($("st-quality")?.checked),
           shadow_forward: Boolean($("st-shadow")?.checked),
           strategy_comparison: Boolean($("st-comparison")?.checked),
           paper_mtm: Boolean($("st-mtm")?.checked),

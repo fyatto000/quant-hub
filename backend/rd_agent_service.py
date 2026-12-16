@@ -240,6 +240,8 @@ def _eligible_for_promotion(gate, health):
 
 
 def _check_pool(frames, meta, errors, expected, requested):
+    from .market_quality import require_uncontested
+    require_uncontested(frames, expected)
     stale = [key for key, df in frames.items() if df.empty or df.attrs.get("fallback_bar")
              or meta.get(key, {}).get("source") == "cached_stale"
              or str(df["date"].iloc[-1])[:10] != expected]

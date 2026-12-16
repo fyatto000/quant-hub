@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import math
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -9,6 +8,7 @@ from typing import Any
 import pandas as pd
 
 from .prediction_quality import quality_report
+from .bar_quality import settlement_prices
 from .trading_calendar import future_sessions
 from .config import DATA_DIR, DB_PATH
 from .market_data import KNOWN_SYMBOL_NAMES, fetch_daily_ohlcv, parse_symbol, resolve_chinese_name
@@ -73,6 +73,10 @@ def init_db() -> None:
             """
         )
         columns = {row[1] for row in conn.execute("PRAGMA table_info(predictions)")}
+        if "settlement_base" not in columns:
+            conn.execute("ALTER TABLE predictions ADD COLUMN settlement_base REAL")
+        if "settlement_basis" not in columns:
+            conn.execute("ALTER TABLE predictions ADD COLUMN settlement_basis TEXT")
         if "batch_key" not in columns:
             conn.execute("ALTER TABLE predictions ADD COLUMN batch_key TEXT")
         if "sentiment_at_lock" not in columns:
@@ -165,6 +169,8 @@ def record_prediction(payload: dict[str, Any], *, batch_key: str | None = None) 
         if not name:
             name = fetched_name
 
+    from .market_quality import require_uncontested
+    require_uncontested(parsed.canonical_key, str(base_date))
     horizon = int(payload.get("horizon_days") or 5)
     target_date = payload.get("target_date") or _next_business_date(base_date, horizon)
     overwrite = bool(payload.get("overwrite", False))
@@ -334,10 +340,10 @@ def settle_due_predictions(horizon_days: int | None = None) -> dict[str, Any]:
             skipped_items.append({"id": row["id"], "symbol": sym, "reason": "今日尚未收盘结算"})
             continue
 
-        actual_close = float(actual_row["close"])
-        base_close = float(row["base_close"])
-        if not all(math.isfinite(v) and v > 0 for v in (base_close, actual_close)):
-            skipped_items.append({"id": row["id"], "symbol": sym, "reason": "无效收盘价"})
+        try:
+            base_close, actual_close, basis = settlement_prices(row, df, actual_date)
+        except ValueError as exc:
+            skipped_items.append({"id": row["id"], "symbol": sym, "reason": str(exc)})
             continue
         actual_ret = round((actual_close / base_close - 1.0) * 100.0, 2)
         hit, error_note = _evaluate_hit(row["direction"], actual_ret)
@@ -348,10 +354,10 @@ def settle_due_predictions(horizon_days: int | None = None) -> dict[str, Any]:
                 """
                 UPDATE predictions
                 SET status = 'settled', actual_date = ?, actual_close = ?, actual_return_pct = ?,
-                    hit = ?, error_note = ?, settled_at = ?
+                    hit = ?, error_note = ?, settled_at = ?, settlement_base = ?, settlement_basis = ?
                 WHERE id = ? AND status = 'pending'
                 """,
-                (actual_date, actual_close, actual_ret, hit, error_note, settled_at, row["id"]),
+                (actual_date, actual_close, actual_ret, hit, error_note, settled_at, base_close, basis, row["id"]),
             )
             conn.commit()
             if changed.rowcount != 1:

@@ -113,6 +113,28 @@ class EvolutionTests(unittest.TestCase):
             self.assertEqual((result["evolved_count"], result["unresolved_count"]), (0, 1))
         self.assertEqual(self.changes(), [])
 
+    def test_rebased_review_and_evolution_preserve_frozen_price(self):
+        self.predict()
+        with patch.object(review_db, "datetime", Clock):
+            review_db.record_prediction(dict(symbol="600519", name="test", base_date="2026-12-14",
+                                             base_close=114., horizon_days=1, direction="bullish", rationale="test"))
+        Clock.day = 15
+        frame = pd.DataFrame({"date": pd.to_datetime(["2026-12-14", "2026-12-15"]),
+                              "close": [110., 111.1]})
+        frame.attrs["price_basis"] = "qfq"
+        self.fetch.side_effect = lambda *args, **kwargs: (None, None, frame)
+        with patch.object(review_db, "fetch_daily_ohlcv", side_effect=self.fetch.side_effect), \
+                patch.object(review_db, "datetime", Clock), patch.object(hub, "refresh_statistical_rules"):
+            outcome = review_db.settle_due_predictions()["settled"][0]
+        ma.evolve_meta_weights(auto_prereq=False)
+        with ma._connect() as c:
+            meta = c.execute("SELECT * FROM meta_forecasts").fetchone()
+        for row in (meta, outcome):
+            self.assertEqual(row["base_close"], 114.)
+            self.assertEqual(row["settlement_base"], 110.)
+            self.assertEqual(row["settlement_basis"], "qfq")
+            self.assertEqual(row["actual_return_pct"], 1.)
+
     def test_version_failure_rolls_back_whole_batch(self):
         self.predict()
         Clock.day = 15

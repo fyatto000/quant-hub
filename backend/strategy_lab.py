@@ -330,6 +330,8 @@ def run_comparison(pool="ashare_peer", horizon=5, track=False, *, _loaded=None):
         ordered = [parse_symbol(s).canonical_key for s in get_pool_symbols(pool)]
         if errors or stale or set(frames) != set(ordered):
             raise ValueError(f"{expected} 行情不齐，过期 {len(stale)}，错误 {len(errors)}，请同步行情池")
+        from .market_quality import require_uncontested
+        require_uncontested(ordered, expected)
         # Parquet's column order may differ from a live refresh. Keep tie handling deterministic.
         frames = {k: frames[k] for k in ordered}
         panel = bt._build_panel(frames, meta, horizon)
