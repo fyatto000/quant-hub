@@ -10,8 +10,10 @@ import numpy as np
 import pandas as pd
 
 from .config import DATA_DIR, DB_PATH
+from .evolution_versions import record_change
 
 CST = timezone(timedelta(hours=8))
+
 _FACTOR_DB_INITIALIZED = False
 
 SAFE_BUILTINS: dict[str, Any] = {
@@ -244,6 +246,9 @@ def init_factor_db() -> None:
             )
             """
         )
+        if "daily_key" not in {r[1] for r in conn.execute("PRAGMA table_info(factors)")}:
+            conn.execute("ALTER TABLE factors ADD COLUMN daily_key TEXT")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_daily_factor ON factors(daily_key)")
         existing_names = {
             r["name"] for r in conn.execute("SELECT name FROM factors").fetchall()
         }
@@ -439,6 +444,7 @@ def save_factor(
     feedback: str | None = None,
     round_no: int | None = None,
     parent_id: int | None = None,
+    daily_key: str | None = None,
 ) -> dict[str, Any]:
     init_factor_db()
     now_iso = datetime.now(CST).isoformat(timespec="seconds")
@@ -471,23 +477,45 @@ def save_factor(
                 now_iso,
             ),
         )
+        if daily_key:
+            conn.execute("UPDATE factors SET daily_key=? WHERE id=?", (daily_key, cur.lastrowid))
+        if status == "active":
+            record_change(conn, "factor", cur.lastrowid, title, "candidate", "active", feedback or "验证晋升")
         conn.commit()
         row = conn.execute("SELECT * FROM factors WHERE id = ?", (cur.lastrowid,)).fetchone()
     return _row_to_dict(row) if row else {}
+
+
+def hibernate_factor(factor_id: int, reason: str) -> bool:
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM factors WHERE id=? AND status='active'", (factor_id,)).fetchone()
+        if not row or row["name"] in {f["name"] for f in SEED_FACTORS}:
+            return False
+        if conn.execute("SELECT COUNT(*) FROM factors WHERE status='active'").fetchone()[0] <= 1:
+            return False
+        conn.execute("UPDATE factors SET status='candidate',updated_at=? WHERE id=?",
+                     (datetime.now(CST).isoformat(), factor_id))
+        record_change(conn, "factor", factor_id, row["title"], "active", "candidate", reason)
+        return True
 
 
 def toggle_factor_status(factor_id: int) -> dict[str, Any]:
     init_factor_db()
     now_iso = datetime.now(CST).isoformat(timespec="seconds")
     with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM factors WHERE id = ?", (factor_id,)).fetchone()
         if not row:
             raise ValueError(f"Factor #{factor_id} not found")
+        if row["status"] == "rejected":
+            raise ValueError("已淘汰因子不能直接启用，请重新研发并验证")
         new_status = "disabled" if row["status"] == "active" else "active"
         conn.execute(
             "UPDATE factors SET status = ?, updated_at = ? WHERE id = ?",
             (new_status, now_iso, factor_id),
         )
+        record_change(conn, "factor", factor_id, row["title"], row["status"], new_status, "手动切换")
         conn.commit()
         updated = conn.execute("SELECT * FROM factors WHERE id = ?", (factor_id,)).fetchone()
     return _row_to_dict(updated) if updated else {}

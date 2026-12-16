@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import math
 import sqlite3
 from typing import Any
@@ -17,7 +18,7 @@ from .factor_engine import (
     update_factor_metrics,
     verify_no_lookahead,
 )
-from .fundamentals_store import load_fundamentals_df
+from .fundamentals_store import point_in_time_fundamentals
 from .quant_universe import POOLS, load_pool_frames
 from .strategy_policy import (
     PortfolioPolicy,
@@ -198,6 +199,7 @@ def _simulate_slice_portfolio(
     take_profit_triggers = 0
     buffer_rotations = 0
     dead_money_exits = 0
+    fund_checks = fund_known = fund_exits = 0
     held_through_count = 0
     anti_chase_filtered = 0
 
@@ -208,12 +210,12 @@ def _simulate_slice_portfolio(
         exit_dt = dates[g + 1 + rebalance_days]
 
         scores = score_df.loc[sig_dt].dropna()
-        buyable_ok = (
-            next_open.loc[sig_dt].notna()
-            & exit_open.loc[sig_dt].notna()
-            & (~unbuyable.loc[sig_dt])
-        )
-        candidates = scores[scores.index.isin(buyable_ok[buyable_ok].index)].sort_values(ascending=False)
+        # Lock ranks before observing trade prices. Blocked slots stay cash.
+        candidates = scores.sort_index().sort_values(ascending=False, kind="stable")
+
+        def can_fill(sym):
+            px = next_open.at[sig_dt, sym]
+            return np.isfinite(px) and px > 0 and not unbuyable.at[sig_dt, sym]
 
         bench_valid = next_open.loc[sig_dt].notna() & exit_open.loc[sig_dt].notna()
         if int(bench_valid.sum()) > 0:
@@ -222,7 +224,9 @@ def _simulate_slice_portfolio(
             b_ret = 0.0
 
         if policy is None:
-            picked = list(candidates.index[:top_k])
+            picked = [s for s in candidates.index[:top_k] if can_fill(s)]
+            if any(not np.isfinite(exit_open.at[sig_dt, s]) or exit_open.at[sig_dt, s] <= 0 for s in picked):
+                raise ValueError("回测入选标的缺少退出行情，无法验证")
             if picked:
                 curr_set = set(picked)
                 if not prev_picks:
@@ -231,9 +235,10 @@ def _simulate_slice_portfolio(
                     turnover = len(curr_set - prev_picks) / max(1, len(curr_set))
                 gross_r = float((exit_open.loc[sig_dt, picked] / next_open.loc[sig_dt, picked] - 1.0).mean())
                 avg_cost = float(np.mean([cost_rate[s] for s in picked]))
-                s_ret = gross_r - turnover * avg_cost
+                s_ret = (gross_r - turnover * avg_cost) * (len(picked) / top_k)
                 prev_picks = curr_set
             else:
+                prev_picks = set()
                 turnover = 0.0
                 s_ret = 0.0
         else:
@@ -257,9 +262,8 @@ def _simulate_slice_portfolio(
                 peak_px = float(st["peak_price"])
                 h_days = int(st["hold_days"])
                 px_in = next_open.loc[sig_dt, sym] if sym in next_open.columns else np.nan
-                px_out = exit_open.loc[sig_dt, sym] if sym in exit_open.columns else np.nan
-                if pd.isna(px_in) or pd.isna(px_out) or float(px_in) <= 0 or entry_px <= 0:
-                    continue
+                if not np.isfinite(px_in) or px_in <= 0 or entry_px <= 0:
+                    raise ValueError("回测持仓缺少开盘行情，无法验证")
                 px_in_f = float(px_in)
                 peak_px = max(peak_px, entry_px, px_in_f)
                 pnl_pct = (px_in_f / entry_px - 1.0) * 100.0
@@ -268,6 +272,10 @@ def _simulate_slice_portfolio(
                 f_rank = rank_lookup.get(sym)
                 f_score = float(sorted_scores.loc[sym]) if sym in sorted_scores.index else None
 
+                flags = panel.get("fundamental_risk_at", {}).get(sig_dt, {})
+                if not is_etf_map.get(sym, False):
+                    fund_checks += 1
+                    fund_known += int(sym in flags)
                 action, _sell_frac, reason = evaluate_holding_exit(
                     pnl_pct,
                     sym in top_rank_set,
@@ -281,12 +289,15 @@ def _simulate_slice_portfolio(
                     deep_rank_cutoff=deep_rank_cutoff,
                     factor_score=f_score,
                     hold_days=h_days,
-                    has_fundamental_risk=False,
+                    has_fundamental_risk=flags.get(sym, False),
+                    rank_available=f_rank is not None,
                 )
                 if action == "sell_full":
                     exited_this_bar.add(sym)
                     if "[L1硬止损]" in reason:
                         stop_loss_triggers += 1
+                    elif "[L2基本面排雷]" in reason:
+                        fund_exits += 1
                     elif "[L3移动止盈]" in reason:
                         trailing_stop_triggers += 1
                     elif "[L5滞涨清理]" in reason:
@@ -313,8 +324,9 @@ def _simulate_slice_portfolio(
 
             new_weights = dict(kept_weights)
             rem_w = max(0.0, 1.0 - sum(new_weights.values()))
+            available_slots = top_k - len(new_weights)
             for sym in candidates.index:
-                if rem_w < 1e-4 or len(new_weights) >= top_k:
+                if rem_w < 1e-4 or available_slots <= 0:
                     break
                 if sym in new_weights or sym in exited_this_bar:
                     continue
@@ -326,6 +338,9 @@ def _simulate_slice_portfolio(
                         if ret5_pct > policy.anti_chase_5d_pct:
                             anti_chase_filtered += 1
                             continue
+                available_slots -= 1
+                if not can_fill(sym):
+                    continue
                 px_in = float(next_open.loc[sig_dt, sym])
                 alloc = min(unit_w, rem_w)
                 new_weights[sym] = alloc
@@ -334,12 +349,16 @@ def _simulate_slice_portfolio(
 
             total_w = sum(new_weights.values())
             if total_w > 1e-8:
-                new_weights = {s: w / total_w for s, w in new_weights.items()}
+                # Keep cash after a reduction. Normalizing would silently buy the sold half back.
+                total_w = min(1.0, total_w)
                 if not prev_weights:
                     turnover = 1.0
                 else:
                     all_syms = set(prev_weights) | set(new_weights)
-                    turnover = 0.5 * sum(abs(new_weights.get(s, 0.0) - prev_weights.get(s, 0.0)) for s in all_syms)
+                    cash_delta = abs(total_w - sum(prev_weights.values()))
+                    turnover = 0.5 * (cash_delta + sum(
+                        abs(new_weights.get(s, 0.0) - prev_weights.get(s, 0.0)) for s in all_syms
+                    ))
 
                 gross_r = 0.0
                 surviving_state: dict[str, dict[str, float]] = {}
@@ -395,6 +414,8 @@ def _simulate_slice_portfolio(
                         else:
                             trailing_stop_triggers += 1
                     else:
+                        if not np.isfinite(px_out) or px_out <= 0:
+                            raise ValueError("回测持仓缺少退出行情，无法验证")
                         sym_ret = px_out / px_in - 1.0
                         surviving_state[sym] = {
                             "entry_price": epx,
@@ -470,7 +491,10 @@ def _simulate_slice_portfolio(
     }
     if policy is not None:
         stats["policy_parity"] = {
-            "parity_version": "QuantDinger-V2.5-6Repo",
+            "parity_version": "asof-v1",
+            "fundamental_checks": fund_checks,
+            "fundamental_known": fund_known,
+            "fundamental_exits": fund_exits,
             "rebalance_mode": policy.rebalance_mode,
             "stop_loss_pct": policy.stop_loss_pct,
             "etf_stop_loss_pct": policy.etf_stop_loss_pct,
@@ -517,7 +541,7 @@ def _summarize_ic(
     oos_icir = (oos_mean / oos_std) if oos_std > 1e-10 else 0.0
     oos_win = float((oos_ic > 0).mean() * 100.0) if len(oos_ic) else 0.0
 
-    hold_mean = float(hold_ic.mean()) if len(hold_ic) else oos_mean
+    hold_mean = float(hold_ic.mean()) if len(hold_ic) else 0.0
     hold_std = float(hold_ic.std()) if len(hold_ic) > 1 else 0.0
     hold_icir = (hold_mean / hold_std) if hold_std > 1e-10 else 0.0
     return {
@@ -550,13 +574,20 @@ def _evaluate_score_three_vaults(
     holdout_str = holdout_date.strftime("%Y-%m-%d")
 
     ic_series = ic_ser if ic_ser is not None else compute_fast_rank_ic(score_df, panel["net_fwd"])
-    ic_stats = _summarize_ic(ic_series, split_date, holdout_date)
+    # The exit for signal t is the open at t+1+h. Exclude labels that
+    # cross a boundary even when a precomputed series was provided.
+    lag = rebalance_days + 1
+    train = dates[:max(0, is_end_idx - lag)]
+    oos = dates[is_end_idx:max(is_end_idx, holdout_idx - lag)]
+    hold = dates[holdout_idx:max(holdout_idx, len(dates) - lag)]
+    valid_ic = ic_series.reindex(train.append(oos).append(hold)).replace([np.inf, -np.inf], np.nan).dropna()
+    ic_stats = _summarize_ic(valid_ic, split_date, holdout_date)
 
     post_is_stats, post_is_rets = _simulate_slice_portfolio(
         score_df,
         panel,
         is_end_idx,
-        len(dates),
+        holdout_idx,
         rebalance_days,
         top_k,
         holdout_date_str=holdout_str,
@@ -573,7 +604,8 @@ def _evaluate_score_three_vaults(
         policy=policy,
         regime_series=regime_series,
     )
-    perm_res = run_permutation_test(score_df, panel["net_fwd"], split_date, n_perms=n_perms)
+    perm_res = run_permutation_test(score_df.reindex(oos), panel["net_fwd"].reindex(oos),
+                                    split_date, n_perms=n_perms)
     dsr_res = compute_deflated_sharpe(post_is_rets, rebalance_days=rebalance_days, n_trials=n_trials)
 
     gate = evaluate_validation_gate(
@@ -589,10 +621,21 @@ def _evaluate_score_three_vaults(
         n_trials=dsr_res["n_trials"],
     )
 
+    def window(signals, end):
+        return {"start": str(signals[0].date()) if len(signals) else None,
+                "last_signal": str(signals[-1].date()) if len(signals) else None,
+                "last_exit": str(dates[end - 1].date()) if len(signals) else None,
+                "ic_days": int(valid_ic.index.isin(signals).sum())}
+
     combined = sanitize_json(
         {
             **ic_stats,
             **post_is_stats,
+            "validation_windows": {"train": window(train, is_end_idx), "oos": window(oos, holdout_idx),
+                                   "holdout": window(hold, len(dates)), "gap": lag,
+                                   "permutation_days": perm_res["n_dates"]},
+            "holdout_periods": holdout_stats["oos_periods"],
+            "holdout_curve": holdout_stats["curve"],
             "holdout_ann_return_pct": holdout_stats["oos_ann_return_pct"],
             "holdout_excess_ann_return_pct": holdout_stats["oos_excess_ann_return_pct"],
             "holdout_sharpe": holdout_stats["oos_sharpe"],
@@ -680,26 +723,6 @@ def _rank_normalize(mat: pd.DataFrame) -> pd.DataFrame:
     return ranked * 2.0 - 1.0
 
 
-def _load_industry_map(symbols: list[str]) -> dict[str, str]:
-    """Read cached symbol -> industry map from Parquet without network calls."""
-    if not symbols:
-        return {}
-    try:
-        df = load_fundamentals_df(symbols=symbols)
-        if df.empty or "industry" not in df.columns:
-            return {}
-        ind_map: dict[str, str] = {}
-        for _, row in df.iterrows():
-            sym = str(row.get("symbol") or "").strip()
-            ind = str(row.get("industry") or "").strip()
-            is_etf = bool(row.get("is_etf", False))
-            if sym and ind and not is_etf:
-                ind_map[sym] = ind
-        return ind_map
-    except Exception:
-        return {}
-
-
 def _winsorize_and_neutralize(
     mat: pd.DataFrame,
     industry_map: dict[str, str] | None = None,
@@ -711,21 +734,13 @@ def _winsorize_and_neutralize(
     cols = list(mat.columns)
 
     ind_groups: list[np.ndarray] = []
-    rest_idx = np.arange(n_cols, dtype=np.int64)
     if industry_neutralize and industry_map:
         buckets: dict[str, list[int]] = {}
-        mapped_set: set[int] = set()
         for j, sym in enumerate(cols):
             ind = industry_map.get(sym)
             if ind:
                 buckets.setdefault(ind, []).append(j)
-                mapped_set.add(j)
-        for idxs in buckets.values():
-            if len(idxs) >= 3:
-                ind_groups.append(np.asarray(idxs, dtype=np.int64))
-            else:
-                mapped_set.difference_update(idxs)
-        rest_idx = np.asarray([j for j in range(n_cols) if j not in mapped_set], dtype=np.int64)
+        ind_groups = [np.asarray(idx, dtype=np.int64) for idx in buckets.values() if len(idx) >= 3]
 
     for i in range(n_rows):
         row = arr[i]
@@ -744,11 +759,6 @@ def _winsorize_and_neutralize(
                 gmask = np.isfinite(gv)
                 if int(np.sum(gmask)) >= 3:
                     row[grp[gmask]] -= float(np.mean(gv[gmask]))
-            if len(rest_idx) >= 3:
-                rv = row[rest_idx]
-                rmask = np.isfinite(rv)
-                if int(np.sum(rmask)) >= 3:
-                    row[rest_idx[rmask]] -= float(np.mean(rv[rmask]))
 
     cleaned = pd.DataFrame(arr, index=mat.index, columns=mat.columns)
     return _rank_normalize(cleaned)
@@ -782,6 +792,19 @@ def _classify_panel_regimes(panel: dict[str, Any]) -> pd.Series:
     return pd.Series(labels, index=panel["dates"], dtype="object")
 
 
+def _market_risk(panel):
+    close = panel["close"].tail(21)
+    daily = close.pct_change(fill_method=None).iloc[1:]
+    valid = (close.notna().all() & (close > 0).all())
+    if len(daily) != 20 or valid.sum() < max(5, len(close.columns) * .6):
+        return {}
+    prices = close.loc[:, valid]
+    vol = daily.loc[:, valid].mean(axis=1).std() * math.sqrt(252) * 100
+    breadth = (prices.iloc[-1] > prices.tail(20).mean()).mean() * 100
+    return {"regime": _classify_panel_regimes(panel).iloc[-1], "ann_vol_pct": _clean_num(vol, 3),
+            "above_ma20_pct": _clean_num(breadth, 1), "symbols": int(valid.sum())}
+
+
 def _read_cached_sentiment_cycle(latest_bar_date: pd.Timestamp) -> tuple[str | None, str | None]:
     """Read locally cached sentiment cycle_stage without network requests."""
     if not DB_PATH.exists():
@@ -804,15 +827,58 @@ def _read_cached_sentiment_cycle(latest_bar_date: pd.Timestamp) -> tuple[str | N
     return None, None
 
 
+def _display_weight_pct(weights):
+    """Largest-remainder rounding for display only. Never used for ranking."""
+    values = np.asarray(weights, dtype=float)
+    if not len(values) or values.sum() <= 0:
+        return [0.] * len(values)
+    exact = values * (1000. / values.sum())
+    units = np.floor(exact).astype(int)
+    missing = 1000 - int(units.sum())
+    units[np.argsort(units - exact, kind="stable")[:missing]] += 1
+    return (units / 10.).tolist()
+
+
+def _cap_positive(weights: np.ndarray) -> np.ndarray:
+    """Redistribute excess proportionally, without reviving zero-weight factors."""
+    free = weights > 0
+    count = int(free.sum())
+    if count < 3:
+        return weights
+    result = weights.copy()
+    while (excess := (result > .35) & free).any():
+        result[excess] = .35
+        free[excess] = False
+        result[free] = weights[free] * ((1 - result[~free].sum()) / weights[free].sum())
+    return result
+
+
+def factor_evidence(values):
+    """Two consecutive blocks of matured, finite IC observations, oldest first."""
+    finite = np.asarray(values, dtype=float)
+    finite = finite[np.isfinite(finite)][-40:]
+    if len(finite) < 40:
+        return {"status": "insufficient", "n": len(finite)}
+    blocks = np.split(finite, 2)
+    means = [float(v.mean()) for v in blocks]
+    wins = [int((v > 0).sum()) for v in blocks]
+    weak = all(m < -.025 and w <= 8 for m, w in zip(means, wins))
+    stable = all(m >= .01 and w >= 11 for m, w in zip(means, wins))
+    return {"n": 40, "means": [round(m, 4) for m in means], "wins": wins,
+            "status": "weak" if weak else "stable" if stable else "mixed"}
+
+
 def _compute_causal_icir_weights_arr(
     ic_window: np.ndarray,
     use_factor_momentum: bool = True,
+    *, adaptive: bool = True,
 ) -> np.ndarray:
     """Compute non-negative factor weights from strictly past IC rows, blending long-term ICIR & 40d Factor Momentum."""
     n_factors = ic_window.shape[1]
     if ic_window.shape[0] <= 2:
         return np.full(n_factors, 1.0 / max(1, n_factors), dtype="float64")
 
+    eligible = np.ones(n_factors, dtype=bool)
     raw = np.zeros(n_factors, dtype="float64")
     for j in range(n_factors):
         col = ic_window[:, j]
@@ -825,14 +891,26 @@ def _compute_causal_icir_weights_arr(
             recent = vals[-40:]
             rsd = float(np.std(recent, ddof=1))
             mom_icir = max(0.0, float(np.mean(recent)) / (rsd + 1e-8))
-            raw[j] = 0.65 * base_icir + 0.35 * mom_icir
+            if adaptive and len(vals) > 40:
+                # Increase the recent share as its mean diverges from the historical IC.
+                drift = abs(float(np.mean(recent) - np.mean(vals))) / (sd + 1e-8)
+                alpha = .35 + .35 * min(1., drift)
+                raw[j] = (1 - alpha) * base_icir + alpha * mom_icir
+            else:
+                raw[j] = 0.65 * base_icir + 0.35 * mom_icir
         else:
             raw[j] = base_icir
+        if adaptive and use_factor_momentum and factor_evidence(vals)["status"] == "weak":
+            raw[j] = 0.
+            eligible[j] = False
 
     total = float(np.sum(raw))
     if total > 1e-8:
-        return raw / total
-    return np.full(n_factors, 1.0 / max(1, n_factors), dtype="float64")
+        weights = raw / total
+        return _cap_positive(weights) if adaptive and use_factor_momentum else weights
+    if eligible.any():
+        return eligible.astype(float) / eligible.sum()
+    return np.zeros(n_factors, dtype="float64")
 
 
 def _combine_norm_mats_row(
@@ -846,9 +924,9 @@ def _combine_norm_mats_row(
     for j, arr in enumerate(norm_arrs):
         row = arr[row_idx]
         ok = np.isfinite(row)
-        any_ok |= ok
         w = float(weights_vec[j])
         if w > 0.0:
+            any_ok |= ok
             acc[ok] += row[ok] * w
     acc[~any_ok] = np.nan
     return acc
@@ -862,6 +940,7 @@ def _build_icir_scores(
     rebalance_days: int,
     *,
     use_factor_momentum: bool = True,
+    adaptive: bool = True,
 ) -> tuple[pd.DataFrame, dict[str, float]]:
     dates = panel["dates"]
     symbols = panel["symbols"]
@@ -872,7 +951,9 @@ def _build_icir_scores(
     )
 
     out = np.full((len(dates), len(symbols)), np.nan, dtype="float64")
-    is_w = _compute_causal_icir_weights_arr(ic_arr[:split_idx], use_factor_momentum=use_factor_momentum)
+    # At the first OOS close, labels through t-h-1 have matured at the open.
+    is_w = _compute_causal_icir_weights_arr(ic_arr[:max(0, split_idx - rebalance_days)],
+                                           use_factor_momentum=use_factor_momentum, adaptive=adaptive)
     for t in range(split_idx):
         out[t] = _combine_norm_mats_row(norm_arrs, t, is_w)
 
@@ -883,8 +964,8 @@ def _build_icir_scores(
     else:
         last_w = is_w
         for t in range(split_idx, len(dates)):
-            cutoff = max(1, t - rebalance_days)
-            last_w = _compute_causal_icir_weights_arr(ic_arr[:cutoff], use_factor_momentum=True)
+            cutoff = max(0, t - rebalance_days)
+            last_w = _compute_causal_icir_weights_arr(ic_arr[:cutoff], use_factor_momentum=True, adaptive=adaptive)
             out[t] = _combine_norm_mats_row(norm_arrs, t, last_w)
         weights = {fn: float(w) for fn, w in zip(feat_names, last_w)}
 
@@ -917,6 +998,7 @@ def _build_prism_moe_scores(
 
     def _fit_expert_table(ic_hist: np.ndarray, reg_hist: np.ndarray) -> tuple[np.ndarray, dict[str, np.ndarray], dict[str, int]]:
         w_global = _compute_causal_icir_weights_arr(ic_hist, use_factor_momentum=use_factor_momentum)
+        veto = np.array([factor_evidence(c)["status"] == "weak" for c in ic_hist.T]) if use_factor_momentum else None
         experts: dict[str, np.ndarray] = {}
         counts: dict[str, int] = {}
         for r in regimes:
@@ -927,14 +1009,18 @@ def _build_prism_moe_scores(
                 w_reg = _compute_causal_icir_weights_arr(ic_hist[mask], use_factor_momentum=use_factor_momentum)
                 alpha = min(0.75, n_r / 40.0)
                 w_blend = alpha * w_reg + (1.0 - alpha) * w_global
+                if veto is not None:
+                    w_blend[veto] = 0.
                 s = float(np.sum(w_blend))
-                experts[r] = (w_blend / s) if s > 1e-8 else w_global
+                blended = (w_blend / s) if s > 1e-8 else w_global
+                experts[r] = _cap_positive(blended) if use_factor_momentum else blended
             else:
                 experts[r] = w_global
         return w_global, experts, counts
 
     out = np.full((len(dates), len(symbols)), np.nan, dtype="float64")
-    is_global, is_experts, _ = _fit_expert_table(ic_arr[:split_idx], reg_arr[:split_idx])
+    mature = max(0, split_idx - rebalance_days)
+    is_global, is_experts, _ = _fit_expert_table(ic_arr[:mature], reg_arr[:mature])
     for t in range(split_idx):
         r_t = str(reg_arr[t])
         w_t = is_experts.get(r_t, is_global)
@@ -959,7 +1045,7 @@ def _build_prism_moe_scores(
     latest_experts = is_experts
     latest_counts: dict[str, int] = {r: 0 for r in regimes}
     for t in range(split_idx, len(dates)):
-        cutoff = max(1, t - rebalance_days)
+        cutoff = max(0, t - rebalance_days)
         w_global, experts, counts = _fit_expert_table(ic_arr[:cutoff], reg_arr[:cutoff])
         r_t = effective_live_regime if t == len(dates) - 1 else str(reg_arr[t])
         w_t = experts.get(r_t, w_global)
@@ -990,11 +1076,26 @@ def _build_prism_moe_scores(
     return score_df, weights, regime_ser, moe_diag
 
 
+def _new_lgbm(n_jobs=None):
+    return LGBMRegressor(
+        n_estimators=80,
+        max_depth=4,
+        learning_rate=0.05,
+        num_leaves=15,
+        min_child_samples=15,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        random_state=42,
+        verbosity=-1, n_jobs=n_jobs,
+    )
+
+
 def _build_lgbm_walk_forward_scores(
     norm_mats: dict[str, pd.DataFrame],
     panel: dict[str, Any],
     split_idx: int,
     rebalance_days: int,
+    *, n_jobs=None,
 ) -> tuple[pd.DataFrame, dict[str, float]]:
     dates = panel["dates"]
     symbols = panel["symbols"]
@@ -1019,17 +1120,7 @@ def _build_lgbm_walk_forward_scores(
             return pd.DataFrame(index=pred_slice, columns=symbols, dtype="float64"), None
         X_tr = train_df[feat_names].fillna(0.0).to_numpy(dtype="float32")
         y_tr = train_df["target"].to_numpy(dtype="float32")
-        model = LGBMRegressor(
-            n_estimators=80,
-            max_depth=4,
-            learning_rate=0.05,
-            num_leaves=15,
-            min_child_samples=15,
-            subsample=0.8,
-            colsample_bytree=0.8,
-            random_state=42,
-            verbosity=-1,
-        )
+        model = _new_lgbm(n_jobs)
         model.fit(X_tr, y_tr)
 
         sub = feat_df[dt_vals.isin(pred_slice)]
@@ -1101,7 +1192,10 @@ def run_multi_factor_screener(
     dates = panel["dates"]
     split_idx = int(len(dates) * 0.55)
     total_trials = max(1, len(list_factors()))
-    industry_map = _load_industry_map(panel["symbols"]) if industry_neutralize else {}
+    risk_at, industry_at = point_in_time_fundamentals(panel["symbols"], dates)
+    panel["fundamental_risk_at"] = risk_at
+    industry_map = industry_at.get(dates[-1], {}) if industry_neutralize else {}
+    coverage = []
 
     factor_mats: dict[str, pd.DataFrame] = {}
     norm_mats: dict[str, pd.DataFrame] = {}
@@ -1109,6 +1203,7 @@ def run_multi_factor_screener(
     factor_summaries: list[dict[str, Any]] = []
     title_by_name: dict[str, str] = {}
 
+    rejected_factors = []
     for f in active_factors:
         try:
             f_metrics, mat = evaluate_factor_with_matrix(
@@ -1118,27 +1213,37 @@ def run_multi_factor_screener(
                 rebalance_days=rebalance_days,
                 top_k=min(5, top_k),
                 panel=panel,
-                verify_lookahead=False,
+                verify_lookahead=True,
                 n_trials=total_trials,
                 n_perms=80,
             )
             update_factor_metrics(int(f["id"]), f_metrics)
-        except Exception:
+        except Exception as exc:
+            rejected_factors.append({"name": f["name"], "reason": str(exc)[:180]})
             continue
 
         fname = f["name"]
         title_by_name[fname] = f["title"]
         factor_mats[fname] = mat
-        norm_mats[fname] = _winsorize_and_neutralize(
-            mat,
-            industry_map=industry_map,
-            industry_neutralize=bool(industry_neutralize and industry_map),
-        )
+        normalized = _winsorize_and_neutralize(mat, industry_neutralize=False)
+        if industry_neutralize:
+            for dt, mapping in industry_at.items():
+                if dt in mat.index:
+                    normalized.loc[dt] = _winsorize_and_neutralize(mat.loc[[dt]], mapping).iloc[0]
+        counts = {}
+        for sym, value in mat.loc[dates[-1]].items():
+            sector = industry_map.get(sym)
+            if sector and np.isfinite(value):
+                counts[sector] = counts.get(sector, 0) + 1
+        valid_counts = [n for n in counts.values() if n >= 3]
+        coverage.append((sum(valid_counts), len(valid_counts)))
+        norm_mats[fname] = normalized
         ic_by_factor[fname] = compute_fast_rank_ic(norm_mats[fname], panel["net_fwd"])
 
         factor_summaries.append(
             {
                 "id": f["id"],
+                "code_hash": hashlib.sha256(f["code"].encode()).hexdigest(),
                 "name": fname,
                 "title": f["title"],
                 "category": f["category"],
@@ -1185,11 +1290,25 @@ def run_multi_factor_screener(
             rebalance_days=rebalance_days,
         )
 
-    for fs in factor_summaries:
-        fs["weight_pct"] = round(weights.get(fs["name"], 0.0) * 100.0, 1)
+    weight_method = ("lgbm-importance" if model_type == "lgbm" else
+                     "adaptive-icir-v3" if use_factor_momentum else "icir-no-momentum")
+    cutoff = max(0, len(panel["dates"]) - 1 - rebalance_days)
+    mature_ic = np.column_stack([ic_by_factor[k].reindex(panel["dates"]).values[:cutoff] for k in norm_mats])
+    legacy_pct = _display_weight_pct(_compute_causal_icir_weights_arr(mature_ic, adaptive=False))
+    display_pct = _display_weight_pct([weights.get(fs["name"], 0.) for fs in factor_summaries])
+    for j, fs in enumerate(factor_summaries):
+        col = mature_ic[:, j]
+        recent = col[np.isfinite(col)][-40:]
+        fs["recent_ic"] = round(float(recent.mean()), 4) if len(recent) else None
+        fs["recent_n"] = len(recent)
+        fs["evidence"] = factor_evidence(col)
+        if model_type == "icir" and use_factor_momentum:
+            fs["legacy_weight_pct"] = legacy_pct[j]
+        fs["weight_pct"] = display_pct[j]
+        fs["weight_raw"] = float(weights.get(fs["name"], 0.))
 
     policy = PortfolioPolicy(
-        rebalance_mode="active_rotation" if rebalance_mode == "active_rotation" else "balanced"
+        rebalance_mode=rebalance_mode if rebalance_mode in ("adaptive", "active_rotation") else "balanced"
     )
     composite_eval, _ = _evaluate_score_three_vaults(
         composite,
@@ -1254,15 +1373,24 @@ def run_multi_factor_screener(
             "pool_label": POOLS[pool_id]["label"],
             "pool_size": len(panel["symbols"]),
             "sync_errors_count": len(sync_errors),
+            "stale_symbols": [
+                key for key, frame in panel["frames"].items()
+                if frame["date"].iloc[-1] != latest_dt or meta.get(key, {}).get("source") == "cached_stale"
+            ],
             "model_type": model_type,
             "rebalance_days": rebalance_days,
             "top_k": top_k,
             "industry_neutralize": bool(industry_neutralize),
+            "market_risk": _market_risk(panel),
             "industry_mapped_count": len(industry_map),
+            "industry_neutralized_count": min((n for n, _ in coverage), default=0),
+            "industry_group_count": min((g for _, g in coverage), default=0),
             "use_factor_momentum": bool(use_factor_momentum),
             "rebalance_mode": policy.rebalance_mode,
             "regime_moe": regime_moe,
+            "weight_method": weight_method,
             "active_factors": factor_summaries,
+            "rejected_factors": rejected_factors,
             "top_picks": top_picks,
             "all_ranks": all_ranks,
             "backtest": composite_eval,

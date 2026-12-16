@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import uuid
 import os
 import random
 import sys
@@ -12,6 +13,7 @@ import numpy as np
 import pandas as pd
 import torch
 
+from .trading_calendar import future_sessions
 from .config import (
     KRONOS_DIR,
     KRONOS_MAX_CONTEXT,
@@ -81,7 +83,7 @@ class KronosService:
         x_df = hist_slice[["open", "high", "low", "close", "volume", "amount"]].copy()
         x_timestamp = pd.Series(pd.to_datetime(hist_slice["date"]))
         last_date = pd.Timestamp(hist_slice["date"].iloc[-1])
-        future_dates = pd.bdate_range(start=last_date + pd.Timedelta(days=1), periods=pred_len)
+        future_dates = future_sessions(last_date, pred_len)
         y_timestamp = pd.Series(future_dates)
 
         seed: int | None = None
@@ -176,6 +178,7 @@ class KronosService:
             calibration = calibrate_kronos_prediction(
                 symbol=parsed.canonical_key,
                 horizon_days=pred_len,
+                base_date=last_date.strftime("%Y-%m-%d"),
                 raw_expected_return_pct=raw_exp_ret,
                 raw_up_probability=round(up_prob, 4),
             )
@@ -191,6 +194,7 @@ class KronosService:
             "device": self._device,
             "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU",
             "last_date": last_date.strftime("%Y-%m-%d"),
+            "fallback_bar": bool(df.attrs.get("fallback_bar")),
             "last_close": round(last_close, decimals),
             "prev_close": round(prev_close, decimals),
             "today_change_pct": today_change_pct,
@@ -225,9 +229,9 @@ class KronosService:
         force_refresh: bool = False,
     ) -> dict[str, Any]:
         """Run a single GPU pass up to max(horizons) and slice exact metrics per horizon."""
-        clean_horizons = sorted({max(1, min(int(h), 20)) for h in (horizons or [1, 3, 5])})
+        clean_horizons = sorted({max(1, min(int(h), 20)) for h in (horizons or [1, 2, 3, 5])})
         if not clean_horizons:
-            clean_horizons = [1, 3, 5]
+            clean_horizons = [1, 2, 3, 5]
         max_h = max(clean_horizons)
         lookback = max(30, min(lookback, 400))
         sample_count = max(3, min(sample_count, 20))
@@ -238,7 +242,7 @@ class KronosService:
         x_df = hist_slice[["open", "high", "low", "close", "volume", "amount"]].copy()
         x_timestamp = pd.Series(pd.to_datetime(hist_slice["date"]))
         last_date = pd.Timestamp(hist_slice["date"].iloc[-1])
-        future_dates = pd.bdate_range(start=last_date + pd.Timedelta(days=1), periods=max_h)
+        future_dates = future_sessions(last_date, max_h)
         y_timestamp = pd.Series(future_dates)
 
         seed: int | None = None
@@ -309,6 +313,7 @@ class KronosService:
                 h_cal = calibrate_kronos_prediction(
                     symbol=parsed.canonical_key,
                     horizon_days=h,
+                    base_date=last_date.strftime("%Y-%m-%d"),
                     raw_expected_return_pct=med_ret,
                     raw_up_probability=round(up_prob, 4),
                 )
@@ -340,6 +345,7 @@ class KronosService:
             "base_close": round(last_close, decimals),
             "sample_count": sample_count,
             "horizons": horizon_results,
+            "fallback_bar": bool(df.attrs.get("fallback_bar")),
         }
 
     def batch_forecast_watchlist(
@@ -354,9 +360,9 @@ class KronosService:
         from .review_db import DuplicatePredictionError, list_watchlist, record_prediction
 
         t0 = time.perf_counter()
-        clean_horizons = sorted({max(1, min(int(h), 20)) for h in (horizons or [1, 3, 5])})
+        clean_horizons = sorted({max(1, min(int(h), 20)) for h in (horizons or [1, 2, 3, 5])})
         if not clean_horizons:
-            clean_horizons = [1, 3, 5]
+            clean_horizons = [1, 2, 3, 5]
 
         targets: list[tuple[str, str | None]] = []
         if symbols:
@@ -380,7 +386,7 @@ class KronosService:
                     sym,
                     horizons=clean_horizons,
                     sample_count=sample_count,
-                    force_refresh=bool(overwrite),
+                    force_refresh=bool(overwrite or (auto_lock and 2 in clean_horizons)),
                 )
                 disp_name = res["name"]
                 if (not disp_name or disp_name == res["symbol"]) and w_name:
@@ -388,6 +394,9 @@ class KronosService:
                     res["name"] = disp_name
 
                 horizon_statuses: list[dict[str, Any]] = []
+                if auto_lock and res["fallback_bar"]:
+                    raise ValueError("仅取得回退行情，跳过锁定预测")
+                batch_key = uuid.uuid4().hex
                 for h_item in res["horizons"]:
                     rec_status = "preview"
                     rec_id = None
@@ -406,11 +415,16 @@ class KronosService:
                             "resistance_price": h_item["resistance_price"],
                             "confidence": h_item["confidence"],
                             "source_engine": "Kronos-GPU",
+                            "global_context": {
+                                "schema": "kronos-lock-v1", "model": KRONOS_MODEL_ID,
+                                "samples": res["sample_count"], "p10": h_item.get("p10_return_pct"),
+                                "p90": h_item.get("p90_return_pct"), "calibration": h_item.get("calibration"),
+                            },
                             "rationale": h_item["rationale"],
                             "overwrite": overwrite,
                         }
                         try:
-                            saved = record_prediction(payload)
+                            saved = record_prediction(payload, batch_key=batch_key)
                             rec_id = saved.get("id")
                             if saved.get("overwritten"):
                                 overwritten_count += 1

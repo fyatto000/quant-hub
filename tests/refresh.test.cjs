@@ -1,0 +1,301 @@
+// Run with node --test tests/refresh.test.cjs. No browser, network or live database.
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+function loadPage() {
+  const elements = new Map();
+  const context = vm.createContext({
+    window: { addEventListener() {} },
+    document: {
+      body: {classList: {add(){}, remove(){}, toggle(){}}},
+      querySelectorAll: () => [],
+      getElementById(id) {
+      if (!elements.has(id)) elements.set(id, {
+        addEventListener() {},
+        classList: { contains: () => false },
+        children: [],
+        style: { setProperty() {} }, dataset: {},
+        querySelector: () => null, querySelectorAll: () => [],
+      });
+      return elements.get(id);
+    }},
+    requestAnimationFrame() {},
+    localStorage: { getItem: () => null },
+  });
+  const run = code => vm.runInContext(code, context);
+  const load = name => run(readFileSync(path.join(__dirname, "../frontend", name), "utf8"));
+  load("app.js");
+  return { context, run, load, state: context.window.quantHub.state };
+}
+
+test("the live poll preserves a stationary workbench and renders changed bars", () => {
+  const {run, state, context} = loadPage();
+  let renders = 0;
+  context.renderChart = ({preserveZoom}) => { assert.ok(preserveZoom); renders++; };
+  context.updateCloseKpi = () => {};
+  state.canonicalKey = "XSHG:600519";
+  state.displayIndex = null;
+  state.histBars = [{date:"2026-12-14", close:10}];
+  const update = close => run(`applyLoadedSymbolData({
+    canonical_key:state.canonicalKey, bars:[{date:"2026-12-14",close:${close}}]
+  }, {silentLive:true})`);
+  update(10);
+  update(10);
+  assert.equal(renders,0);
+  update(11);
+  assert.equal(renders,1);
+  assert.equal(state.histBars[0].close,11);
+});
+
+test("dashboard reuses a chart and updates only when its inputs change", () => {
+  const {run,context} = loadPage();
+  let mounts=0;
+  context.window.echarts = {init() {
+    mounts++;
+    return {getWidth:()=>320, getHeight:()=>180};
+  }};
+  const plot = value => run(`dashboardChart("focus",{clientWidth:320,clientHeight:180}, [${value}])`);
+  const chart = plot(10);
+  assert.ok(chart);
+  assert.equal(plot(10),null);
+  assert.equal(plot(11),chart);
+  assert.equal(mounts,1);
+});
+
+test("independent hub replies do not remount the current nebula chart", () => {
+  const {run,context,state,load} = loadPage();
+  let mounts=0;
+  context.Atlas = {stars(){},paintCore(){},icon:()=>"", closeChart(){}, resizeChart(){}, mountChart(){mounts++;}};
+  state.canonicalKey = "XSHG:600519";
+  state.histBars = [{date:"2026-12-14",close:10}];
+  run('document.getElementById("tab-nebula").classList.contains = () => true');
+  load("nebula_ui.js");
+  context.document.getElementById("nebula-hub-col").children = Array.from({length:9}, () => ({
+    classList: {toggle(){}}, setAttribute(){}, querySelector: () => ({}),
+  }));
+  context.window.nebulaUI.init();
+  for(let i=0; i<8; i++){
+    state.sentimentData = {latest:{sentiment_score:i}};
+    context.window.nebulaUI.refresh();
+  }
+  assert.equal(mounts,1);
+  state.histBars = [{date:"2026-12-14",close:11}];
+  context.window.nebulaUI.refresh();
+  assert.equal(mounts,2);
+});
+
+test("paper plan explains validation failures even when a price exit remains", () => {
+  const {run} = loadPage();
+  const html = run(`renderPaperAutoPlan({
+    dry_run:true, audit_id:17, pool_id:"ashare_core",
+    execution_gate: {allow_buy:false, grade:"C", reasons:["组合验证未通过（C）"],
+      validation_reasons:["样本外 <0.01"], expected_trade_date:"2026-12-15"},
+    sell_plan:[{symbol:"XSHG:600519",name:"测试",qty:100,ref_price:10,est_amount:1000,reason:"止损"}]
+  }); $("paper-auto-plan").innerHTML`);
+  assert.match(html,/暂停开仓和加仓/);
+  assert.match(html,/预览 #17/);
+  assert.match(html,/组合验证未通过/);
+  assert.match(html,/样本外 &lt;0.01/);
+  assert.match(html,/卖出 测试/);
+  assert.doesNotMatch(html,/预算不足|自动实盘/);
+});
+
+test("paper audit shows interrupted runs distinctly from zero fills and previews", () => {
+  const {run} = loadPage();
+  const html = run(`renderPaperAudit([null, 0, 1].map((executed,i) => ({
+    id:i, dry_run:i===2, created_at:"2026-12-15T16:00:00+08:00", allow_buy:false,
+    reasons:["<bad>"], executed, blocked:0, model_type:"icir", pool_id:"ashare_core", grade:"D"
+  }))); $("paper-audit-rows").innerHTML`);
+  assert.match(html,/执行结果待核实/);
+  assert.match(html,/成交 0 笔/);
+  assert.match(html,/预览/);
+  assert.match(html,/&lt;bad&gt;/);
+});
+
+test("forecast exits remain visible when new buys are gated and preserve alert-only meaning", () => {
+  const {run} = loadPage();
+  const html = run(`renderPaperAutoPlan({pool_id:"ashare_core",dry_run:true,
+    execution_gate:{allow_buy:false,grade:"D",reasons:["组合验证未通过"]},
+    forecast_exits:[{name:"测试<持仓>",note:"净盈利 134.88",mode:"alert",triggered:true}]
+  }); $("paper-auto-plan").innerHTML`);
+  assert.match(html,/预测止盈 · 1 只满足条件/);
+  assert.match(html,/测试&lt;持仓&gt; · 仅提示 · 净盈利 134.88/);
+  assert.match(html,/暂停开仓和加仓/);
+  assert.doesNotMatch(html,/auto-plan-item sell/);
+});
+
+test("the paper page sends the adaptive exit selection and preview flag", async () => {
+  const {run,context,state} = loadPage();
+  state.paperAccountId = 4;
+  context.fetch = async (url, options) => {
+    assert.equal(url,"/api/paper/accounts/4/auto-trade");
+    const body = JSON.parse(options.body);
+    assert.equal(body.forecast_exit_mode,"adaptive");
+    assert.equal(body.dry_run,true);
+    return {ok:true, json:async()=>({audit_id:42,dry_run:true,execution_gate:{allow_buy:true,reasons:[]}})};
+  };
+  await run("runPaperAutoTrade(true)");
+  assert.match(run('$("paper-auto-plan").innerHTML'),/预览 #42/);
+});
+
+test("evolution history escapes descriptions, distinguishes seed protection and limits reverts", () => {
+  const { run } = loadPage();
+  run(`renderEvolutionHub({
+    factor_rolling_audit: {items:[{name:"seed", title:"test", is_seed:true, samples:40}]},
+    versions: [{id:7,prior:"candidate",current:"active",created_at:"2026-12-15",label:"<tag>",reason:"<script>",can_revert:1},
+               {id:8,prior:"1",current:"2",created_at:"2026-12-15",label:"weights",reason:"",reverted_at:"today"}]
+  })`);
+  const html = run('$("ev-versions").innerHTML');
+  assert.match(html, /data-revert="7"/);
+  assert.doesNotMatch(html, /<tag>|<script>|data-revert="8"/);
+  assert.match(html, /已回退/);
+  assert.match(run('$("ev-fac-health-list").innerHTML'), /40\/40 · 种子免休眠/);
+});
+
+test("scheduler displays a failed research step", () => {
+  const { run } = loadPage();
+  run('renderSchedulerSummary({last_run_at:"today", last_result:{steps:{daily_evolution:{ok:false,error:"行情未齐"}}}})');
+  assert.match(run('$("sched-last-summary").textContent'), /行情未齐/);
+});
+
+test("comparison separates holdout and forward results and escapes basket symbols", () => {
+  const { run } = loadPage();
+  run(`renderLab({
+    rows:[{model:"prism_moe", label:"PRISM", gaps:[3,1,2,2,-1], wins:4, holdout_return:-1, status:"留出淘汰"}],
+    folds:Array(5).fill({start:"2026-12-01",end:"2026-12-15"}), qualified:false, same_factors:true,
+    history:{signal:"2026-12-15", settled:0, last_baskets:{seed:[{symbol:"<bad>"}]}},
+    coverage:{eligible:37,groups:8,industry_days:1}, size:60, training_days:359
+  })`);
+  const history = run('$("lab-history").innerHTML');
+  assert.match(history, /尚无已到期/);
+  assert.doesNotMatch(history, /<bad>/);
+  const results = run('$("lab-results").innerHTML');
+  assert.match(results, /留出淘汰/);
+  assert.match(results, /暂不能衡量/);
+  assert.match(results, /37\/60/);
+});
+
+test("comparison preview does not record a new cohort", async () => {
+  const { context, run } = loadPage();
+  let posted;
+  context.fetch = async (url, opts) => {
+    posted = JSON.parse(opts.body);
+    return {ok:false, json: async () => ({detail:"缺少行情"})};
+  };
+  await run('$("lab-pool").value="ashare_peer"; $("lab-horizon").value="5"; updateLab("review")');
+  assert.deepEqual(posted, {pool:"ashare_peer",horizon:5,track:false});
+  assert.equal(run('$("lab-track").disabled'), false);
+  assert.match(run('$("lab-status").textContent'), /缺少行情/);
+});
+
+test("portfolio limits show escaped exposures and a distinct drawdown halt", () => {
+  const {run} = loadPage();
+  const html = run(`portfolioRiskHtml({valid:true, label:"弱势防御", paused:true, effective_mode:"balanced",
+    drawdown_pct:12, pause_pct:10, target_pct:20, before_pct:38, projected_pct:22,
+    industry_limit_pct:18, before_groups:{"<行业>":38}, projected_groups:{"<行业>":22},
+    skipped:["<无效>"], notes:["T+1 冻结"]})`);
+  assert.match(html,/回撤暂停买入/);
+  assert.match(html,/38.0% → 22.0%/);
+  assert.match(html,/risk-sector excess/);
+  assert.match(html,/&lt;行业&gt;/);
+  assert.match(html,/T\+1 冻结/);
+  assert.doesNotMatch(html,/<无效>|<行业>/);
+});
+
+test("portfolio trimming is opt-in and independent from forecast exits", async () => {
+  const {run,context} = loadPage();
+  const calls = [];
+  context.fetch = async (url, opts) => {
+    calls.push(JSON.parse(opts.body));
+    return {ok:true,json:async()=>({dry_run:true,execution_gate:{allow_buy:true,reasons:[]}})};
+  };
+  await run('$("p-auto-mode").value="adaptive";runPaperAutoTrade(true)');
+  await run('$("p-trim-excess").checked=true;$("p-forecast-exit").value="off";runPaperAutoTrade(true)');
+  assert.equal(calls[0].trim_excess,false);
+  assert.equal(calls[1].trim_excess,true);
+  assert.equal(calls[1].rebalance_mode,"adaptive");
+  assert.equal(calls[1].forecast_exit_mode,"off");
+});
+
+test("paired diagnostics show warnings, separate effects and escape control names", () => {
+  const {run} = loadPage();
+  run(`renderLabHistory({settled:0,last_control:[{symbol:"<bad>"}],
+    health:{icir:{status:"alert",n:6,mean_pp:-1.8,worst_pp:-3,wins:1}},
+    evaluation:{factors:{n:0},weighting:{n:1,mean_pp:.2,worst_pp:.2,wins:1}}})`);
+  const html = run('$("lab-history").innerHTML');
+  assert.match(html,/持续落后/);
+  assert.match(html,/动态调权/);
+  assert.match(html,/样本不足/);
+  assert.match(html,/均差 \+0.20/);
+  assert.doesNotMatch(html,/<bad>/);
+});
+
+test("ledger reconciles costs, flags unmatched entries and escapes symbols", () => {
+  const {run} = loadPage();
+  const html = run(`performanceHtml({reconciled:false,difference:8,unmatched:["<x>"],
+    total:{price_pnl:90,commission:5,tax:1,slippage:4,net:80},
+    sources:[{key:"unlinked",realized:80,unrealized:0,cost:10,net:80,contribution_pp:.1}],
+    symbols:[{key:"<x>",realized:80,unrealized:0,cost:10,net:80,contribution_pp:.1}]})`);
+  assert.match(html,/待核对/);
+  assert.match(html,/未关联/);
+  assert.match(html,/0.1000/);
+  assert.doesNotMatch(html,/<x>|NaN/);
+  const costs = run(`portfolioRiskHtml({max_roundtrip_bps:35,cost_rejections:[{}],
+    estimated_roundtrip:2,estimated_sell_cost:3})`);
+  assert.match(costs,/35 bp · 跳过 1 笔/);
+});
+
+test("forward quality distinguishes neutral calls, coverage and locked pairs", () => {
+  const {run} = loadPage();
+  const html = run(`qualityHtml([{engine:"<engine>",horizon:1, excluded:0,interval_n:0,interval_pct:null,
+    raw:{samples:20,days:1,calls:18,hits:7,direction_pct:38.89,coverage_pct:90,mae:1.5,mae_n:20,brier:.36,brier_n:20},
+    adjusted:{samples:0}}])`);
+  assert.match(html,/7\/18/);
+  assert.match(html,/预测日不足/);
+  assert.match(html,/90.0%/);
+  assert.doesNotMatch(html,/<engine>|NaN|配对校准/);
+});
+
+test("P6 shows all failures and the scope of a forward suspension", () => {
+  const {run} = loadPage();
+  const html = run(`validationHtml({backtest:{validation_windows:{train:{ic_days:100},oos:{ic_days:40},
+    holdout:{ic_days:30},gap:6,permutation_days:40},validation_gate:{reasons:["样本外","留出失败","<x>"]}},
+    active_factors:[{name:"<factor>",weight_pct:0,evidence:{means:[-.04,-.06],wins:[7,4],status:"weak"}}]})`);
+  assert.match(html,/留出失败/);
+  assert.match(html,/持续偏弱/);
+  assert.match(html,/剔除 6/);
+  assert.doesNotMatch(html,/<factor>|<x>/);
+  const monitor = run(`labDiagnostics({protocol:"paired-v3",horizon:5,
+    health:{icir:{paused:true,status:"normal",n:6,mean_pp:-.5,wins:2,worst_pp:-2}},
+    evaluation:{factors:{n:0},weighting:{n:0}}})`);
+  assert.match(monitor,/同版暂停买入/);
+});
+
+test("long-window experiment stays independent from frozen strategies and flags incomplete samples", async () => {
+  const {context,run} = loadPage();
+  let request;
+  context.fetch = async (url,opts) => {
+    request = [url,JSON.parse(opts.body)];
+    return {ok:true,json:async()=>({
+      pool:"ashare_peer",horizon:10,size:60,dates:800,asof:"2026-12-15",from:"2023-08-25",state:"震荡",
+      counts:{oos:17,holdout:14},delta:{oos:0,holdout:3.123},similar:44,weight_pct:{icir:34,lgbm:33,prism_moe:33},
+      rows:[{id:"ensemble",label:"状态融合",oos:51.9,holdout:-10.755,grade:"B",positive:5,drawdown:-12,
+          passed:true,reasons:["<bad>"]}],trials:13,coverage:{industry_days:0},window:252,refit_step:20,
+      sources:{tencent:59,sina:1},factor_count:2,unique_count:2,by_state:[],
+      refits:[{date:"today", first_train:"start",last_train:"end",train_rows:250,
+        kept:["<x>"],dropped:[{name:"other",reason:"<why>"}]}],gaps:[{day:"day",reason:"<gap>"}]
+    })};
+  };
+  await run('$("lab-history").innerHTML="已冻结"; $("lab-pool").value="ashare_peer"; $("lab-horizon").value="10"; updateLab("ensemble")');
+  assert.deepEqual(request,["/api/quant/ensemble",{pool:"ashare_peer",horizon:10}]);
+  assert.equal(run('$("lab-history").innerHTML'),"已冻结");
+  assert.equal(run('$("lab-track").disabled'),false);
+  const html=run('$("lab-results").innerHTML');
+  assert.match(html,/共同排除 1 期/);
+  assert.match(html,/状态融合/);
+  assert.match(html,/3.12 个百分点/);
+  assert.doesNotMatch(html,/<bad>|<x>|<why>|<gap>|NaN/);
+});

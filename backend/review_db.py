@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pandas as pd
 
+from .prediction_quality import quality_report
+from .trading_calendar import future_sessions
 from .config import DATA_DIR, DB_PATH
 from .market_data import KNOWN_SYMBOL_NAMES, fetch_daily_ohlcv, parse_symbol, resolve_chinese_name
 
@@ -69,6 +72,11 @@ def init_db() -> None:
             )
             """
         )
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(predictions)")}
+        if "batch_key" not in columns:
+            conn.execute("ALTER TABLE predictions ADD COLUMN batch_key TEXT")
+        if "sentiment_at_lock" not in columns:
+            conn.execute("ALTER TABLE predictions ADD COLUMN sentiment_at_lock REAL")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS app_meta (
@@ -110,7 +118,7 @@ def init_db() -> None:
 
 
 def _next_business_date(base_date: str, horizon_days: int) -> str:
-    dates = pd.bdate_range(start=pd.Timestamp(base_date) + pd.Timedelta(days=1), periods=max(1, horizon_days))
+    dates = future_sessions(base_date, max(1, horizon_days))
     return dates[-1].strftime("%Y-%m-%d")
 
 
@@ -127,7 +135,21 @@ def _engine_label(family: str) -> str:
     return {"kronos": "Kronos", "trading_agents": "AI研判", "manual": "手动"}.get(family, family)
 
 
-def record_prediction(payload: dict[str, Any]) -> dict[str, Any]:
+def known_sentiment(conn: sqlite3.Connection, base_date: str, as_of: datetime) -> float | None:
+    """Only use a reconciled observation already available at this prediction time."""
+    try:
+        row = conn.execute(
+            "SELECT fetched_at, sentiment_score FROM market_sentiment_daily WHERE trade_date=? AND limits_reconciled=1",
+            (base_date,),
+        ).fetchone()
+        if row and datetime.fromisoformat(row[0]) <= as_of and 0 <= float(row[1]) <= 100:
+            return float(row[1])
+    except (sqlite3.OperationalError, TypeError, ValueError):
+        pass
+    return None
+
+
+def record_prediction(payload: dict[str, Any], *, batch_key: str | None = None) -> dict[str, Any]:
     init_db()
     parsed = parse_symbol(payload["symbol"])
     base_date = payload.get("base_date")
@@ -153,6 +175,7 @@ def record_prediction(payload: dict[str, Any]) -> dict[str, Any]:
     global_json = json.dumps(global_ctx, ensure_ascii=False) if global_ctx is not None else None
 
     with _connect() as conn:
+        sentiment = known_sentiment(conn, base_date, datetime.fromisoformat(now_iso))
         pending_same = conn.execute(
             """
             SELECT id, base_date, target_date, horizon_days, source_engine
@@ -180,7 +203,7 @@ def record_prediction(payload: dict[str, Any]) -> dict[str, Any]:
                 SET created_at = ?, name = ?, base_date = ?, base_close = ?, target_date = ?,
                     direction = ?, expected_return_pct = ?, up_probability = ?, support_price = ?,
                     resistance_price = ?, stop_loss_price = ?, confidence = ?, source_engine = ?,
-                    rationale = ?, global_context_json = ?
+                    rationale = ?, global_context_json = ?, batch_key = ?, sentiment_at_lock = ?
                 WHERE id = ?
                 """,
                 (
@@ -198,7 +221,7 @@ def record_prediction(payload: dict[str, Any]) -> dict[str, Any]:
                     payload.get("confidence") or "medium",
                     incoming_source,
                     updated_rationale,
-                    global_json,
+                    global_json, batch_key, sentiment,
                     dup["id"],
                 ),
             )
@@ -210,8 +233,8 @@ def record_prediction(payload: dict[str, Any]) -> dict[str, Any]:
             INSERT INTO predictions (
                 created_at, symbol, name, base_date, base_close, horizon_days, target_date,
                 direction, expected_return_pct, up_probability, support_price, resistance_price,
-                stop_loss_price, confidence, source_engine, rationale, global_context_json, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+                stop_loss_price, confidence, source_engine, rationale, global_context_json, batch_key, sentiment_at_lock, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
             """,
             (
                 now_iso,
@@ -230,7 +253,7 @@ def record_prediction(payload: dict[str, Any]) -> dict[str, Any]:
                 payload.get("confidence") or "medium",
                 payload.get("source_engine") or "TradingAgents+Kronos",
                 payload["rationale"],
-                global_json,
+                global_json, batch_key, sentiment,
             ),
         )
         conn.commit()
@@ -301,33 +324,38 @@ def settle_due_predictions(horizon_days: int | None = None) -> dict[str, Any]:
                 candidates = df[df["date_str"] >= target_date]
             except Exception:
                 pass
-        if candidates.empty:
+        if candidates.empty or df.attrs.get("fallback_bar"):
             skipped_items.append({"id": row["id"], "symbol": sym, "reason": f"尚无 >= {target_date} 的收盘数据"})
             continue
 
         actual_row = candidates.iloc[0]
         actual_date = str(actual_row["date_str"])
-        if actual_date == today_str and hhmm < "15:10":
+        if actual_date > today_str or (actual_date == today_str and hhmm < "15:10"):
             skipped_items.append({"id": row["id"], "symbol": sym, "reason": "今日尚未收盘结算"})
             continue
 
         actual_close = float(actual_row["close"])
         base_close = float(row["base_close"])
+        if not all(math.isfinite(v) and v > 0 for v in (base_close, actual_close)):
+            skipped_items.append({"id": row["id"], "symbol": sym, "reason": "无效收盘价"})
+            continue
         actual_ret = round((actual_close / base_close - 1.0) * 100.0, 2)
         hit, error_note = _evaluate_hit(row["direction"], actual_ret)
         settled_at = now_cst.isoformat(timespec="seconds")
 
         with _connect() as conn:
-            conn.execute(
+            changed = conn.execute(
                 """
                 UPDATE predictions
                 SET status = 'settled', actual_date = ?, actual_close = ?, actual_return_pct = ?,
                     hit = ?, error_note = ?, settled_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status = 'pending'
                 """,
                 (actual_date, actual_close, actual_ret, hit, error_note, settled_at, row["id"]),
             )
             conn.commit()
+            if changed.rowcount != 1:
+                continue
             updated = conn.execute("SELECT * FROM predictions WHERE id = ?", (row["id"],)).fetchone()
             if updated:
                 settled_items.append(dict(updated))
@@ -542,9 +570,9 @@ def get_review_summary(
     all_stat = _agg_review_bucket(all_settled, "历史累计", pending_count)
 
     horizon_stats: list[dict[str, Any]] = []
-    for h_key, h_lbl in ((1, "1天 (次日)"), (3, "3天"), (5, "5天"), ("other", "其他周期")):
+    for h_key, h_lbl in ((1, "1天 (次日)"), (2, "2天"), (3, "3天"), (5, "5天"), ("other", "其他周期")):
         if h_key == "other":
-            h_rows = [r for r in scoped_rows if int(r.get("horizon_days") or 0) not in (1, 3, 5)]
+            h_rows = [r for r in scoped_rows if int(r.get("horizon_days") or 0) not in (1, 2, 3, 5)]
         else:
             h_rows = [r for r in scoped_rows if int(r.get("horizon_days") or 0) == h_key]
         if not h_rows:
@@ -577,6 +605,7 @@ def get_review_summary(
             "pending": pending_count,
         },
         "horizon_stats": horizon_stats,
+        "quality": quality_report(all_settled, datetime.now(CST)),
     }
 
     return {

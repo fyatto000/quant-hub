@@ -4,12 +4,12 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Quant-Hub · 星云量化工作台</title>
-  <link rel="icon" href="/static/mark.svg?v=eclipse4" />
-  <link rel="stylesheet" href="/static/style.css?v=eclipse4" />
-  <link rel="stylesheet" href="/static/terminal.css?v=eclipse4" />
-  <link rel="stylesheet" href="/static/liquid.css?v=eclipse4" />
-  <script src="/static/motion.js?v=eclipse4" defer></script>
-  <script src="/static/atlas.js?v=eclipse4" defer></script>
+  <link rel="icon" href="/static/mark.svg?v=stable2" />
+  <link rel="stylesheet" href="/static/style.css?v=stable2" />
+  <link rel="stylesheet" href="/static/terminal.css?v=stable2" />
+  <link rel="stylesheet" href="/static/liquid.css?v=p7-ensemble" />
+  <script src="/static/motion.js?v=stable2" defer></script>
+  <script src="/static/atlas.js?v=stable2" defer></script>
   <script src="/static/vendor/echarts.min.js"></script>
   <script src="/static/vendor/marked.umd.js"></script>
 </head>
@@ -18,7 +18,7 @@
   <canvas id="bg-stardust"></canvas>
 
   <header class="topbar">
-    <div class="brand"><img src="/static/mark.svg?v=eclipse4" alt="" width="36" height="36">Quant<span>Hub</span></div>
+    <div class="brand"><img src="/static/mark.svg?v=stable2" alt="" width="36" height="36">Quant<span>Hub</span></div>
     <nav class="tabs" aria-label="主导航">
       <button class="tab active" data-tab="nebula" type="button">
         <span class="tab-zh">星云图谱</span>
@@ -153,7 +153,7 @@
       <div class="workbench-watchbar">
         <span class="strip-label">我的自选</span>
         <span id="watchlist-preload-badge" class="muted" style="font-size:11px;white-space:nowrap;"></span>
-        <button id="btn-batch-kronos-watch" class="btn btn-amber btn-xs" type="button" title="一键对全部自选运行 Kronos GPU 1/3/5 天预测并自动锁定入库">全自选1/3/5天入库</button>
+        <button id="btn-batch-kronos-watch" class="btn btn-amber btn-xs" type="button" title="一键对全部自选运行 Kronos GPU 1/2/3/5 天预测并自动锁定入库">全自选1/2/3/5天入库</button>
         <label class="bento-check-pill" style="font-size:11px;padding:3px 8px;white-space:nowrap;" title="勾选后用最新行情重新预测并覆盖今日已入库的同周期 Kronos 记录（不影响 AI 研判记录）"><input id="opt-batch-overwrite" type="checkbox" /> 覆盖今日旧Kronos</label>
         <div id="watchlist-bar" class="watchlist" tabindex="0"></div>
       </div>
@@ -176,6 +176,7 @@
               <label>预测天数
                 <select id="pred-len">
                   <option value="1">1 天 (次日)</option>
+                  <option value="2">2 天</option>
                   <option value="3">3 天</option>
                   <option value="5" selected>5 天</option>
                   <option value="10">10 天</option>
@@ -342,6 +343,7 @@
             <label>标的池
               <select id="quant-pool">
                 <option value="ashare_core" selected>A股核心龙头池 (30只)</option>
+                <option value="ashare_peer">A股同业扩展池 (60只)</option>
                 <option value="etf_core">核心 ETF 池 (20只)</option>
                 <option value="mixed_all">A股 + ETF 全池 (50只)</option>
                 <option value="ashare_broad">A股百股扩容池 (100只)</option>
@@ -353,6 +355,13 @@
                 <option value="prism_moe" selected>PRISM-VQ 动态状态 MoE (推荐)</option>
                 <option value="icir">ICIR 多因子合成</option>
                 <option value="lgbm">LightGBM 滚动预测</option>
+              </select>
+            </label>
+            <label>回测轮动
+              <select id="quant-rotation" title="回测按历史行情池环境切换，不复现账户实时回撤和情绪">
+                <option value="balanced" selected>稳健缓冲</option>
+                <option value="adaptive">自适应轮动</option>
+                <option value="active_rotation">积极轮动</option>
               </select>
             </label>
             <label>持有周期
@@ -395,7 +404,8 @@
             </label>
             <input id="rd-focus" class="quant-focus-input" type="text" placeholder="可选研究偏好，如：量价背离低回撤 / ETF轮动" />
             <button id="btn-rd-run" class="btn btn-amber" type="button">启动 RD-Agent 自动进化</button>
-            <button id="btn-daily-evolve" class="btn btn-primary" type="button">🌙 每日一键复盘与进化</button>
+            <label class="muted"><input id="daily-ai" type="checkbox" /> 每日进化使用 DeepSeek（消耗额度）</label>
+            <button id="btn-daily-evolve" title="交易日北京时间 15:10 后运行，默认使用本地因子模板" class="btn btn-primary" type="button">🌙 每日一键复盘与进化</button>
             <button id="btn-rd-stop" class="btn btn-secondary btn-xs hidden" type="button">⏹ 停止进化</button>
           </div>
           <span id="quant-status" class="muted">就绪：点击「同步行情池」或「量化选股与回测」</span>
@@ -437,6 +447,37 @@
           <div class="kpi-val" id="q-sharpe-dd">--</div>
         </div>
       </div>
+
+      <section class="card strategy-lab" aria-labelledby="lab-title">
+        <div class="lab-toolbar">
+          <div>
+            <h3 id="lab-title">策略对照实验</h3>
+            <div class="muted">四段滚动筛选 · 一段留出检验 · 前瞻模拟</div>
+          </div>
+          <div class="lab-actions">
+            <select id="lab-pool" aria-label="策略对照标的池">
+              <option value="ashare_peer">同业扩展池 · 60 只</option>
+              <option value="ashare_core">核心池 · 30 只</option>
+            </select>
+            <select id="lab-horizon" aria-label="策略对照持有周期">
+              <option value="5">持有 5 日</option>
+              <option value="10">持有 10 日</option>
+            </select>
+            <button type="button" class="btn btn-secondary" id="lab-review">滚动验证</button>
+            <button type="button" class="btn btn-secondary" id="lab-ensemble" title="从独立研究缓存读取最多 800 根已收盘日线，缺失时同步。只做历史回放。">长样本融合实验</button>
+            <button type="button" class="btn btn-amber" id="lab-track">结算并记录对照</button>
+          </div>
+        </div>
+        <div id="lab-history" class="lab-history" aria-live="polite"></div>
+        <div id="lab-status" class="muted" role="status"></div>
+        <div id="lab-results"></div>
+        <details class="lab-method">
+          <summary>对照方法和限制</summary>
+          四组均用收盘分数前五名，等权、次日开盘进入，每期按完整往返成本 0.30% 估算。涨停过滤后留现金，缺价中止。每段含四期，前四段至少三段跑赢种子组且平均差为正才可入选，只对领先者做留出判定。
+          新版另记活跃因子的旧权重组合，只做拆分，不参加评选。换因子效果仅在活跃与种子因子不同时统计，调权效果按相同活跃因子比较。预警和拆分只看最新连续同版本，至少 6 期才显示样本达标。
+          历史结果用当前池与因子回放，可能存在选择偏差。前瞻对照按收盘时冻结的名单结算，不发出委托，不模拟全部账户风控、停牌或跌停的成交限制。结算需再次运行记录或启用独立定时项。
+        </details>
+      </section>
 
       <div id="quant-gate-banner" class="gate-banner">策略工厂三关质检门（IS 样本内 / OOS 样本外 / Holdout 留出终审 + 排列检验 + 缩水夏普 DSR）：点击「🏆 量化选股与回测」生成机构级防过拟合报告。</div>
 
@@ -503,6 +544,7 @@
               <option value="all_local" selected>本地全仓池 (已缓存+自选)</option>
               <option value="mixed_all">A股 + ETF 全池 (50只)</option>
               <option value="ashare_core">A股核心龙头池 (30只)</option>
+              <option value="ashare_peer">A股同业扩展池 (60只)</option>
               <option value="etf_core">核心 ETF 池 (20只)</option>
               <option value="ashare_broad">A股百股扩容池 (100只)</option>
             </select>
@@ -637,6 +679,7 @@
           <select id="settle-horizon-filter" title="筛选要结算的预测周期天数">
             <option value="" selected>全部到期周期</option>
             <option value="1">仅 1 天 (次日)</option>
+            <option value="2">仅 2 天</option>
             <option value="3">仅 3 天</option>
             <option value="5">仅 5 天</option>
             <option value="10">仅 10 天</option>
@@ -651,6 +694,7 @@
         分引擎胜率对比加载中...
       </div>
 
+      <section id="review-quality" class="portfolio-budget"></section>
       <div id="review-drilldown-box" class="card drilldown-panel hidden" style="margin-top:10px;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
           <strong id="review-drilldown-title" style="color:var(--gold-bright);">明细下钻</strong>
@@ -801,6 +845,7 @@
             <button id="btn-paper-pos-refresh" class="btn btn-secondary btn-xs" type="button">刷新持仓现价</button>
           </div>
         </div>
+        <section id="paper-performance" class="portfolio-budget"></section>
         <div id="paper-pos-summary-bar" class="paper-pos-summary"></div>
         <div class="table-scroll">
           <table class="data-table">
@@ -838,7 +883,7 @@
               <input id="p-ord-tp" type="number" step="0.01" placeholder="止盈价(可选)" />
               <input id="p-ord-rationale" type="text" placeholder="建仓理由 / 来源" />
             </div>
-            <div id="paper-risk-banner" class="risk-banner">模拟盘支持 1 股起自由下单测试（A股实盘通常为 100 股/1 手起买）；当日买入冻结，次日自动解锁可卖。</div>
+            <div id="paper-risk-banner" class="risk-banner">模拟盘支持 1 股起自由下单测试（A股实盘通常为 100 股/1 手起买）；当日买入冻结，下一交易日解锁可卖。</div>
             <div class="paper-qty-row">
               <button id="btn-paper-submit" class="btn btn-amber" type="button">提交模拟委托（风控校验）</button>
               <div class="paper-qty-pills" aria-label="快捷股数">
@@ -859,6 +904,7 @@
               <select id="p-auto-pool">
                 <option value="mixed_all" selected>A股 + ETF 全池 (50只)</option>
                 <option value="ashare_core">A股核心龙头池 (30只)</option>
+                <option value="ashare_peer">A股同业扩展池 (60只)</option>
                 <option value="etf_core">核心 ETF 轮动池 (20只)</option>
               </select>
               <select id="p-auto-topn">
@@ -867,7 +913,8 @@
                 <option value="5">分散买入前 5 只</option>
               </select>
               <select id="p-auto-mode" title="稳健5层风控：ETF低波止损+状态自适应移动止盈+Qlib深缓冲换仓+滞涨清理；积极轮动：跌出前排即换股">
-                <option value="balanced" selected>稳健5层风控 (移动止盈+深缓冲换仓)</option>
+                <option value="adaptive" selected>自适应轮动 · 结合行情池与情绪</option>
+                <option value="balanced">稳健5层风控 (移动止盈+深缓冲换仓)</option>
                 <option value="active_rotation">积极轮动 (跌出前排即换股)</option>
               </select>
               <select id="p-auto-model" title="模拟盘选股评分引擎（默认同步 PRISM-VQ 动态状态 MoE）">
@@ -875,12 +922,34 @@
                 <option value="icir">ICIR 多因子合成</option>
                 <option value="lgbm">LightGBM 滚动预测</option>
               </select>
+              <select id="p-forecast-exit" aria-label="预测止盈方式">
+                <option value="adaptive" selected>预测止盈 · 动态三至五成</option>
+                <option value="half">预测止盈 · 固定五成</option>
+                <option value="alert">预测止盈 · 仅提示</option>
+                <option value="full">预测止盈 · 全部可卖</option>
+                <option value="off">关闭预测止盈</option>
+              </select>
+              <button id="btn-paper-forecast" class="btn btn-secondary btn-xs" type="button">更新持仓 1 / 2 日预测</button>
               <button id="btn-paper-auto-preview" class="btn btn-secondary btn-xs" type="button">预览量化买卖方案</button>
               <button id="btn-paper-auto-exec" class="btn btn-primary btn-xs" type="button">一键自动模拟买卖</button>
             </div>
-            <div id="paper-auto-plan" class="auto-plan-box">
-              <div class="muted">系统将结合「今日市场情绪周期」自动限定总仓位与防追高阈值，优先检查持仓止损/止盈/弱势淘汰卖出，再用空闲预算按多因子评分分散买入 Top 标的。</div>
+            <div class="muted" style="font-size:12px;line-height:1.6;margin:8px 0">
+              预测止盈按单只持仓的可卖股数计算。两个期限上涨概率均 ≤ 35%，相对现价均预计跌 ≥ 0.5%，其中至少一个跌 ≥ 2%，扣费后仍盈利才触发。仅在执行模拟调仓时卖出。
+              <details><summary style="cursor:pointer;color:var(--gold-bright)">动态减仓怎么算</summary>满足条件减三成。若按较大跌幅计算会回吐至少一半净浮盈、影响账户净值至少 0.5%，或两个期限均预计跌 ≥ 2% 且上涨概率均 ≤ 25%，则减五成。同一交易日最多触发一次。两项预测都相对现价计算，来自同一模型。以上阈值为模拟试验参数。</details>
             </div>
+            <label class="bento-check-pill"><input id="p-trim-excess" type="checkbox" /> 超限时主动减仓（仅本次所选模拟账户）</label>
+            <details class="lab-method">
+              <summary>仓位上限、回撤和策略切换</summary>
+              自适应模式只在行情池与情绪均为主升、波动未超预算且回撤低于暂停线一半时使用积极轮动，其他情况采用稳健缓冲。评分模型保持所选项。自动买入均受动态上限限制，ETF 合并计算，未穿透成分股。
+              回撤达到暂停线的一半时预算减半，达到暂停线时禁止新增买入。勾选主动减仓后，行业或总仓超限超过净值 1 个百分点时，按剩余可卖仓位减仓，即使组合未通过评级也可能执行。数据不全时跳过。以上为模拟试验参数。
+            </details>
+            <div id="paper-auto-plan" class="auto-plan-box">
+              <div class="muted">仅当组合验证通过（A/B 级）且数据与风控校验有效时，才允许自动开仓、加仓和排名轮动。未通过时仍会按有效报价检查止损、止盈及所选的预测止盈规则。</div>
+            </div>
+            <details id="paper-audit" hidden style="margin-top:10px">
+              <summary style="cursor:pointer;color:var(--gold-bright)">最近 5 次模拟调仓校验</summary>
+              <div id="paper-audit-rows"></div>
+            </details>
           </div>
 
           <div class="card">
@@ -893,15 +962,20 @@
         <div style="display:flex;flex-direction:column;gap:14px;">
           <div class="card">
             <h3>风控阈值</h3>
+            <div class="muted">行业、回撤和波动预算仅用于自动模拟调仓。保存后重新预览。</div>
             <div class="paper-form-grid">
               <label class="muted">单标仓位上限(%)
-                <input id="p-max-single" type="number" value="30" min="5" max="100" />
+                <input id="p-max-single" type="number" step="any" value="30" min="5" max="100" />
               </label>
               <label class="muted">账户总仓位上限(%)
-                <input id="p-max-total" type="number" value="85" min="10" max="100" />
+                <input id="p-max-total" type="number" step="any" value="85" min="10" max="100" />
               </label>
+              <label class="muted">单行业上限 (%)<input id="p-max-industry" type="number" step="any" value="30" min="5" max="100" /></label>
+              <label class="muted">回撤暂停线 (%)<input id="p-dd-pause" type="number" step="any" value="10" min="2" max="50" /></label>
+              <label class="muted" title="仅限制自动买入。按原价卖出估算，含双边佣金、滑点和适用税费。1 bp 等于 0.01%">自动买入往返成本上限 (bp)<input id="p-cost-cap" type="number" step="any" value="35" min="10" max="200" /></label>
+              <label class="muted">年化波动预算 (%)<input id="p-vol-target" type="number" step="any" value="18" min="5" max="60" /></label>
               <label class="muted">默认止损线(%)
-                <input id="p-def-stop" type="number" value="8" min="1" max="30" />
+                <input id="p-def-stop" type="number" step="any" value="8" min="1" max="30" />
               </label>
             </div>
             <button id="btn-paper-save-risk" class="btn btn-secondary btn-xs" type="button">保存风控阈值</button>
@@ -962,6 +1036,7 @@
                 <option value="all_local">本地全仓池</option>
                 <option value="mixed_all">A股 + ETF 全池 (50只)</option>
                 <option value="ashare_core">A股核心龙头池 (30只)</option>
+                <option value="ashare_peer">A股同业扩展池 (60只)</option>
                 <option value="etf_core">核心 ETF 池 (20只)</option>
               </select>
               <label class="muted" style="display:inline-flex;align-items:center;gap:4px;font-size:11px;">
@@ -1055,12 +1130,13 @@
           <div class="pane-header">
             <div>
               <h2>全系统闭环进化中枢</h2>
-              <div class="hub-topics">外挂残差校准 · 实盘盈亏归因 · 因子近40日IC · 策略铁律</div>
-              <div id="ev-hub-subtitle" class="muted" style="font-size:12px;margin-top:4px;">不改动冻结 Kronos 权重，通过 5 条真实闭环持续驱动选股因子、自动买卖与 AI 研判共同进化。</div>
+              <div class="hub-topics">外挂残差校准 · 模拟盘盈亏归因 · 因子近40日IC · 研判建议</div>
+              <div id="ev-hub-subtitle" class="muted" style="font-size:12px;margin-top:4px;">保留 Kronos 原始权重。各预测周期分别验证，未通过时使用原始预测。</div>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="btn-calibration-mode" class="btn btn-secondary btn-xs" type="button" disabled>校准状态加载中</button>
               <button id="btn-ev-hub-refresh" class="btn btn-secondary btn-xs" type="button">🔄 刷新全闭环诊断</button>
-              <button id="btn-ev-hub-reflexion" class="btn btn-amber btn-xs" type="button">🧠 AI 提炼策略铁律</button>
+              <button id="btn-ev-hub-reflexion" class="btn btn-amber btn-xs" type="button">🧠 AI 提炼研判建议</button>
             </div>
           </div>
 
@@ -1071,12 +1147,12 @@
               <div class="muted" id="ev-cal-sub" style="font-size:11px;margin-top:3px;">等待样本</div>
             </div>
             <div class="kpi">
-              <div class="kpi-label">模拟盘实盘盈亏归因</div>
+              <div class="kpi-label">模拟盘盈亏归因</div>
               <div class="kpi-val" id="ev-paper-kpi">--</div>
               <div class="muted" id="ev-paper-sub" style="font-size:11px;margin-top:3px;">自动反哺 RD-Agent</div>
             </div>
             <div class="kpi">
-              <div class="kpi-label">Meta-Alpha 实盘/AI 联动</div>
+              <div class="kpi-label">Meta-Alpha 模拟盘/AI 联动</div>
               <div class="kpi-val" id="ev-gate-kpi">--</div>
               <div class="muted" id="ev-gate-sub" style="font-size:11px;margin-top:3px;">协同门控状态</div>
             </div>
@@ -1089,17 +1165,21 @@
 
           <div class="evolution-diagnostics">
             <div style="background:rgba(255,255,255,0.02);border:1px solid rgba(255,255,255,0.07);border-radius:12px;padding:12px;">
-              <div style="font-weight:700;margin-bottom:8px;">💸 模拟盘真实亏损归因 & 因子近40日健康度</div>
+              <div style="font-weight:700;margin-bottom:8px;">💸 模拟盘亏损归因 & 因子近40日健康度</div>
               <div id="ev-paper-attr-list" style="font-size:12px;display:flex;flex-direction:column;gap:6px;">
                 <div class="muted">加载中...</div>
               </div>
+              <details style="margin-top:10px;font-size:12px">
+                <summary style="cursor:pointer;color:#f2d594">进化记录与回退 · 最近 15 次</summary>
+                <div id="ev-versions" style="max-height:245px;overflow:auto"></div>
+              </details>
               <div id="ev-fac-health-list" style="margin-top:10px;padding-top:10px;border-top:1px solid rgba(255,255,255,0.07);font-size:12px;display:flex;flex-wrap:wrap;gap:6px;"></div>
             </div>
 
             <div style="background:rgba(255,255,255,0.02);border:1px solid rgba(255,255,255,0.07);border-radius:12px;padding:12px;">
               <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-                <div style="font-weight:700;">📜 生效策略铁律 (Reflexion · 自动注入 AI 研判)</div>
-                <span id="ev-rules-badge" class="badge-pill badge-active" style="font-size:11px;">0 条生效</span>
+                <div style="font-weight:700;">AI 研判建议 · 仅作上下文，不强制执行交易</div>
+                <span id="ev-rules-badge" class="badge-pill badge-active" style="font-size:11px;">0 条启用</span>
               </div>
               <div id="ev-rules-list" style="font-size:12px;display:flex;flex-direction:column;gap:8px;max-height:260px;overflow-y:auto;">
                 <div class="muted">加载中...</div>
@@ -1294,6 +1374,9 @@
           <label class="bento-check-pill"><input id="st-mtm" type="checkbox" checked /> 4. 模拟盘估值止损扫描</label>
           <label class="bento-check-pill"><input id="st-monitor" type="checkbox" checked /> 5. 监控规则预警与推送</label>
           <label class="bento-check-pill"><input id="st-backup" type="checkbox" checked /> 6. SQLite 自动热备份</label>
+          <label class="bento-check-pill"><input id="st-daily" type="checkbox" /> 7. 收盘研究与进化</label>
+          <label class="bento-check-pill"><input id="st-comparison" type="checkbox" /> 8. 策略前瞻对照（同业 60 只 · 5 日和 10 日）</label>
+          <span class="muted">第 7 项包含前 3 项，交易日北京时间 15:10 后运行。冻结自选股预测，在 A 股核心池验证本地因子，不调用付费大模型、不下单。第 8 项独立运行，只记录模拟对照，不下单。</span>
         </div>
         <div class="sched-actions-row">
           <button id="btn-sched-save" class="btn btn-primary btn-xs" type="button">💾 保存定时设置</button>
@@ -1425,7 +1508,7 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=eclipse4"></script>
-  <script src="/static/nebula_ui.js?v=eclipse5"></script>
+  <script src="/static/app.js?v=p7-ensemble"></script>
+  <script src="/static/nebula_ui.js?v=stable2-zoom85"></script>
 </body>
 </html>

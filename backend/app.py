@@ -449,7 +449,7 @@ def kronos_forecast(req: ForecastRequest):
 
 
 class BatchWatchlistForecastRequest(BaseModel):
-    horizons: list[int] = Field(default_factory=lambda: [1, 3, 5])
+    horizons: list[int] = Field(default_factory=lambda: [1, 2, 3, 5])
     auto_lock: bool = True
     overwrite: bool = False
     sample_count: int = Field(12, ge=3, le=20)
@@ -533,7 +533,7 @@ class QuantScreenRequest(BaseModel):
     force_refresh: bool = False
     industry_neutralize: bool = True
     use_factor_momentum: bool = True
-    rebalance_mode: Literal["balanced", "active_rotation"] = "balanced"
+    rebalance_mode: Literal["balanced", "active_rotation", "adaptive"] = "balanced"
 
 
 class RdEvolutionRequest(BaseModel):
@@ -734,7 +734,46 @@ def quant_toggle_factor(factor_id: int):
     try:
         return toggle_factor_status(factor_id)
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(status_code=404 if "not found" in str(exc) else 409, detail=str(exc)) from exc
+
+
+class EnsembleRequest(BaseModel):
+    pool: Literal["ashare_core", "ashare_peer"] = "ashare_peer"
+    horizon: Literal[5, 10] = 5
+
+
+@app.post("/api/quant/ensemble")
+def research_ensemble(req: EnsembleRequest):
+    from .ensemble_lab import run_experiment
+    try:
+        return run_experiment(req.pool, req.horizon)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class ComparisonRequest(BaseModel):
+    pool: Literal["ashare_core", "ashare_peer"] = "ashare_peer"
+    horizon: Literal[5, 10] = 5
+    track: bool = False
+
+
+@app.post("/api/quant/comparison")
+def compare_strategies(req: ComparisonRequest):
+    from .strategy_lab import run_comparison
+
+    try:
+        return run_comparison(req.pool, req.horizon, req.track)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/quant/comparison/history")
+def strategy_comparison_history(pool: Literal["ashare_core", "ashare_peer"] = "ashare_peer", horizon: int = 5):
+    from .strategy_lab import get_history
+
+    if horizon not in (5, 10):
+        raise HTTPException(status_code=400, detail="周期需为 5 或 10 个交易日")
+    return get_history(pool, horizon)
 
 
 @app.post("/api/quant/screen")
@@ -776,6 +815,7 @@ async def quant_rd_stream(req: RdEvolutionRequest):
 
 
 class DailyEvolveRequest(BaseModel):
+    use_ai: bool = False
     pool_id: str = "ashare_core"
     llm_model: Literal["deepseek-flash", "deepseek-v4-pro"] = "deepseek-flash"
     rebalance_days: int = Field(5, ge=3, le=20)
@@ -785,6 +825,7 @@ class DailyEvolveRequest(BaseModel):
 async def quant_daily_stream(req: DailyEvolveRequest):
     return StreamingResponse(
         stream_daily_evolve(
+            use_ai=req.use_ai,
             pool_id=req.pool_id,
             llm_model=req.llm_model,
             rebalance_days=req.rebalance_days,
@@ -823,17 +864,23 @@ class PaperMtmRequest(BaseModel):
 
 
 class PaperRiskUpdateRequest(BaseModel):
+    max_industry_pct: float | None = Field(None, ge=5.0, le=100.0)
+    drawdown_pause_pct: float | None = Field(None, ge=2.0, le=50.0)
+    max_roundtrip_bps: float | None = Field(None, ge=10.0, le=200.0)
+    target_vol_pct: float | None = Field(None, ge=5.0, le=60.0)
     max_single_pct: float = Field(30.0, ge=5.0, le=100.0)
     max_total_pct: float = Field(85.0, ge=10.0, le=100.0)
     default_stop_loss_pct: float = Field(8.0, ge=1.0, le=30.0)
 
 
 class PaperAutoTradeRequest(BaseModel):
-    pool_id: Literal["etf_core", "ashare_core", "mixed_all", "ashare_broad", "all_local"] = "mixed_all"
+    trim_excess: bool = False
+    forecast_exit_mode: Literal["adaptive", "off", "alert", "half", "full"] = "adaptive"
+    pool_id: Literal["etf_core", "ashare_core", "mixed_all", "ashare_broad", "ashare_peer", "all_local"] = "mixed_all"
     top_n: int = Field(4, ge=1, le=8)
     dry_run: bool = True
     allow_odd_lots: bool = True
-    rebalance_mode: Literal["balanced", "active_rotation"] = "balanced"
+    rebalance_mode: Literal["balanced", "active_rotation", "adaptive"] = "balanced"
     model_type: Literal["prism_moe", "icir", "lgbm"] = "prism_moe"
     industry_neutralize: bool = True
 
@@ -861,6 +908,8 @@ def paper_get_account(account_id: int):
 
 @app.post("/api/paper/accounts/{account_id}/order")
 def paper_submit_order(account_id: int, req: PaperOrderRequest):
+    if req.source.strip().lower() == "auto_quant":
+        raise HTTPException(status_code=400, detail="自动调仓请使用 auto-trade 接口执行组合校验")
     try:
         return place_paper_order(
             account_id=account_id,
@@ -895,10 +944,10 @@ def paper_mtm(account_id: int, req: PaperMtmRequest | None = None):
 @app.post("/api/paper/accounts/{account_id}/risk")
 def paper_update_risk(account_id: int, req: PaperRiskUpdateRequest):
     try:
-        acc = update_account_risk(account_id, req.model_dump())
+        acc = update_account_risk(account_id, req.model_dump(exclude_unset=True))
         return {"account": acc, "snapshot": get_account_snapshot(account_id)}
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(status_code=404 if "不存在" in str(exc) else 400, detail=str(exc)) from exc
 
 
 @app.post("/api/paper/accounts/{account_id}/reset")
@@ -922,6 +971,8 @@ def paper_auto_trade(account_id: int, req: PaperAutoTradeRequest | None = None):
             rebalance_mode=payload.rebalance_mode,
             model_type=payload.model_type,
             industry_neutralize=payload.industry_neutralize,
+            forecast_exit_mode=payload.forecast_exit_mode,
+            trim_excess=payload.trim_excess,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1217,6 +1268,23 @@ def evolution_hub_overview(refresh: bool = False):
     from .evolution_hub import get_evolution_hub_overview
 
     return get_evolution_hub_overview(refresh=refresh)
+
+
+@app.post("/api/evolution/versions/{version_id}/revert")
+def revert_evolution_version(version_id: int):
+    from .evolution_versions import revert_change
+
+    try:
+        return revert_change(version_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/evolution/calibration")
+def evolution_calibration(req: EvolutionRuleToggleRequest):
+    from .evolution_hub import set_calibration_enabled
+
+    return set_calibration_enabled(req.active)
 
 
 @app.post("/api/evolution/reflexion")

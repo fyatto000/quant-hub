@@ -1,12 +1,21 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import json
+import logging
+import math
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from .trading_calendar import held_sessions, is_session
 from .config import DATA_DIR, DB_PATH
 from .market_data import KNOWN_SYMBOL_NAMES, fetch_daily_ohlcv, parse_symbol
+from .performance import attribution, buy_amounts, roundtrip
+from .forecast_exit import forecast_exit, reduced_today, sell_amounts
+from . import portfolio_risk as portfolio
+from .paper_gate import evaluate_paper_gate, valid_meta_gate
 from .strategy_policy import (
     PortfolioPolicy,
     evaluate_holding_exit,
@@ -14,6 +23,7 @@ from .strategy_policy import (
     map_sentiment_cycle_to_regime,
 )
 
+logger = logging.getLogger(__name__)
 CST = timezone(timedelta(hours=8))
 
 
@@ -124,6 +134,30 @@ def init_paper_db() -> None:
             """
         )
 
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS paper_rebalance_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                dry_run INTEGER NOT NULL,
+                model_type TEXT NOT NULL,
+                pool_id TEXT NOT NULL,
+                gate_json TEXT NOT NULL,
+                plan_json TEXT NOT NULL,
+                result_json TEXT
+            )
+            """
+        )
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(paper_accounts)")}
+        for field, default in (("max_industry_pct", 30), ("drawdown_pause_pct", 10), ("target_vol_pct", 18),
+                               ("max_roundtrip_bps", 35)):
+            if field not in columns:
+                conn.execute(f"ALTER TABLE paper_accounts ADD COLUMN {field} REAL NOT NULL DEFAULT {default}")
+        if "peak_equity" not in {r[1] for r in conn.execute("PRAGMA table_info(paper_nav_history)")}:
+            conn.execute("ALTER TABLE paper_nav_history ADD COLUMN peak_equity REAL")
         seeded = conn.execute("SELECT value FROM app_meta WHERE key = 'paper_seeded'").fetchone()
         if not seeded:
             cnt = conn.execute("SELECT COUNT(*) FROM paper_accounts").fetchone()[0]
@@ -161,6 +195,8 @@ def _today_cst() -> tuple[str, str]:
 
 
 def _roll_t1_unlock(conn: sqlite3.Connection, account_id: int, today_str: str) -> None:
+    if not is_session(datetime.fromisoformat(today_str).date()):
+        return
     need_unlock = conn.execute(
         """
         SELECT 1 FROM paper_positions
@@ -197,7 +233,7 @@ def _record_nav_point(
     total_ret_pct = round((equity / initial - 1.0) * 100.0, 2)
 
     prev_peaks = conn.execute(
-        "SELECT COALESCE(MAX(total_equity), ?) FROM paper_nav_history WHERE account_id = ? AND nav_date <= ?",
+        "SELECT COALESCE(MAX(COALESCE(peak_equity,total_equity)), ?) FROM paper_nav_history WHERE account_id = ? AND nav_date <= ?",
         (initial, account_id, nav_date),
     ).fetchone()[0]
     peak = max(float(prev_peaks or initial), equity, initial)
@@ -222,23 +258,23 @@ def _record_nav_point(
         conn.execute(
             """
             INSERT INTO paper_nav_history (
-                account_id, nav_date, total_equity, cash, market_value, total_return_pct, max_drawdown_pct
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                account_id, nav_date, total_equity, cash, market_value, total_return_pct, max_drawdown_pct, peak_equity
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(account_id, nav_date) DO UPDATE SET
                 total_equity = excluded.total_equity,
                 cash = excluded.cash,
                 market_value = excluded.market_value,
                 total_return_pct = excluded.total_return_pct,
-                max_drawdown_pct = excluded.max_drawdown_pct
+                peak_equity = excluded.peak_equity, max_drawdown_pct = excluded.max_drawdown_pct
             """,
-            (account_id, nav_date, equity, cash_r, mv_r, total_ret_pct, dd_pct),
+            (account_id, nav_date, equity, cash_r, mv_r, total_ret_pct, dd_pct, peak),
         )
     return {
         "total_equity": equity,
         "cash": cash_r,
         "market_value": mv_r,
         "total_return_pct": total_ret_pct,
-        "max_drawdown_pct": dd_pct,
+        "max_drawdown_pct": dd_pct, "peak_equity": peak,
     }
 
 
@@ -281,18 +317,15 @@ def create_paper_account(name: str, initial_cash: float = 1_000_000.0) -> dict[s
 
 def update_account_risk(account_id: int, payload: dict[str, Any]) -> dict[str, Any]:
     init_paper_db()
-    max_single = max(5.0, min(100.0, float(payload.get("max_single_pct", 30.0))))
-    max_total = max(10.0, min(100.0, float(payload.get("max_total_pct", 85.0))))
-    def_stop = max(1.0, min(30.0, float(payload.get("default_stop_loss_pct", 8.0))))
+    bounds = {"max_single_pct": (5, 100), "max_total_pct": (10, 100), "default_stop_loss_pct": (1, 30),
+              "max_industry_pct": (5, 100), "drawdown_pause_pct": (2, 50), "target_vol_pct": (5, 60),
+              "max_roundtrip_bps": (10, 200)}
+    updates = {k: float(payload[k]) for k in bounds if payload.get(k) is not None}
+    if not updates or any(not bounds[k][0] <= v <= bounds[k][1] for k, v in updates.items()):
+        raise ValueError("风控参数超出范围或为空")
     with _connect() as conn:
-        cur = conn.execute(
-            """
-            UPDATE paper_accounts
-            SET max_single_pct = ?, max_total_pct = ?, default_stop_loss_pct = ?
-            WHERE id = ?
-            """,
-            (max_single, max_total, def_stop, account_id),
-        )
+        assignments = ", ".join(f"{k}=?" for k in updates)
+        cur = conn.execute(f"UPDATE paper_accounts SET {assignments} WHERE id=?", (*updates.values(), account_id))
         if cur.rowcount == 0:
             raise ValueError(f"模拟盘账户不存在: {account_id}")
         conn.commit()
@@ -311,6 +344,7 @@ def reset_paper_account(account_id: int) -> dict[str, Any]:
         conn.execute("UPDATE paper_accounts SET cash = ? WHERE id = ?", (initial, account_id))
         conn.execute("DELETE FROM paper_positions WHERE account_id = ?", (account_id,))
         conn.execute("DELETE FROM paper_orders WHERE account_id = ?", (account_id,))
+        conn.execute("DELETE FROM paper_rebalance_audit WHERE account_id = ?", (account_id,))
         conn.execute("DELETE FROM paper_nav_history WHERE account_id = ?", (account_id,))
         conn.execute(
             """
@@ -322,6 +356,29 @@ def reset_paper_account(account_id: int) -> dict[str, Any]:
         )
         conn.commit()
     return get_account_snapshot(account_id)
+
+
+def _recent_rebalances(conn: sqlite3.Connection, account_id: int) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """SELECT id, created_at, dry_run, model_type, pool_id, gate_json, result_json, plan_json
+           FROM paper_rebalance_audit WHERE account_id = ? ORDER BY id DESC LIMIT 5""",
+        (account_id,),
+    )
+    recent = []
+    for row in rows:
+        gate = json.loads(row["gate_json"])
+        result = json.loads(row["result_json"]) if row["result_json"] else None
+        plan = json.loads(row["plan_json"])
+        recent.append({
+            "id": row["id"], "created_at": row["created_at"], "dry_run": bool(row["dry_run"]),
+            "model_type": row["model_type"], "pool_id": row["pool_id"], "grade": gate["grade"],
+            "allow_buy": gate["allow_buy"], "reasons": gate["reasons"], "version": gate["version"],
+            "executed": len(result["executed_orders"]) if result else None,
+            "blocked": len(result["blocked"]) if result else None,
+            "portfolio_risk": plan.get("portfolio_risk"),
+            "weight_method": plan.get("weight_method"), "factor_weights_pct": plan.get("factor_weights_pct"),
+        })
+    return recent
 
 
 def get_account_snapshot(account_id: int) -> dict[str, Any]:
@@ -342,6 +399,7 @@ def get_account_snapshot(account_id: int) -> dict[str, Any]:
                 (account_id,),
             ).fetchall()
         ]
+        recent_rebalances = _recent_rebalances(conn, account_id)
         all_passed_orders = [
             dict(r)
             for r in conn.execute(
@@ -349,6 +407,13 @@ def get_account_snapshot(account_id: int) -> dict[str, Any]:
                 (account_id,),
             ).fetchall()
         ]
+        models = {
+            order["id"]: row["model_type"]
+            for row in conn.execute(
+                """SELECT model_type, result_json FROM paper_rebalance_audit
+                   WHERE account_id=? AND dry_run=0 AND result_json IS NOT NULL""", (account_id,))
+            for order in json.loads(row["result_json"])["executed_orders"]
+        }
         order_rows = [
             dict(r)
             for r in conn.execute(
@@ -575,10 +640,12 @@ def get_account_snapshot(account_id: int) -> dict[str, Any]:
     return {
         "account": dict(acc),
         "summary": summary,
+        "performance": attribution(all_passed_orders, pos_rows, models, acc["initial_cash"], summary["total_equity"]),
         "positions": pos_rows,
         "closed_positions": closed_positions,
         "symbol_pnl_ledger": symbol_pnl_ledger,
         "orders": order_rows,
+        "recent_rebalances": recent_rebalances,
         "nav_history": nav_rows,
     }
 
@@ -635,6 +702,7 @@ def place_paper_order(
     source: str = "manual",
     rationale: str = "",
     name: str | None = None,
+    portfolio_guard: dict | None = None,
 ) -> dict[str, Any]:
     init_paper_db()
     parsed = parse_symbol(symbol)
@@ -667,6 +735,25 @@ def place_paper_order(
         ref_price = round(float(df["close"].iloc[-1]), decimals)
 
     with _connect() as conn:
+        if source == "auto_quant":
+            if not is_session(datetime.fromisoformat(today_str).date()):
+                raise ValueError("休市日不执行自动模拟委托")
+            # Check again under the SQLite write lock in case two previews raced.
+            conn.execute("BEGIN IMMEDIATE")
+            if portfolio_guard:
+                last = conn.execute("SELECT MAX(id) FROM paper_orders WHERE account_id=?", (account_id,)).fetchone()[0]
+                if portfolio_guard["date"] != today_str or last != portfolio_guard["last_order"]:
+                    raise ValueError("交易日或账户委托已变化，请重新生成调仓方案")
+            if (side_clean == "buy" or portfolio.TRIM_TAG in rationale) and conn.execute(
+                """SELECT 1 FROM paper_orders WHERE account_id=? AND trade_date=? AND canonical_key=?
+                   AND source='auto_quant' AND side='sell' AND risk_status='passed' AND instr(rationale,?)>0""",
+                (account_id, today_str, parsed.canonical_key, portfolio.TRIM_TAG)
+            ).fetchone():
+                raise ValueError("今日已执行组合降险，不重复减仓或买回")
+            if (side_clean == "buy" or "[预测止盈]" in rationale) and reduced_today(
+                conn, account_id, parsed.canonical_key, today_str
+            ):
+                raise ValueError("今日已经预测止盈，禁止重复减仓或自动买回")
         acc = conn.execute("SELECT * FROM paper_accounts WHERE id = ?", (account_id,)).fetchone()
         if not acc:
             raise ValueError(f"模拟盘账户不存在: {account_id}")
@@ -679,18 +766,15 @@ def place_paper_order(
         if pos and pos["name"] and not str(pos["name"]).isdigit():
             sym_name = pos["name"]
 
-        slip = float(acc["slippage_bps"]) / 10000.0
-        comm_rate = float(acc["commission_rate"])
-        min_comm = float(acc["min_commission"])
-        tax_rate = 0.0 if parsed.is_etf else float(acc["stamp_duty_rate"])
+        if portfolio_guard and any(float(acc[k]) != v for k, v in portfolio_guard["settings"].items()):
+            raise ValueError("风控设置已变化，请重新生成调仓方案")
 
         if side_clean == "buy":
-            fill_price = round(ref_price * (1.0 + slip), 4)
-            gross = round(fill_price * qty_int, 2)
-            fee = round(max(min_comm, gross * comm_rate), 2)
-            tax = 0.0
-            total_cost = round(gross + fee, 2)
-
+            fill_price, gross, fee, tax, total_cost = buy_amounts(ref_price, qty_int, acc)
+            if source == "auto_quant":
+                estimate = roundtrip(ref_price, qty_int, acc, parsed.is_etf)
+                if estimate["roundtrip_bps"] > acc["max_roundtrip_bps"] + 1e-9:
+                    raise ValueError("预计同价往返交易成本超过账户上限")
             if float(acc["cash"]) < total_cost:
                 reason = f"可用资金不足：需 ¥{total_cost:,.2f}，账户现金 ¥{float(acc['cash']):,.2f}"
                 _log_blocked_order(conn, account_id, today_str, now_iso, parsed.canonical_key, sym_name, "buy", qty_int, ref_price, reason, source, rationale)
@@ -700,6 +784,11 @@ def place_paper_order(
                 "SELECT canonical_key, total_qty, last_price FROM paper_positions WHERE account_id = ?",
                 (account_id,),
             ).fetchall()
+            if portfolio_guard:
+                peak = conn.execute("SELECT MAX(COALESCE(peak_equity,total_equity)) FROM paper_nav_history WHERE account_id=? AND nav_date<=?",
+                                    (account_id, today_str)).fetchone()[0]
+                portfolio.check_buy(portfolio_guard, acc, all_pos, parsed.canonical_key,
+                                    qty_int, ref_price, total_cost, peak)
             cur_mv = sum(float(r["total_qty"]) * float(r["last_price"]) for r in all_pos)
             equity_est = max(1.0, float(acc["cash"]) + cur_mv)
             existing_mv = float(pos["total_qty"]) * float(pos["last_price"]) if pos else 0.0
@@ -770,11 +859,10 @@ def place_paper_order(
                 _log_blocked_order(conn, account_id, today_str, now_iso, parsed.canonical_key, sym_name, "sell", qty_int, ref_price, reason, source, rationale)
                 raise ValueError(f"T+1 风控拦截：{reason}")
 
-            fill_price = round(ref_price * (1.0 - slip), 4)
-            gross = round(fill_price * qty_int, 2)
-            fee = round(max(min_comm, gross * comm_rate), 2)
-            tax = round(gross * tax_rate, 2)
-            proceeds = round(gross - fee - tax, 2)
+            fill_price, gross, fee, tax, proceeds = sell_amounts(ref_price, qty_int, acc, parsed.is_etf)
+            if source == "auto_quant" and "[预测止盈]" in rationale:
+                if round(proceeds - float(pos["avg_cost"]) * qty_int, 2) <= 0:
+                    raise ValueError("持仓成本变化，预计卖出后不再盈利")
             new_cash = round(float(acc["cash"]) + proceeds, 2)
             conn.execute("UPDATE paper_accounts SET cash = ? WHERE id = ?", (new_cash, account_id))
 
@@ -833,6 +921,7 @@ def mark_to_market(
     price_overrides: dict[str, float] | None = None,
     auto_stop_loss: bool = False,
     force_refresh: bool = False,
+    expected_trade_date: str | None = None,
 ) -> dict[str, Any]:
     init_paper_db()
     today_str, now_iso = _today_cst()
@@ -858,7 +947,13 @@ def mark_to_market(
             try:
                 _, _, df = fetch_daily_ohlcv(sym, lookback_days=40, force_refresh=force_refresh)
                 if df is not None and not df.empty:
+                    if expected_trade_date and (
+                        df.attrs.get("fallback_bar") or str(df["date"].iloc[-1])[:10] != expected_trade_date
+                    ):
+                        return sym, None, None
                     last_c = float(df["close"].iloc[-1])
+                    if not math.isfinite(last_c) or last_c <= 0:
+                        return sym, None, None
                     bdt = buy_date_by_sym.get(sym) or ""
                     sub = df
                     if bdt and "date" in df.columns:
@@ -868,7 +963,7 @@ def mark_to_market(
                             sub = filt
                     hi_col = "high" if "high" in sub.columns else "close"
                     peak_h = max(last_c, float(sub[hi_col].astype(float).max()))
-                    return sym, last_c, peak_h
+                    return sym, last_c, peak_h if math.isfinite(peak_h) else last_c
             except Exception:
                 pass
             return sym, None, None
@@ -889,6 +984,9 @@ def mark_to_market(
                 bar_peak = latest_px
             elif sym in fetched_prices:
                 latest_px, bar_peak = fetched_prices[sym]
+            elif expected_trade_date:
+                # Keep the old mark for display only. Never fabricate a fresh quote or stop.
+                continue
             new_peak = max(float(p.get("peak_price") or 0.0), float(p.get("avg_cost") or 0.0), latest_px, bar_peak)
             conn.execute(
                 "UPDATE paper_positions SET last_price = ?, peak_price = ?, updated_at = ? WHERE id = ?",
@@ -941,6 +1039,7 @@ def mark_to_market(
         "snapshot": snapshot,
         "risk_alerts": risk_alerts,
         "auto_sold": auto_sold,
+        "refreshed_symbols": list(fetched_prices),
     }
 
 
@@ -953,147 +1052,201 @@ def run_auto_quant_rebalance(
     rebalance_mode: str = "balanced",
     model_type: str = "prism_moe",
     industry_neutralize: bool = True,
+    forecast_exit_mode: str = "adaptive",
+    trim_excess: bool = False,
 ) -> dict[str, Any]:
     """Generate and optionally execute an end-to-end quantitative paper rebalance."""
     from .backtest_engine import run_multi_factor_screener
-    from .quant_universe import load_pool_frames, sync_pool_data
-    from .sentiment_service import _recent_trade_date_str, ensure_fresh_sentiment
+    from .sentiment_service import _recent_trade_date_str, ensure_fresh_sentiment, sentiment_is_fresh
 
-    mode = "active_rotation" if str(rebalance_mode or "").strip() == "active_rotation" else "balanced"
-    safe_model = model_type if model_type in ("prism_moe", "icir", "lgbm") else "prism_moe"
-
+    if rebalance_mode not in ("balanced", "active_rotation", "adaptive"):
+        raise ValueError("未知的模拟调仓策略")
+    mode = rebalance_mode
+    if not 1 <= top_n <= 8:
+        raise ValueError("自动调仓持仓数应为 1 至 8")
+    if forecast_exit_mode not in ("adaptive", "alert", "half", "full", "off"):
+        raise ValueError("未知的预测止盈方式")
+    if model_type not in ("prism_moe", "icir", "lgbm"):
+        raise ValueError("未知的自动调仓模型")
     prereq_steps: list[str] = []
     expected_td = _recent_trade_date_str()
-    latest_sent, sent_refreshed, sent_msg = ensure_fresh_sentiment(max_intraday_age_s=300.0)
-    prereq_steps.append(sent_msg if sent_refreshed else f"情绪已校验最新：{sent_msg}")
+    if not dry_run and _today_cst()[0] != expected_td:
+        raise ValueError("开盘前或休市日仅可预览，暂不执行自动模拟委托")
+    try:
+        latest_sent, _, _ = ensure_fresh_sentiment(max_intraday_age_s=300.0)
+    except Exception:
+        logger.exception("Sentiment unavailable for paper rebalance")
+        latest_sent = {}
+    latest_sent = latest_sent if isinstance(latest_sent, dict) else {}
+    sent_date = str(latest_sent.get("trade_date") or "")
+    cycle_stage = str(latest_sent.get("cycle_stage") or "")
+    sentiment_ok = sentiment_is_fresh(latest_sent, expected_td) and bool(map_sentiment_cycle_to_regime(cycle_stage))
 
-    mtm_res = mark_to_market(account_id, auto_stop_loss=False, force_refresh=True)
-    prereq_steps.append(f"已强刷 {len(mtm_res['snapshot']['positions'])} 只持仓实时/最新收盘价")
+    # Validate the actual data used by the screener, not the newest date in a separate preload.
+    try:
+        screener = run_multi_factor_screener(
+            pool_id=pool_id,
+            model_type=model_type,
+            rebalance_days=5,
+            top_k=top_n,
+            force_refresh=True,
+            industry_neutralize=industry_neutralize,
+            use_factor_momentum=True,
+            rebalance_mode=mode,
+            live_cycle_stage=cycle_stage if sentiment_ok else None,
+        )
+    except Exception:
+        logger.exception("Screener unavailable for paper rebalance")
+        screener = {}
+    screener = screener if isinstance(screener, dict) else {}
+    top_picks = screener.get("top_picks") or []
+    if not isinstance(top_picks, list):
+        top_picks = []
+    try:
+        from .evolution_hub import get_meta_alpha_trade_gate
+
+        meta_gate = get_meta_alpha_trade_gate(symbols=[p["canonical_key"] for p in top_picks]) if top_picks else {
+            "active": False, "symbol_signals": {}
+        }
+    except Exception:
+        logger.exception("Meta-Alpha unavailable for paper rebalance")
+        meta_gate = {}
+    if not valid_meta_gate(meta_gate):
+        meta_gate = {}
+
+    # Recheck after the potentially slow screen. A failed input must not prevent independent exits.
+    expected_td = _recent_trade_date_str()
+    mtm_res = mark_to_market(account_id, auto_stop_loss=False, force_refresh=True, expected_trade_date=expected_td)
     snap = mtm_res["snapshot"]
     mtm_alerts = mtm_res.get("risk_alerts") or []
-    acc = snap["account"]
-    summary = snap["summary"]
-    positions = snap["positions"]
-
-    sent_date = str(latest_sent.get("trade_date") or "")
-    data_freshness_ok = sent_date >= expected_td and bool(latest_sent.get("sentiment_score") is not None)
-    freshness_warning = (
-        ""
-        if data_freshness_ok
-        else f"最新交易日({expected_td})情绪采集失败，当前仍为旧数据({sent_date or '无'})"
+    acc, summary, positions = snap["account"], snap["summary"], snap["positions"]
+    refreshed = set(mtm_res["refreshed_symbols"])
+    stale_positions = [p["canonical_key"] for p in positions if p["canonical_key"] not in refreshed]
+    prereq_steps.append(f"持仓报价有效 {len(positions) - len(stale_positions)}/{len(positions)}")
+    sentiment_ok = sentiment_ok and sentiment_is_fresh(latest_sent, expected_td)
+    gate = evaluate_paper_gate(
+        screener, expected_td=expected_td, model=model_type, pool=pool_id,
+        sentiment_ok=sentiment_ok, sent_date=sent_date, stale_positions=stale_positions, meta=meta_gate,
     )
-    if not data_freshness_ok and not dry_run:
-        raise ValueError(
-            f"安全风控拦截：{freshness_warning}。为避免按过期情绪误下单，已阻止本次自动交易，请先在「自进化」刷新情绪后重试。"
-        )
-
+    held = {p["canonical_key"] for p in positions}
+    from .strategy_lab import entry_monitor
+    monitored = screener.get("active_factors") or []
+    if screener.get("rejected_factors"):
+        gate["allow_buy"] = False
+        gate["reasons"].append("部分活跃因子检验失败，禁止使用残缺组合自动买入")
+    if monitored and all(isinstance(f, dict) and f.get("code_hash") for f in monitored):
+        try:
+            monitor = entry_monitor(pool_id, 5, model_type, monitored)
+        except (sqlite3.Error, KeyError, TypeError, ValueError, OSError):
+            logger.exception("Unable to read frozen strategy monitor")
+            monitor = {"paused": True, "status": "unavailable"}
+        gate["entry_monitor"] = monitor
+        if monitor["paused"]:
+            gate["allow_buy"] = False
+            gate["reasons"].append("策略监测不可用，暂停自动买入" if monitor["status"] == "unavailable"
+                                   else "同版本 5 日前瞻持续落后，暂停自动买入和排名轮动，继续跟踪")
+    symbols = held | ({p["canonical_key"] for p in top_picks} if gate["allow_buy"] else set())
     try:
-        _frames, p_meta, _errs = load_pool_frames(pool_id=pool_id, lookback_days=90, force_refresh=False)
-        pool_latest_dt = max((str(v.get("last_date") or "") for v in p_meta.values()), default="")
-        if not pool_latest_dt or pool_latest_dt < expected_td:
-            sync_res = sync_pool_data(pool_id=pool_id, lookback_days=260, force_refresh=True)
-            prereq_steps.append(
-                f"行情池已自动补齐至 {sync_res.get('latest_date') or expected_td}（{sync_res.get('loaded', 0)}只）"
-            )
+        groups, risk_flags = portfolio.classifications(symbols)
     except Exception:
-        pass
-
-    cycle_stage = str(latest_sent.get("cycle_stage") or "修复启动")
-    sent_score = float(latest_sent.get("sentiment_score") or 50.0)
+        logger.exception("Industry and fundamental risk data unavailable")
+        groups, risk_flags = {}, set()
+    missing = sorted(held - groups.keys())
+    if missing:
+        issue = "持仓行业或基本面缺失、过期，请同步基本面：" + "、".join(missing)
+        gate["reasons"].append(issue)
+        gate["freshness_issues"].append(issue)
+        gate["allow_buy"] = False
+    fund_risk_syms = risk_flags & held if gate["allow_buy"] else set()
+    sent_score = float(latest_sent["sentiment_score"]) if sentiment_ok else None
+    if not sentiment_ok:
+        cycle_stage = "不可用"
 
     max_single_pct = float(acc.get("max_single_pct") or 30.0)
     max_total_pct = float(acc.get("max_total_pct") or 85.0)
     def_stop_pct = float(acc.get("default_stop_loss_pct") or 8.0)
-    policy = PortfolioPolicy(rebalance_mode=mode, stop_loss_pct=def_stop_pct)
 
-    target_total_pct, anti_chase_enabled, regime_note = get_regime_position_cap(
-        cycle_stage,
-        sent_score,
-        max_total_pct,
-        sent_date=sent_date,
-    )
-
-    screener = run_multi_factor_screener(
-        pool_id=pool_id,
-        model_type=safe_model,
-        rebalance_days=5,
-        top_k=max(5, min(10, top_n + 2)),
-        force_refresh=False,
-        industry_neutralize=industry_neutralize,
-        use_factor_momentum=True,
-        rebalance_mode=mode,
-        live_cycle_stage=cycle_stage,
-    )
-    top_picks = screener.get("top_picks") or []
-    if not top_picks:
-        raise ValueError("量化选股池暂无有效评分结果，请先在「选股因子」页点击「🔄 同步行情池」")
-
-    meta_gate: dict[str, Any] = {"active": False, "symbol_signals": {}}
-    try:
-        from .evolution_hub import get_meta_alpha_trade_gate
-
-        meta_gate = get_meta_alpha_trade_gate(
-            symbols=[p["canonical_key"] for p in top_picks]
+    if sent_score is not None:
+        target_total_pct, anti_chase_enabled, regime_note = get_regime_position_cap(
+            cycle_stage, sent_score, max_total_pct, sent_date=sent_date,
         )
-        if meta_gate.get("active"):
-            cap_delta = float(meta_gate.get("cap_delta_pct") or 0.0)
-            if cap_delta < 0:
-                target_total_pct = max(20.0, target_total_pct + cap_delta)
-            if meta_gate.get("note"):
-                regime_note = f"{regime_note} · {meta_gate['note']}"
-    except Exception:
-        meta_gate = {"active": False, "symbol_signals": {}}
+    else:
+        target_total_pct, anti_chase_enabled, regime_note = 0.0, False, "情绪不可用，暂停新增仓位"
+    if meta_gate.get("active"):
+        cap_delta = float(meta_gate.get("cap_delta_pct") or 0.0)
+        if cap_delta < 0:
+            target_total_pct = min(target_total_pct, max(20.0, target_total_pct + cap_delta))
+        if meta_gate.get("note"):
+            regime_note = f"{regime_note} · {meta_gate['note']}"
 
-    top_rank_keys = {p["canonical_key"]: p for p in top_picks[: max(6, top_n + 2)]}
-
+    risk = portfolio.build_budget(acc, summary, screener.get("market_risk"), cycle_stage,
+                                  sent_score, target_total_pct, mode)
+    risk["requested_mode"] = mode
+    risk["trim_requested"] = trim_excess
+    mode = risk["effective_mode"]
+    policy = PortfolioPolicy(rebalance_mode=mode, stop_loss_pct=def_stop_pct)
+    target_total_pct = risk["target_pct"]
+    anti_chase_enabled |= risk["regime"] == "overheat"
+    if not risk["valid"]:
+        gate["freshness_issues"].append("缺少有效行情池波动率、广度或市场情绪")
+        gate["reasons"].append(gate["freshness_issues"][-1])
+        gate["allow_buy"] = False
+    if risk["paused"]:
+        gate["reasons"].append("账户净值回撤达到暂停线，禁止开仓和加仓")
+        gate["allow_buy"] = False
+    allow_buy = gate["allow_buy"]
+    risk["can_trim"] = (not gate["freshness_issues"] and valid_meta_gate(meta_gate)
+                        and screener.get("pool_id") == pool_id and screener.get("model_type") == model_type)
+    guard = {"groups": groups, "target_pct": target_total_pct, "date": expected_td,
+             "last_order": snap["orders"][0]["id"] if snap["orders"] else None,
+             "peak": summary["peak_equity"], "drawdown_pct": risk["drawdown_pct"],
+             "settings": {k: float(acc[k]) for k in ("max_industry_pct", "max_single_pct", "max_total_pct",
+                                                       "target_vol_pct", "drawdown_pause_pct", "default_stop_loss_pct",
+                                                       "max_roundtrip_bps", "slippage_bps", "min_commission",
+                                                       "commission_rate", "stamp_duty_rate")}}
+    equity = float(summary["total_equity"]) or 1.
+    risk["before_pct"] = round(summary["market_value"] / equity * 100, 2)
+    risk["before_groups"] = {k: round(v / equity * 100, 2)
+                             for k, v in portfolio.exposure(positions, groups).items()}
     sell_plan: list[dict[str, Any]] = []
     skipped_t1: list[dict[str, Any]] = []
     hold_diagnostics: list[dict[str, Any]] = []
-    projected_sell_cash = 0.0
-    projected_sold_mv = 0.0
     pos_by_sym: dict[str, dict[str, Any]] = {p["canonical_key"]: p for p in positions}
-    sold_full_syms: set[str] = set()
+    with _connect() as conn:
+        exiting_syms = {r[0] for r in conn.execute(
+            """SELECT canonical_key FROM paper_orders WHERE account_id=? AND trade_date=?
+               AND source='auto_quant' AND side='sell' AND risk_status='passed'
+               AND instr(rationale, '[预测止盈]') > 0""", (account_id, expected_td)
+        )}
+        already_trimmed = {r[0] for r in conn.execute(
+            """SELECT canonical_key FROM paper_orders WHERE account_id=? AND trade_date=?
+               AND source='auto_quant' AND side='sell' AND risk_status='passed'
+               AND instr(rationale,?)>0""", (account_id, expected_td, portfolio.TRIM_TAG)
+        )}
+        exiting_syms.update(already_trimmed)
     rank_cutoff = max(6, top_n + policy.rank_buffer)
     deep_rank_cutoff = max(10, top_n + policy.deep_rank_buffer)
-    all_ranks: dict[str, dict[str, Any]] = screener.get("all_ranks") or {}
-    regime_key = map_sentiment_cycle_to_regime(cycle_stage)
-
-    fund_risk_syms: set[str] = set()
-    if positions:
-        try:
-            from .fundamentals_store import load_fundamentals_df
-
-            fdf = load_fundamentals_df(symbols=[p["canonical_key"] for p in positions])
-            if not fdf.empty and "has_risk_flag" in fdf.columns:
-                fund_risk_syms = {
-                    str(r["symbol"])
-                    for _, r in fdf.iterrows()
-                    if bool(r.get("has_risk_flag", False))
-                }
-        except Exception:
-            pass
-
-    today_str, _ = _today_cst()
-    today_dt = datetime.strptime(today_str, "%Y-%m-%d").date()
-
-    def _calc_hold_trade_days(buy_date_s: str) -> int:
-        try:
-            bdt = datetime.strptime(str(buy_date_s)[:10], "%Y-%m-%d").date()
-            if bdt >= today_dt:
-                return 0
-            days = 0
-            cur = bdt + timedelta(days=1)
-            while cur <= today_dt:
-                if cur.weekday() < 5:
-                    days += 1
-                cur += timedelta(days=1)
-            return days
-        except Exception:
-            return 0
+    all_ranks = screener["all_ranks"] if allow_buy else {}
+    regime_key = risk["regime"] if risk["valid"] else map_sentiment_cycle_to_regime(cycle_stage)
+    signals = {}
+    if positions and forecast_exit_mode != "off":
+        decision_at = datetime.fromisoformat(_today_cst()[1])
+        with _connect() as conn:
+            for pos in positions:
+                key = pos["canonical_key"]
+                if key in refreshed:
+                    signals[key] = forecast_exit(
+                        conn, pos, acc, mode=forecast_exit_mode, is_etf=parse_symbol(key).is_etf,
+                        day=expected_td, now=decision_at, equity=float(summary["total_equity"]),
+                    )
 
     for p in positions:
         sym = p["canonical_key"]
         name = p["name"]
+        if sym not in refreshed:
+            hold_diagnostics.append({"symbol": sym, "name": name, "in_top_rank": None,
+                                     "reason": "持仓报价未更新，暂停此标的自动委托"})
+            continue
         last_px = float(p["last_price"])
         avg_cost = float(p["avg_cost"]) or last_px
         raw_pnl = p.get("unrealized_pnl_pct")
@@ -1101,12 +1254,12 @@ def run_auto_quant_rebalance(
         peak_px = max(float(p.get("peak_price") or 0.0), avg_cost, last_px)
         peak_pnl_pct = round(((peak_px / avg_cost) - 1.0) * 100.0, 2) if avg_cost > 0 else pnl_pct
         dd_from_peak_pct = round(max(0.0, (1.0 - last_px / peak_px) * 100.0), 2) if peak_px > 0 else 0.0
-        hold_days = _calc_hold_trade_days(str(p.get("last_buy_date") or ""))
+        hold_days = held_sessions(str(p.get("last_buy_date") or ""), expected_td)
         parsed_pos = parse_symbol(sym)
         rk_info = all_ranks.get(sym) or {}
         factor_rank = int(rk_info["rank"]) if rk_info.get("rank") is not None else None
         factor_score = float(rk_info["score"]) if rk_info.get("score") is not None else None
-        in_top = (factor_rank is not None and factor_rank <= rank_cutoff) or (sym in top_rank_keys)
+        in_top = factor_rank is not None and factor_rank <= rank_cutoff
 
         sl = p.get("stop_loss_price")
         tp = p.get("take_profit_price")
@@ -1129,6 +1282,7 @@ def run_auto_quant_rebalance(
             factor_score=factor_score,
             hold_days=hold_days,
             has_fundamental_risk=(sym in fund_risk_syms),
+            rank_available=factor_rank is not None,
         )
         if action == "sell_full":
             sell_qty = avail_qty
@@ -1137,13 +1291,24 @@ def run_auto_quant_rebalance(
         else:
             sell_qty = 0
 
+        # A forecast must never weaken an existing stop or cause a second order.
+        signal = signals.get(sym)
+        if signal and (signal.get("already_reduced") or signal.get("avoid_add")):
+            exiting_syms.add(sym)
+        if signal and signal["triggered"]:
+            if signal["qty"] > sell_qty:
+                sell_qty, reason = signal["qty"], signal["note"]
+            elif sell_qty > 0:
+                signal["note"] += "。本次按原有退出条件执行，不叠加卖出"
         if not reason:
-            rk_disp = factor_rank or (top_rank_keys[sym]["rank"] if sym in top_rank_keys else None)
+            rk_disp = factor_rank
             hold_reason = (
                 f"仍居多因子前 #{rk_disp}（浮盈亏 {pnl_pct:+.2f}% · 最高 {peak_pnl_pct:+.1f}% · 持仓{hold_days}日），继续持有"
                 if in_top
                 else f"位于排名缓冲带 #{rk_disp}（前 {deep_rank_cutoff} 内 · 浮盈亏 {pnl_pct:+.2f}% · 最高 {peak_pnl_pct:+.1f}% · 回撤 -{dd_from_peak_pct:.1f}% · 持仓{hold_days}日），暂保留控换手"
             )
+            if factor_rank is None:
+                hold_reason = f"无可执行排名，检查持仓风控（浮盈亏 {pnl_pct:+.2f}%），本次未触发"
             hold_diagnostics.append(
                 {
                     "symbol": sym,
@@ -1159,21 +1324,18 @@ def run_auto_quant_rebalance(
             )
             continue
 
+        exiting_syms.add(sym)
         if avail_qty <= 0:
             skipped_t1.append(
                 {
                     "symbol": sym,
                     "name": name,
                     "total_qty": total_qty,
-                    "reason": f"{reason}；受 A股 T+1 限制今日买入冻结，明日解锁后再执行",
+                    "reason": f"{reason}；受 A股 T+1 限制今日买入冻结，下一交易日解锁后需重新评估",
                 }
             )
         elif sell_qty > 0:
             est_val = round(sell_qty * last_px, 2)
-            projected_sell_cash += est_val * 0.999
-            projected_sold_mv += est_val
-            if sell_qty >= total_qty:
-                sold_full_syms.add(sym)
             sell_plan.append(
                 {
                     "symbol": sym,
@@ -1186,27 +1348,61 @@ def run_auto_quant_rebalance(
                 }
             )
 
-    equity = float(summary["total_equity"]) or 1.0
-    projected_cash = float(summary["cash"]) + projected_sell_cash
-    projected_mv = max(0.0, float(summary["market_value"]) - projected_sold_mv)
+    if trim_excess and risk["can_trim"]:
+        portfolio.trim_excess(positions, groups, equity, risk, sell_plan, already_trimmed)
+        if risk["trimmed"]:
+            exiting_syms.update(s["symbol"] for s in sell_plan)
+            hold_diagnostics = [h for h in hold_diagnostics if h["symbol"] not in exiting_syms]
+            gate["reasons"].append("本轮主动降险，暂停新增仓位")
+            gate["allow_buy"] = allow_buy = False
+    elif trim_excess:
+        risk["notes"].append("输入校验未通过，已跳过主动降险")
+    projected_cash = float(summary["cash"]) + sum(
+        sell_amounts(s["ref_price"], s["qty"], acc, parse_symbol(s["symbol"]).is_etf)[-1] for s in sell_plan)
+    by_group = portfolio.exposure(positions, groups, sell_plan)
+    projected_mv = sum(by_group.values())
+    equity = max(1., projected_cash + projected_mv)
+    sector_cap = equity * risk["industry_limit_pct"] / 100
+    if risk["valid"] and projected_mv > equity * target_total_pct / 100:
+        risk["unresolved"].append(f"总仓超限 ¥{projected_mv-equity*target_total_pct/100:,.0f}")
+    for group, amount in by_group.items():
+        if group != "待核验" and amount > sector_cap:
+            risk["unresolved"].append(f"{group}超限 ¥{amount-sector_cap:,.0f}")
+    if risk["unresolved"]:
+        if not trim_excess:
+            risk["notes"].append("主动降险未开启，超限不触发额外卖出")
+        elif risk["can_trim"]:
+            risk["notes"].append("超限部分按 1 个百分点缓冲、可卖股数及当日已减仓记录处理")
+            for pos in positions:
+                sym = pos["canonical_key"]
+                if pos["locked_today_qty"] and (by_group[groups[sym]] > sector_cap
+                                               or projected_mv > equity * target_total_pct / 100):
+                    risk["notes"].append(f"{sym} T+1 冻结 {pos['locked_today_qty']} 股")
     cur_pos_pct = (projected_mv / equity) * 100.0
     buy_budget = max(0.0, equity * (target_total_pct / 100.0) - projected_mv)
-    buy_budget = min(buy_budget, projected_cash * 0.98)
+    buy_budget = min(buy_budget, projected_cash * 0.98) if allow_buy else 0.0
     min_order_notional = max(2000.0, equity * 0.015)
     regime_note = (
-        f"{regime_note} · 当前仓位 {cur_pos_pct:.1f}% / 可用买入预算 ¥{buy_budget:,.0f}"
+        f"{regime_note} · 最终上限 {target_total_pct:.1f}% · 卖后仓位 {cur_pos_pct:.1f}% · 买入预算 ¥{buy_budget:,.0f}"
     )
 
     candidates: list[dict[str, Any]] = []
     anti_chase_skipped: list[str] = []
     meta_gate_skipped: list[str] = []
     sym_meta_sigs: dict[str, Any] = meta_gate.get("symbol_signals") or {}
-    for pick in top_picks:
+    for pick in top_picks if allow_buy else []:
         sym = pick["canonical_key"]
         parsed_pick = parse_symbol(sym)
         if parsed_pick.is_index:
             continue
-        if sym in sold_full_syms:
+        if sym in exiting_syms:
+            continue
+        if sym not in groups or sym in risk_flags:
+            risk["skipped"].append(f"{sym} 行业或基本面未核验、存在风险")
+            continue
+        vol = pick.get("ann_vol_20d_pct")
+        if type(vol) not in (float, int) or not math.isfinite(vol) or vol <= 0:
+            risk["skipped"].append(f"{sym} 波动率缺失")
             continue
         ret5 = float(pick.get("ret_5d_pct") or 0.0)
         if anti_chase_enabled and ret5 > policy.anti_chase_5d_pct:
@@ -1219,32 +1415,41 @@ def run_auto_quant_rebalance(
             )
             continue
         existing = pos_by_sym.get(sym)
-        existing_mv = 0.0 if (not existing or sym in sold_full_syms) else float(existing["market_value"])
+        existing_mv = 0.0 if not existing else float(existing["market_value"])
         if existing_mv >= equity * (max_single_pct * 0.85 / 100.0):
+            risk["skipped"].append(f"{sym} 已接近单标上限")
             continue
         candidates.append(pick)
-        if len(candidates) >= top_n:
-            break
 
     buy_plan: list[dict[str, Any]] = []
+    risk["max_roundtrip_bps"] = acc["max_roundtrip_bps"]
+    risk["cost_rejections"] = []
     rem_budget = buy_budget
-    slots = len(candidates)
-    for idx, pick in enumerate(candidates):
-        if rem_budget < min_order_notional:
+    slots = min(len(candidates), top_n)
+    for pick in candidates:
+        if len(buy_plan) >= slots or rem_budget < min_order_notional:
             break
         sym = pick["canonical_key"]
         parsed_pick = parse_symbol(sym)
         dec = 3 if parsed_pick.is_etf else 2
-        px = float(pick.get("last_close") or 0.0)
+        px = round(float(pick.get("last_close") or 0.0), dec)
         if px <= 0:
             continue
         existing = pos_by_sym.get(sym)
-        existing_mv = 0.0 if (not existing or sym in sold_full_syms) else float(existing["market_value"])
+        existing_mv = 0.0 if not existing else float(existing["market_value"])
         single_cap_left = max(0.0, equity * (max_single_pct * 0.92 / 100.0) - existing_mv)
         msig = sym_meta_sigs.get(sym)
         boost_mult = 1.15 if (meta_gate.get("active") and msig and msig.get("gate_action") == "boost_buy") else 1.0
-        alloc = min((rem_budget / max(1, slots - idx)) * boost_mult, rem_budget, single_cap_left)
+        group = groups[sym]
+        remaining_sector = max(0., sector_cap - by_group[group])
+        vol_scale = min(1., risk["target_vol_pct"] / pick["ann_vol_20d_pct"])
+        weight_cap = min(target_total_pct / slots * boost_mult, max_single_pct * .92) * vol_scale
+        alloc = min(equity * weight_cap / 100 - existing_mv, rem_budget, single_cap_left, remaining_sector)
+        if remaining_sector < min_order_notional:
+            risk["skipped"].append(f"{sym} {group}剩余额度不足")
+            continue
         if alloc < max(min_order_notional, px * 1.002):
+            risk["skipped"].append(f"{sym} 波动调整后额度不足")
             continue
 
         raw_shares = int(alloc // (px * 1.002))
@@ -1255,7 +1460,16 @@ def run_auto_quant_rebalance(
             continue
 
         est_amt = round(qty * px, 2)
-        rem_budget -= est_amt
+        estimate = roundtrip(px, qty, acc, parsed_pick.is_etf)
+        if estimate["roundtrip_bps"] > acc["max_roundtrip_bps"] + 1e-9:
+            risk["cost_rejections"].append({"symbol": sym, "qty": qty, **estimate})
+            risk["skipped"].append(f"{sym} 同价往返成本 {estimate['roundtrip_bps']:.2f} bp 超过上限")
+            continue
+        if estimate["cash_required"] > alloc:
+            risk["skipped"].append(f"{sym} 含费金额超出额度")
+            continue
+        rem_budget -= estimate["cash_required"]
+        by_group[group] += est_amt
         eff_stop_buy = min(def_stop_pct, policy.etf_stop_loss_pct) if parsed_pick.is_etf else def_stop_pct
         eff_tp_buy = min(policy.take_profit_pct, policy.etf_take_profit_pct) if parsed_pick.is_etf else policy.take_profit_pct
         sl_px = round(px * (1.0 - eff_stop_buy / 100.0), dec)
@@ -1272,21 +1486,61 @@ def run_auto_quant_rebalance(
                 "side": "buy",
                 "qty": qty,
                 "ref_price": px,
-                "est_amount": est_amt,
-                "score": pick["score"],
+                "est_amount": est_amt, **estimate,
+                "industry": group, "ann_vol_20d_pct": pick["ann_vol_20d_pct"],
+                "vol_scale": round(vol_scale, 4), "score": pick["score"],
                 "ret_5d_pct": pick.get("ret_5d_pct"),
                 "stop_loss_price": sl_px,
                 "take_profit_price": tp_px,
-                "reason": f"多因子排名 #{pick['rank']}（评分 {pick['score']} · 5日 {float(pick.get('ret_5d_pct') or 0):+.2f}%{meta_tag}）",
+                "reason": f"多因子排名 #{pick['rank']}（评分 {pick['score']} · 5日 {float(pick.get('ret_5d_pct') or 0):+.2f}%{meta_tag}） · {group} · 波动缩放 {vol_scale:.0%}",
             }
         )
 
+    if allow_buy and not candidates and risk["skipped"]:
+        gate["allow_buy"] = allow_buy = False
+        gate["reasons"].append("候选经行业、仓位及风险过滤后无可买标的")
+    risk["estimated_roundtrip"] = round(sum(b["roundtrip_cost"] for b in buy_plan), 2)
+    risk["estimated_sell_cost"] = round(sum(
+        s["qty"] * s["ref_price"] - sell_amounts(s["ref_price"], s["qty"], acc, parse_symbol(s["symbol"]).is_etf)[-1]
+        for s in sell_plan), 2)
+    risk["industry_by_symbol"] = groups
+    risk["projected_groups"] = {k: round(v/equity*100, 2) for k,v in by_group.items() if v > 0}
+    risk["projected_pct"] = round(sum(by_group.values())/equity*100, 2)
     executed: list[dict[str, Any]] = []
     blocked: list[dict[str, Any]] = []
-    final_snapshot = snap
+
+    # Persist the decision before execution, including refusals with no orders.
+    # A null result on a non-preview run indicates interrupted execution.
+    _, now_iso = _today_cst()
+    audit_plan = {
+        "portfolio_risk": risk, "forecast_version": "paired-v1", "forecast_exit_mode": forecast_exit_mode, "forecast_exits": list(signals.values()),
+        "mode": mode, "top_n": top_n, "industry_neutralize": industry_neutralize,
+        "sentiment_date": sent_date, "sentiment_score": sent_score, "cycle_stage": cycle_stage,
+        "factors": [f.get("name") for f in (screener.get("active_factors") or []) if isinstance(f, dict)],
+        "weight_method": screener.get("weight_method"),
+        "factor_weights": {f["name"]: f["weight_raw"] for f in screener.get("active_factors") or []
+                           if isinstance(f, dict) and f.get("name") and "weight_raw" in f},
+        "factor_weights_pct": {f["name"]: f.get("weight_pct") for f in screener.get("active_factors") or []
+                               if isinstance(f, dict) and f.get("name")},
+        "fundamental_risks": sorted(fund_risk_syms),
+        "research_ranks": screener.get("all_ranks") or {},
+        "meta_gate_skipped": meta_gate_skipped, "anti_chase_skipped": anti_chase_skipped,
+        "buy_plan": buy_plan, "sell_plan": sell_plan, "skipped_t1": skipped_t1,
+    }
+    with _connect() as conn:
+        audit_id = conn.execute(
+            """INSERT INTO paper_rebalance_audit
+               (account_id, created_at, dry_run, model_type, pool_id, gate_json, plan_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (account_id, now_iso, int(dry_run), model_type, pool_id,
+             json.dumps(gate, ensure_ascii=False), json.dumps(audit_plan, ensure_ascii=False)),
+        ).lastrowid
 
     if not dry_run:
-        for order_req in [*sell_plan, *buy_plan]:
+        for order_req in [*sell_plan, *(buy_plan if allow_buy else [])]:
+            if order_req["side"] == "buy" and blocked:
+                blocked.append({"symbol": order_req["symbol"], "side": "buy", "detail": "前序委托被拒，暂停后续买入"})
+                continue
             try:
                 res = place_paper_order(
                     account_id=account_id,
@@ -1297,46 +1551,56 @@ def run_auto_quant_rebalance(
                     stop_loss_price=order_req.get("stop_loss_price"),
                     take_profit_price=order_req.get("take_profit_price"),
                     source="auto_quant",
-                    rationale=f"[量化自动调仓] {order_req['reason']}",
-                    name=order_req.get("name"),
+                    rationale=f"[量化自动调仓 #{audit_id} · {gate['version']}] {order_req['reason']}",
+                    name=order_req.get("name"), portfolio_guard=guard,
                 )
                 executed.append(res["order"])
-                final_snapshot = res["snapshot"]
+                guard["last_order"] = res["order"]["id"]
             except ValueError as exc:
                 blocked.append({"symbol": order_req["symbol"], "side": order_req["side"], "detail": str(exc)})
-                final_snapshot = get_account_snapshot(account_id)
+
+        with _connect() as conn:
+            conn.execute(
+                "UPDATE paper_rebalance_audit SET result_json = ? WHERE id = ?",
+                (json.dumps({"executed_orders": executed, "blocked": blocked}, ensure_ascii=False), audit_id),
+            )
 
     no_trade_reasons: list[str] = []
-    if not sell_plan and positions:
-        out_of_rank_cnt = sum(1 for h in hold_diagnostics if not h["in_top_rank"])
-        if mode == "balanced" and out_of_rank_cnt > 0:
-            no_trade_reasons.append(
-                f"当前 {len(positions)} 只持仓中无触及5层退出线的标的；其中 {out_of_rank_cnt} 只正位于排名缓冲带（前 {rank_cutoff}~{deep_rank_cutoff} 名内且未触发移动止盈/滞涨清理），稳健控换手暂留；若需跌出前 {rank_cutoff} 即换仓可切「积极轮动」。"
-            )
-        else:
-            no_trade_reasons.append(
-                f"当前 {len(positions)} 只持仓均居多因子前排且在5层风控安全区内，无需触发卖出调仓。"
-            )
-    if not buy_plan:
+    if not sell_plan and positions and not skipped_t1 and not stale_positions:
+        no_trade_reasons.append("本次持仓未触发可用的退出条件。")
+    if not allow_buy:
+        no_trade_reasons.extend(gate["reasons"])
+    elif not buy_plan:
         if buy_budget < min_order_notional:
             no_trade_reasons.append(
                 f"当前总仓位 {cur_pos_pct:.1f}% 已接近今日「{cycle_stage}」情绪控仓上限 {target_total_pct:.0f}%，剩余可用买入预算 ¥{buy_budget:,.0f} 低于最小单笔门槛 ¥{min_order_notional:,.0f}，故不新增买入。"
             )
+        elif risk["cost_rejections"]:
+            no_trade_reasons.append(f"有 {len(risk['cost_rejections'])} 笔预计往返成本超限，过滤后没有可执行买单。")
         elif not candidates:
-            no_trade_reasons.append("当前多因子 Top 候选标的中均已达单票仓位上限或被防追高过滤，暂无可买入新标的。")
+            no_trade_reasons.append("持仓、退出、行业、波动或信号过滤后暂无可买标的。")
+        else:
+            no_trade_reasons.append("动态额度或可买股数不足，保留现金。")
+
+    # Resolve entry sources only after the audit's executed order IDs are committed.
+    final_snapshot = get_account_snapshot(account_id)
 
     return {
         "dry_run": dry_run,
         "rebalance_mode": mode,
-        "model_type": safe_model,
+        "model_type": model_type,
         "industry_neutralize": bool(industry_neutralize),
         "regime_moe": screener.get("regime_moe"),
-        "policy_parity": (screener.get("backtest") or {}).get("policy_parity"),
-        "mtm_refreshed": True,
+        "policy_parity": screener["backtest"].get("policy_parity") if isinstance(screener.get("backtest"), dict) else None,
+        "audit_id": audit_id,
+        "execution_gate": gate, "portfolio_risk": risk,
+        "forecast_exit_mode": forecast_exit_mode,
+        "forecast_exits": list(signals.values()),
+        "mtm_refreshed": not stale_positions,
         "mtm_risk_alerts": mtm_alerts,
         "prereq_steps": prereq_steps,
-        "data_freshness_ok": data_freshness_ok,
-        "freshness_warning": freshness_warning,
+        "data_freshness_ok": not gate["freshness_issues"],
+        "freshness_warning": "；".join(gate["freshness_issues"]),
         "hold_diagnostics": hold_diagnostics,
         "no_trade_reasons": no_trade_reasons,
         "pool_id": pool_id,

@@ -11,6 +11,7 @@ import akshare as ak
 import httpx
 import pandas as pd
 
+from .trading_calendar import latest_session
 from .config import DATA_DIR, DB_PATH, OHLCV_CACHE_DIR
 from .market_data import (
     _EM_HEADERS,
@@ -88,16 +89,7 @@ def init_sentiment_db() -> None:
 
 
 def _recent_trade_date_str() -> str:
-    now_cst = datetime.now(CST)
-    d = now_cst.date()
-    if d.weekday() >= 5:
-        while d.weekday() >= 5:
-            d = d - timedelta(days=1)
-    elif now_cst.hour < 9 or (now_cst.hour == 9 and now_cst.minute < 30):
-        d = d - timedelta(days=1)
-        while d.weekday() >= 5:
-            d = d - timedelta(days=1)
-    return d.strftime("%Y-%m-%d")
+    return latest_session(datetime.now(CST)).isoformat()
 
 
 def _classify_sentiment_cycle(
@@ -1089,37 +1081,36 @@ def get_latest_sentiment(limit_days: int = 14) -> dict[str, Any]:
     return {"latest": parsed[0], "history": list(reversed(parsed))}
 
 
+def sentiment_is_fresh(
+    row: dict[str, Any], expected_td: str, max_intraday_age_s: float = 300.0,
+    *, now: datetime | None = None,
+) -> bool:
+    """Apply the same checks before refresh and before using a possibly cached result."""
+    if row.get("trade_date") != expected_td or row.get("limits_reconciled") != 1:
+        return False
+    now = (now or datetime.now(CST)).astimezone(CST)
+    try:
+        score = float(row["sentiment_score"])
+        fetched = datetime.fromisoformat(row["fetched_at"])
+        if fetched.tzinfo is None:
+            fetched = fetched.replace(tzinfo=CST)
+        close = datetime.fromisoformat(f"{expected_td}T15:05:00+08:00")
+    except (KeyError, TypeError, ValueError):
+        return False
+    if not (0 <= score <= 100) or fetched > now or fetched.astimezone(CST).date() < close.date():
+        return False
+    if now.date() == close.date() and "09:30" <= now.strftime("%H:%M") <= "15:10":
+        return (now - fetched).total_seconds() <= max_intraday_age_s
+    return fetched >= close
+
+
 def ensure_fresh_sentiment(max_intraday_age_s: float = 300.0) -> tuple[dict[str, Any], bool, str]:
     """Ensure sentiment matches the expected trading date and freshness rules (intraday & post-close)."""
     init_sentiment_db()
     expected_td = _recent_trade_date_str()
-    now_cst = datetime.now(CST)
-    today_str = now_cst.strftime("%Y-%m-%d")
-    hhmm = now_cst.strftime("%H:%M")
-
     latest = get_latest_sentiment(limit_days=3).get("latest") or {}
     latest_td = str(latest.get("trade_date") or "")
-    need_refresh = latest_td != expected_td or not latest.get("limits_reconciled")
-
-    if not need_refresh:
-        fetched_raw = str(latest.get("fetched_at") or "")
-        try:
-            fetched_dt = datetime.fromisoformat(fetched_raw)
-            if fetched_dt.tzinfo is None:
-                fetched_dt = fetched_dt.replace(tzinfo=CST)
-        except Exception:
-            fetched_dt = None
-
-        in_session = (today_str == expected_td) and ("09:30" <= hhmm <= "15:10")
-        after_close = (today_str > expected_td) or (today_str == expected_td and hhmm >= "15:10")
-        if in_session:
-            if fetched_dt is None or (now_cst - fetched_dt).total_seconds() > max_intraday_age_s:
-                need_refresh = True
-        elif after_close:
-            close_dt = datetime.fromisoformat(f"{expected_td}T15:05:00+08:00")
-            if fetched_dt is None or fetched_dt < close_dt:
-                need_refresh = True
-
+    need_refresh = not sentiment_is_fresh(latest, expected_td, max_intraday_age_s)
     if need_refresh:
         try:
             fresh = fetch_and_save_daily_sentiment(trade_date=expected_td, force_refresh=True)

@@ -12,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .trading_calendar import is_session
 from .config import DATA_DIR, DB_PATH
 from .meta_alpha import evolve_meta_weights
 from .monitor_service import scan_monitor_rules
@@ -40,6 +41,8 @@ TASK_KEYS: tuple[str, ...] = (
     "sentiment",
     "settle_review",
     "meta_evolve",
+    "daily_evolution",
+    "strategy_comparison",
     "paper_mtm",
     "monitor_scan",
     "auto_backup",
@@ -53,6 +56,8 @@ DEFAULT_SCHEDULER_CFG: dict[str, Any] = {
         "sentiment": True,
         "settle_review": True,
         "meta_evolve": True,
+        "daily_evolution": False,
+        "strategy_comparison": False,
         "paper_mtm": True,
         "monitor_scan": True,
         "auto_backup": True,
@@ -353,6 +358,8 @@ def save_scheduler_config(payload: dict[str, Any]) -> dict[str, Any]:
         for tk in TASK_KEYS:
             if tk in tasks_in:
                 cfg["tasks"][tk] = bool(tasks_in[tk])
+    if (cfg["tasks"]["daily_evolution"] or cfg["tasks"]["strategy_comparison"]) and cfg["run_time"] < "15:10":
+        raise ValueError("收盘研究或策略对照需设置在北京时间 15:10 或之后")
     _write_meta_json("scheduler_config", cfg)
     return cfg
 
@@ -392,6 +399,9 @@ def run_after_close_pipeline(
             except Exception as exc:
                 steps[step_name] = {"ok": False, "error": str(exc)}
 
+        if "daily_evolution" in selected:
+            selected = [k for k in selected if k not in {"sentiment", "settle_review", "meta_evolve"}]
+
         for step_name in selected:
             if step_name == "sentiment":
                 _exec(
@@ -427,8 +437,14 @@ def run_after_close_pipeline(
                                 if str(k).startswith("w_")
                             },
                         }
-                    )(evolve_meta_weights()),
+                    )(evolve_meta_weights(auto_prereq=False)),
                 )
+            elif step_name == "daily_evolution":
+                from .rd_agent_service import run_daily_research
+                _exec(step_name, lambda: asyncio.run(run_daily_research()))
+            elif step_name == "strategy_comparison":
+                from .strategy_lab import scheduled_comparison
+                _exec(step_name, scheduled_comparison)
             elif step_name == "paper_mtm":
                 _exec("paper_mtm", _run_paper_mtm_all)
             elif step_name == "monitor_scan":
@@ -465,7 +481,8 @@ def run_after_close_pipeline(
             "steps": steps,
         }
 
-        if task_filter is None or trigger == "scheduled":
+        cfg = get_scheduler_config()
+        if trigger == "scheduled" or (task_filter is None and not fail_count):
             cfg["last_run_date"] = now_cst.strftime("%Y-%m-%d")
         cfg["last_run_at"] = finished_at
         cfg["last_trigger"] = trigger
@@ -486,7 +503,7 @@ async def scheduler_loop() -> None:
             if not cfg.get("enabled"):
                 continue
             now_cst = datetime.now(CST)
-            if cfg.get("weekdays_only", True) and now_cst.weekday() >= 5:
+            if cfg.get("weekdays_only", True) and not is_session(now_cst.date()):
                 continue
             today_str = now_cst.strftime("%Y-%m-%d")
             if cfg.get("last_run_date") == today_str:

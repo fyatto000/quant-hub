@@ -168,7 +168,22 @@ ASHARE_BROAD_EXTRA_SYMBOLS: list[str] = [
 
 ASHARE_BROAD_SYMBOLS: list[str] = list(dict.fromkeys([*ASHARE_CORE_SYMBOLS, *ASHARE_BROAD_EXTRA_SYMBOLS]))
 
+# Fixed research universe. Membership does not depend on returns, validation or data availability.
+ASHARE_PEER_EXTRA = [
+    "688012", "688008", "603501", "603986", "002049", "300502",
+    "300476", "002463", "601127", "600104", "000625", "601633",
+    "300014", "002460", "002466", "601288", "601988", "601628",
+    "601601", "600809", "000568", "002304", "000651", "601985",
+    "600050", "601728", "601600", "603993", "600547", "600489",
+]
+ASHARE_PEER_SYMBOLS = [*ASHARE_CORE_SYMBOLS, *ASHARE_PEER_EXTRA]
+
 POOLS: dict[str, dict[str, Any]] = {
+    "ashare_peer": {
+        "id": "ashare_peer",
+        "label": "A股同业扩展池 (60只)",
+        "symbols": ASHARE_PEER_SYMBOLS,
+    },
     "etf_core": {
         "id": "etf_core",
         "label": "核心 ETF 池 (20只)",
@@ -752,7 +767,10 @@ def _load_one_symbol(
             }
 
     try:
-        parsed_res, name, df = fetch_daily_ohlcv(key, lookback_days=lookback_days)
+        parsed_res, name, df = fetch_daily_ohlcv(key, lookback_days=lookback_days, force_refresh=force_refresh)
+        if df.attrs.get("fallback_bar"):
+            return {"status": "cached_stale", "key": key, "name": name,
+                    "is_etf": parsed_res.is_etf, "df": df}
         _write_cached_frame(parsed_res.canonical_key, df)
         return {
             "status": "fetched",

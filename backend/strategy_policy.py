@@ -20,7 +20,7 @@ class PortfolioPolicy:
     tick-stock-panel (fundamental risk veto), and quant-strategy-factory (dead-money time exit).
     """
 
-    rebalance_mode: str = "balanced"  # "balanced" | "active_rotation"
+    rebalance_mode: str = "balanced"  # "balanced" | "active_rotation" | "adaptive"
     stop_loss_pct: float = 8.0
     etf_stop_loss_pct: float = 5.0
     take_profit_pct: float = 15.0
@@ -54,6 +54,7 @@ def evaluate_holding_exit(
     factor_score: float | None = None,
     hold_days: int = 0,
     has_fundamental_risk: bool = False,
+    rank_available: bool = True,
 ) -> tuple[str, float, str]:
     """Evaluate exit decision under the unified 5-layer A-share exit tree.
 
@@ -72,7 +73,7 @@ def evaluate_holding_exit(
         )
 
     # Layer 2: Fundamental Risk Veto (tick-stock-panel)
-    if has_fundamental_risk and not in_top_rank:
+    if rank_available and has_fundamental_risk and not in_top_rank:
         return (
             "sell_full",
             1.0,
@@ -87,17 +88,18 @@ def evaluate_holding_exit(
         if peak_pnl_pct >= act_pct and drawdown_from_peak_pct >= dd_thr:
             regime_tag = "高潮/防御态收紧" if is_tight else "高位回撤"
             lock_txt = "全额锁利" if pnl_pct > 0 else "高位回撤止损离场"
-            if not in_top_rank or is_tight:
+            if (rank_available and not in_top_rank) or is_tight:
                 return (
                     "sell_full",
                     1.0,
                     f"[L3移动止盈] {regime_tag}保护（最高浮盈 +{peak_pnl_pct:.1f}% → 回撤 -{drawdown_from_peak_pct:.1f}%，当前 {pnl_pct:+.2f}%），{lock_txt}",
                 )
+            rank_txt = "仍居前排" if rank_available else "排名暂不可用"
             half_txt = "先锁半仓利润" if pnl_pct > 0 else "先减半仓控回撤"
             return (
                 "sell_half",
                 0.5,
-                f"[L3移动止盈] 仍居前排但触发{regime_tag}保护（最高 +{peak_pnl_pct:.1f}% → 回撤 -{drawdown_from_peak_pct:.1f}%，当前 {pnl_pct:+.2f}%），{half_txt}",
+                f"[L3移动止盈] {rank_txt}但触发{regime_tag}保护（最高 +{peak_pnl_pct:.1f}% → 回撤 -{drawdown_from_peak_pct:.1f}%，当前 {pnl_pct:+.2f}%），{half_txt}",
             )
 
     # Layer 4: Tiered Take-Profit (A-share rally protection)
@@ -108,8 +110,14 @@ def evaluate_holding_exit(
             f"[L4目标止盈] 达到{'ETF' if is_etf else '个股'}目标止盈（≥+{eff_tp:.0f}%，浮盈 {pnl_pct:+.2f}%），先锁定一半利润",
         )
 
+    if not rank_available:
+        return ("hold", 0.0, "")
+
     # Layer 5: Cost-Decoupled Rank Buffer & Dead-Money Time Exit (Qlib + VibeQuant + Strategy-Factory)
-    if policy.rebalance_mode == "active_rotation" and not in_top_rank:
+    rotate = policy.rebalance_mode == "active_rotation" or (
+        policy.rebalance_mode == "adaptive" and regime == "trend_bull"
+    )
+    if rotate and not in_top_rank:
         rank_txt = f"#{factor_rank}" if factor_rank is not None else "池外"
         return (
             "sell_full",

@@ -319,7 +319,6 @@ def sync_pool_fundamentals(
     parsed_list = [parse_symbol(s) for s in raw_syms]
     existing_df = _read_raw_fundamentals(store_path=store_path)
     now_ts = time.time()
-    now_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts))
 
     need_fetch = list(parsed_list)
     skipped_fresh = 0
@@ -342,6 +341,9 @@ def sync_pool_fundamentals(
     if need_fetch:
         fetched_map, telemetry = provider_registry.fetch_fundamentals(need_fetch)
 
+    # A field becomes known only after the provider returned, never at request start.
+    now_ts = time.time()
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts))
     new_rows: list[dict[str, Any]] = []
     for p in need_fetch:
         key = p.canonical_key
@@ -382,11 +384,18 @@ def sync_pool_fundamentals(
         with _FUND_LOCK:
             cur_df = _read_raw_fundamentals(store_path=store_path)
             if not cur_df.empty:
-                cur_df = cur_df[~cur_df["symbol"].isin(updated_keys)]
-                merged_df = pd.concat([cur_df, new_df], ignore_index=True)
+                unchanged = cur_df[~cur_df["symbol"].isin(updated_keys)]
+                merged_df = pd.concat([unchanged, new_df], ignore_index=True)
             else:
                 merged_df = new_df
             merged_df = merged_df.sort_values("symbol").reset_index(drop=True)
+            history_path = store_path.with_suffix(".history.parquet")
+            history = _read_raw_fundamentals(history_path)
+            if history_path.exists() and history.empty:
+                raise RuntimeError("历史基本面快照不可读，已保留原文件")
+            snapshots = pd.concat([x for x in (history, cur_df, new_df) if not x.empty], ignore_index=True)
+            snapshots = snapshots.drop_duplicates(["symbol", "updated_ts"], keep="last")
+            _write_fundamentals_atomic(snapshots, store_path=history_path)
             _write_fundamentals_atomic(merged_df, store_path=store_path)
 
     stats = get_fundamentals_stats(store_path=store_path)
@@ -402,3 +411,34 @@ def sync_pool_fundamentals(
         "telemetry": telemetry,
         "stats": stats,
     }
+
+
+def point_in_time_fundamentals(
+    symbols: list[str], dates: pd.DatetimeIndex, store_path: Path = FUNDAMENTALS_PARQUET_PATH,
+) -> tuple[dict, dict]:
+    """Last observed snapshot by signal close. Unknown dates have no flags or industry."""
+    history = _read_raw_fundamentals(store_path.with_suffix(".history.parquet"))
+    current = _read_raw_fundamentals(store_path)
+    data = [x for x in (history, current) if not x.empty]
+    if not data or not len(dates):
+        return {}, {}
+    df = pd.concat(data, ignore_index=True)
+    df = df[df["symbol"].isin(symbols) & ~df["is_etf"] & ~df["is_index"]].sort_values("updated_ts")
+    # Pandas can store dates in microseconds or nanoseconds. Use explicit seconds.
+    cutoffs = [dt.timestamp() for dt in dates.tz_localize("UTC+08:00") + pd.Timedelta(hours=15)]
+    today = pd.Timestamp.now(tz="UTC+08:00")
+    if dates[-1].date() == today.date():
+        cutoffs[-1] = today.timestamp()
+    flags, industries = {}, {}
+    for sym, group in df.groupby("symbol"):
+        timestamps = group["updated_ts"].to_numpy()
+        for day, cutoff, idx in zip(dates, cutoffs, timestamps.searchsorted(cutoffs, side="right") - 1):
+            if idx < 0 or not 0 <= cutoff - timestamps[idx] <= FUNDAMENTAL_TTL_SECONDS:
+                continue
+            row = group.iloc[idx]
+            if not row["source"] or row["source"] == "stub":
+                continue
+            flags.setdefault(day, {})[sym] = bool(row["has_risk_flag"])
+            if row["industry"]:
+                industries.setdefault(day, {})[sym] = str(row["industry"])
+    return flags, industries

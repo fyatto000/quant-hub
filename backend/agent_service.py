@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 import pandas as pd
 
+from .trading_calendar import future_sessions
 from .config import HOST, PORT, TRADING_AGENTS_CLI
 from .market_data import parse_symbol
 from .rd_agent_service import DEEPSEEK_API_URL, _extract_json_obj, _read_deepseek_key
@@ -218,7 +219,7 @@ async def extract_ta_forecast(
 
     future_dates = [
         d.strftime("%Y-%m-%d")
-        for d in pd.bdate_range(start=pd.Timestamp(last_date) + pd.Timedelta(days=1), periods=pred_len)
+        for d in future_sessions(last_date, pred_len)
     ]
 
     prompt = (
