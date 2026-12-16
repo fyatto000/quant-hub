@@ -366,3 +366,24 @@ test("P10 shows budget gaps, rollback, ranking changes and escaped audit message
   assert.doesNotMatch(html,/<bad>|<unsafe>|NaN|undefined/);
   assert.equal(run("allocationHtml(null)"), "");
 });
+
+test("P11 distinguishes current and projected losses and handles missing industry or return samples", () => {
+  const {run, context} = loadPage();
+  context.overlay = {start:"2026-12-15",guarded:1000,base:1000,excess:0,reserve:500,active:.5,
+    planned:.5,limit:.06,market:{day:"today",regime:"<bad>",size:60,mapped:0,rotation:[]},
+    current:[{ratio:.095}],projected:[{scenario:"单股",ratio:.095,name:"<bad>",loss:95}],
+    last:{day:"today",scale:0},rows:[{key:"ashare_peer-10",guarded:0,base:500,reason:"<bad>"}],
+    pairs:[{a:"ashare_core-5",b:"ashare_peer-10",overlap:.8,samples:3,corr:null,flag:true}]};
+  const html = run("riskOverlayHtml(overlay)");
+  assert.match(html,/9.50% → 9.50%/);
+  assert.match(html,/已有持仓压力超限/);
+  assert.match(html,/不执行轮动减配/);
+  assert.match(html,/样本或波动不足/);
+  assert.match(html,/1 对触发/);
+  assert.doesNotMatch(html,/<bad>|undefined|NaN/);
+  context.overlay.market.rotation=[{name:"<industry>",count:4,delta:.02,excess:.01,direction:"升温"}];
+  const sector = run("riskOverlayHtml(overlay)");
+  assert.match(sector,/1 个升温/);
+  assert.doesNotMatch(sector,/<industry>|NaN/);
+  assert.match(run("riskOverlayHtml(null)"),/下次收盘/);
+});

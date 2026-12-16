@@ -214,13 +214,20 @@ class TestShadow(unittest.TestCase):
         self.at(1)
         sh._advance(state, self.market.return_value, "2026-12-02", FACTORS)
         state.pop("policy")
+        state.pop("risk_overlay")
         for b in state["books"].values():
             b["cycle"].pop("entry_day")
         self.assertIsNone(sh._report(state, [])["allocation"]["start"])
+        self.assertIsNone(sh._report(state, [])["risk_overlay"])
         self.at(7)
         events, frozen = sh._advance(state, self.market.return_value, "2026-12-10", FACTORS)
         self.assertEqual(len(frozen), 2)
         self.assertEqual(sum("allocation" in e for e in events), 1)
+        self.assertEqual(sum("risk" in e for e in events), 1)
+        overlay = sh._report(state, events)["risk_overlay"]
+        self.assertEqual(overlay["start"], "2026-12-10")
+        self.assertEqual(overlay["base"], sh.CAPITAL)
+        self.assertEqual(overlay["active"], 0.)
         p = sh._report(state, events)["allocation"]
         self.assertEqual(p["start"], "2026-12-10")
         self.assertEqual(p["cash"], sh.CAPITAL)
@@ -230,3 +237,27 @@ class TestShadow(unittest.TestCase):
         p = sh._report(state, events)["allocation"]
         self.assertAlmostEqual(p["cash"], sh.CAPITAL/2)
         self.assertEqual(p["reference"], p["dynamic"])
+
+    def test_risk_overlay_persists_across_mixed_maturities_and_catchup(self):
+        self.startPatch(sh.shadow_risk, "industries", return_value={})
+        dates = pd.bdate_range("2026-10-08", "2026-12-15")
+        prices = [10 + (i % 5)*.02 for i in range(len(dates))]
+        frame = pd.DataFrame(dict(date=dates, open=prices, close=prices, volume=10.))
+        for i, dt in enumerate(dates):
+            if i in (8, 9, 12, 21, 22, 23):
+                continue
+            self.clock.now.return_value = dt.to_pydatetime().replace(hour=16, tzinfo=sh.CST)
+            self.market.return_value = {s: frame.iloc[:i+1].copy() for s in SYMBOLS}
+            sh.run_shadow()
+        d = sh.overview()
+        risk = d["risk_overlay"]
+        self.assertEqual(d["catchup"], 6)
+        self.assertEqual(d["days"], len(dates)-1)
+        self.assertEqual(risk["base"], d["allocation"]["dynamic"])
+        self.assertTrue(all(row["samples"] >= 20 for row in risk["pairs"]))
+        self.assertEqual(len(risk["pairs"]), 6)
+        self.assertAlmostEqual(risk["guarded"], risk["reserve"] +
+                               sum(r["guarded"] for r in risk["rows"]), delta=.05)
+        self.assertTrue(all("risk" in e for e in d["recent"]))
+        self.assertIn("未重复", sh.run_shadow()["action"])
+        self.assertEqual(risk, sh.overview()["risk_overlay"])

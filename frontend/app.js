@@ -3276,6 +3276,47 @@ function allocationHtml(p) {
   </section>`;
 }
 
+function riskOverlayHtml(r) {
+  if (!r) return '<div class="lab-method">组合风险与行业轮动 · 下次收盘记账后开始独立对照</div>';
+  const esc = escapeHtml;
+  const m = r.market;
+  const money = x => Number(x).toLocaleString("zh-CN", {minimumFractionDigits:2,maximumFractionDigits:2});
+  const pct = x => x == null ? "—" : (100*x).toFixed(2)+"%";
+  const group = k => (k.startsWith("ashare_core-") ? "核心" : "同业")+" · "+Number(k.split("-").at(-1))+" 日";
+  const stats = [["市场状态",esc(m.regime)],["站上 20 日均线",pct(m.breadth)],["20 日平均涨跌",pct(m.trend)],
+    ["年化波动估算",pct(m.vol)],["风险组合（元）",money(r.guarded)],["同期对照（元）",money(r.base)],
+    ["收益差（百分点）",labNumber(r.excess)]];
+  const links = r.pairs.map(p=>`<tr><td>${group(p.a)} / ${group(p.b)}</td><td>${Number(p.samples)}</td>
+    <td>${p.corr == null ? "样本或波动不足" : Number(p.corr).toFixed(3)}</td><td>${pct(p.overlap)}</td>
+    <td>${p.flag ? "相关或重叠偏高" : "未触发"}</td></tr>`).join("");
+  const rotation = m.rotation.map(s=>`<tr><td>${esc(s.name)}</td><td>${Number(s.count)}</td>
+    <td>${labNumber(s.delta*100)}</td><td>${labNumber(s.excess*100)}</td><td>${esc(s.direction)}</td></tr>`).join("");
+  const budgets = r.rows.map(b=>`<tr><td>${group(b.key)}</td><td>${esc(b.day || "待冻结")}</td>
+    <td>${money(b.base)}</td><td>${money(b.guarded)}</td><td>${esc(b.reason)}</td></tr>`).join("");
+  const pressure = r.projected.map((p,i)=>`<div><span>${esc(p.scenario)}</span>
+      <b>${pct(r.current[i].ratio)} → ${pct(p.ratio)}</b>
+      <meter min="0" max="${Math.max(Number(r.limit),p.ratio)}" value="${Number(p.ratio)}" aria-label="预计损失率"></meter>
+      <span>${esc(p.name)}　预计损失 ¥ ${money(p.loss)}</span></div>`).join("");
+  const breached = r.current.some(s=>s.ratio > r.limit+1e-9);
+  return `<section class="shadow-policy">
+    <div class="lab-summary"><strong>组合风险与行业轮动</strong><span>${esc(m.day)} · 同业池 ${Number(m.size)} 只 · 行业覆盖 ${Number(m.mapped)} 只</span></div>
+    <div class="budget-stats">${stats.map(([k,v])=>`<div>${k}<b>${v}</b></div>`).join("")}</div>
+    <div class="lab-summary"><strong>压力损失 · 当前 → 预计入场后</strong><span>仓位 ${pct(r.active)} → ${pct(r.planned)} · 假设损失上限 ${pct(r.limit)}</span></div>
+    <div class="budget-stats shadow-pressure">${pressure}</div>
+    ${breached ? '<p class="budget-warnings">已有持仓压力超限，新开仓预算暂停，存量按原计划退出。</p>' : ""}
+    <div class="lab-summary">未分配现金 ¥ ${money(r.reserve)} · ${r.last ? "最近冻结 "+esc(r.last.day)+"，压力检查后保留新增仓位的 "+pct(r.last.scale) : "等待下次冻结"}</div>
+    <details class="lab-method"><summary>行业活跃度 · ${m.rotation.filter(s=>s.direction==="升温").length} 个升温，${m.rotation.filter(s=>s.direction==="降温").length} 个降温</summary>
+      收盘价乘成交量估算活跃度，比较近 5 日与此前 20 日的成交占比。相对涨跌以同业池为基准，不能据此推断资金净流入。
+      ${rotation ? `<div class="lab-grid"><table><thead><tr><th>行业</th><th>样本数</th><th>占比变化（百分点）</th><th>5 日相对涨跌（百分点）</th><th>方向</th></tr></thead><tbody>${rotation}</tbody></table></div>` : "当前有效行情或行业覆盖不足，不执行轮动减配。"}</details>
+    <details class="lab-method"><summary>策略相关性与重叠 · ${r.pairs.filter(p=>p.flag).length} 对触发</summary>
+      最近 60 个估值日，至少 20 个共同持仓日计算收益相关性。冻结日包含待入场的等权候选名单。
+      ${links ? `<div class="lab-grid"><table><thead><tr><th>策略组合</th><th>配对日</th><th>相关系数</th><th>重叠权重</th><th>提示</th></tr></thead><tbody>${links}</tbody></table></div>` : "可比较的组合不足两组。"}</details>
+    <details class="lab-method"><summary>四组预算与限制原因 · 独立记账</summary>
+      自 ${esc(r.start)} 起跟随动态预算权重，仅在新冻结时调整。压力测试按计划全额成交估算，未分类股票归入同一行业。情景损失不代表实际损失上限。
+      <div class="lab-grid"><table><thead><tr><th>组合</th><th>冻结日</th><th>同期对照（元）</th><th>风险组合（元）</th><th>冻结依据</th></tr></thead><tbody>${budgets}</tbody></table></div></details>
+  </section>`;
+}
+
 async function updateShadow(record=false) {
   const button = $("shadow-run");
   if (button.disabled) return;
@@ -3287,8 +3328,10 @@ async function updateShadow(record=false) {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "无法读取账本");
     const allocation = allocationHtml(data.allocation);
+    const risk = riskOverlayHtml(data.risk_overlay);
     $("shadow-results").innerHTML = shadowHtml(data);
     $("shadow-allocation").innerHTML = allocation;
+    $("shadow-risk").innerHTML = risk;
     status.textContent = data.action || "";
   } catch (error) {
     status.textContent = "影子账户未更新 · "+error.message;

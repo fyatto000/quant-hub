@@ -292,3 +292,9 @@ input[type=checkbox],input[type=range],input[type=radio] {accent-color:var(--gol
 .shadow-policy { margin-top:16px; padding:12px 0 2px; border-top:1px solid #f1cb783d; }
 .shadow-policy .lab-summary strong { font-size:15px; }
 .shadow-policy .lab-method hr { border:0; border-top:1px solid #f1cb7824; }
+
+.shadow-pressure { grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr)); }
+.shadow-pressure>div { background:linear-gradient(120deg,#f1cb7810,#120f0b40); border-color:#f1cb7826; }
+.shadow-pressure meter { display:block; width:100%; height:10px; margin:6px 0; }
+.shadow-pressure meter::-webkit-meter-bar { background:#ffffff10; border:none; }
+.shadow-pressure meter::-webkit-meter-optimum-value { background:linear-gradient(90deg,#ac8847,#f3d497); }

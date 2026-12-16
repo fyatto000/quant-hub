@@ -10,7 +10,7 @@ import sqlite3
 import pandas as pd
 
 from . import ensemble_lab as fusion, exposure_lab as risk, strategy_lab as lab
-from . import shadow_policy as policy
+from . import shadow_policy as policy, shadow_risk
 from .config import DB_PATH
 from .factor_engine import list_factors
 from .quant_universe import get_pool_symbols
@@ -178,6 +178,9 @@ def _advance(state, frames, day, factors):
     if "policy" not in state:
         state["policy"] = policy.new(SLEEVES, CAPITAL, day)
     allocation = state["policy"]
+    if "risk_overlay" not in state:
+        state["risk_overlay"] = shadow_risk.new(state["books"], CAPITAL, day)
+    overlay = state["risk_overlay"]
     events = []
     if previous:
         data = {s: frames[s].set_index("date") for s in symbols}
@@ -202,6 +205,8 @@ def _advance(state, frames, day, factors):
                            "equity": _equity(state), "catchup": dt < today})
             if events[-1]["day"] >= allocation["start"]:
                 policy.update(allocation, state["books"], events[-1])
+            if events[-1]["day"] >= overlay["start"]:
+                shadow_risk.mark(overlay, state["books"], events[-1])
     frozen = []
     for key, book in state["books"].items():
         if book["cycle"]:
@@ -211,6 +216,7 @@ def _advance(state, frames, day, factors):
         _freeze(book, snapshot)
         allocation["rows"][key]["nav"] = book["accounts"]["guard"]["nav"]
         frozen.append(key)
+    shadow_risk.review(overlay, state["books"], allocation, frames, frozen, day, datetime.now(CST))
     state.setdefault("inception", day)
     state["asof"] = day
     return events, frozen
@@ -273,7 +279,8 @@ def _report(state, events):
         ("按交易日三等分，至少两段盈利", len(windows) == 3 and sum(w > 0 for w in windows) >= 2),
     )]
     allocation = state.get("policy") or policy.new(SLEEVES, CAPITAL, None)
-    return {"allocation": policy.report(allocation, state["books"]),
+    return {"risk_overlay": shadow_risk.report(state.get("risk_overlay")),
+            "allocation": policy.report(allocation, state["books"]),
             "version": VERSION, "initial": CAPITAL, "asof": state.get("asof"), "sleeves": items,
             "holdings": sorted(positions.values(), key=lambda row: -row["value"]),
             "cash": round(sum(i["cash"] for i in items), 2), "equity": totals, "returns": returns,
