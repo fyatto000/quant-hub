@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .agent_service import chat_with_report, extract_ta_forecast, stream_trading_agent
+from . import board_service
 from .backtest_engine import run_multi_factor_screener
 from .config import DB_PATH, FRONTEND_DIR, KRONOS_MODEL_ID
 from .factor_engine import init_factor_db, list_factors, list_rd_runs, toggle_factor_status
@@ -24,7 +25,6 @@ from .market_data import (
     fetch_global_markets,
     get_benchmark_index_info,
     get_last_data_source,
-    search_ashare_symbols,
 )
 from .meta_alpha import (
     add_meta_event,
@@ -316,7 +316,25 @@ def market_search(
     limit: int = Query(10, ge=1, le=20),
     ai: bool = Query(False),
 ):
-    return {"matches": search_ashare_symbols(q, limit=limit, allow_ai=ai)}
+    return {"matches": board_service.combined_search(q, limit, ai)}
+
+
+@app.get("/api/market/boards")
+def board_directory():
+    try:
+        return board_service.listing()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.get("/api/market/boards/{code}")
+def board_detail(code: str, refresh: bool = False):
+    try:
+        return board_service.detail(code, refresh)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 class WatchlistAddRequest(BaseModel):

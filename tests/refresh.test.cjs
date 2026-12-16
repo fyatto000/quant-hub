@@ -530,3 +530,21 @@ test("repeated alpha responses preserve the drawings and the current controls", 
   assert.equal(changes,2);
   run("renderMetaOverview({});renderMetaOverview({})");
 });
+
+test("board codes and search matches open the viewer without loading a stock", async () => {
+  const {context,run}=loadPage();
+  const opened=[];
+  context.window.boardView={open:code=>opened.push(code)};
+  context.clearTimeout=()=>{};
+  const dropdown=context.document.getElementById("search-dropdown");
+  dropdown.classList={add(){},remove(){}};
+  context.document.getElementById("symbol-search").blur=()=>{};
+  const matches=[{type:"board",name:"微盘股",kind:"风格",code:"880823",canonical_key:"TDX:880823"}];
+  context.fetch=async()=>({json:async()=>({matches})});
+  context.renderSearchDropdown(dropdown,matches,"微盘股");
+  assert.match(dropdown.innerHTML,/data-board="880823"/);
+  assert.doesNotMatch(dropdown.innerHTML,/data-code=|search-ai-trigger/);
+  await run('resolveAndLoadSearchInput("微盘股")');
+  await run('resolveAndLoadSearchInput("TDX:881334")');
+  assert.deepEqual(opened,["880823","881334"]);
+});

@@ -2006,14 +2006,17 @@ function renderSearchDropdown(dropdown, items, queryText) {
   const cleanQ = (queryText || "").trim();
   const rowsHtml = (items || [])
     .map(
-      (m) => `<div class="search-item" data-code="${escapeHtml(m.canonical_key)}">
+      (m) => m.type === "board" ? `<button type="button" class="search-item board-match" data-board="${escapeHtml(m.code)}">
+        <span><b>${escapeHtml(m.name)}</b> · ${escapeHtml(m.code)}</span>
+        <small>通达信 · ${escapeHtml(m.kind)}板块</small>
+      </button>` : `<div class="search-item" data-code="${escapeHtml(m.canonical_key)}">
         <span><b>${escapeHtml(m.name)}</b> <span class="muted">${escapeHtml(m.canonical_key)}</span>${m.reason ? `<div class="muted" style="font-size:10px;">${escapeHtml(m.reason)}</div>` : ""}</span>
         <span class="muted">${escapeHtml((m.type || "").toUpperCase())}${m.source ? ` · ${escapeHtml(m.source)}` : ""}</span>
       </div>`,
     )
     .join("");
   const aiFooter =
-    cleanQ.length >= 2
+    cleanQ.length >= 2 && !items?.some(m=>m.type === "board")
       ? `<div class="search-item search-ai-trigger" data-ai-q="${escapeHtml(cleanQ)}" style="background:rgba(216,179,106,0.1);border-top:1px solid rgba(216,179,106,0.3);">
           <span style="color:var(--gold-bright);"><b>让 DeepSeek AI 深度联想「${escapeHtml(cleanQ)}」同类股票 / ETF</b></span>
           <span class="muted">AI搜同类</span>
@@ -2024,25 +2027,39 @@ function renderSearchDropdown(dropdown, items, queryText) {
   else dropdown.classList.add("hidden");
 }
 
+function showBoard(code) {
+  $("symbol-search").blur();
+  searchSeq++;
+  clearTimeout(searchTimer);
+  searchAbort?.abort();
+  $("search-dropdown").classList.add("hidden");
+  window.boardView.open(code);
+}
+
 async function resolveAndLoadSearchInput(rawText) {
+  const seq = ++searchSeq;
   const q = rawText.trim();
   if (!q) return;
+  if (q === "板块") return showBoard();
   const directCode = extractCodeFromInput(q);
+  if (/^88[01]/.test(directCode || "")) return showBoard(directCode);
   if (directCode) {
     await loadSymbol(directCode);
     return;
   }
   const metaEl = $("active-meta");
-  if (metaEl) metaEl.textContent = `正在通过汉字/AI 联想查找「${q}」对应代码...`;
+
   try {
     const res = await fetch(`/api/market/search?q=${encodeURIComponent(q)}&limit=8&ai=true`);
     const data = await res.json();
+    if (seq !== searchSeq) return;
     const items = data.matches || [];
     if (!items.length) {
-      if (metaEl) metaEl.textContent = `未找到与「${q}」匹配的 A 股或 ETF，请换个关键词试试`;
+      if (metaEl) metaEl.textContent = `未找到与「${q}」匹配的股票、ETF 或板块，请换个关键词试试`;
       return;
     }
     const top = items[0];
+    if (top.type === "board") return showBoard(top.code);
     $("symbol-search").value = `${top.canonical_key} ${top.name}`;
     if (items.length > 1) {
       renderSearchDropdown($("search-dropdown"), items, q);
@@ -2094,6 +2111,7 @@ function initSearch() {
     }, 180);
   }
 
+  $("btn-boards").addEventListener("click", () => showBoard());
   input.addEventListener("input", () => {
     runSearchSuggest(input.value, { immediate: false });
   });
@@ -2132,6 +2150,7 @@ function initSearch() {
     clearTimeout(searchTimer);
     searchAbort?.abort();
     searchSeq++;
+    if (item.dataset.board) return showBoard(item.dataset.board);
     const code = item.dataset.code;
     input.value = code;
     dropdown.classList.add("hidden");
@@ -2149,11 +2168,12 @@ function initSearch() {
     dropdown.classList.add("hidden");
     const raw = input.value.trim();
     const direct = extractCodeFromInput(raw);
-    if (direct) loadSymbol(raw, { force: true });
+    if (direct && !/^88[01]/.test(direct)) loadSymbol(raw, { force: true });
     else resolveAndLoadSearchInput(raw);
   });
 
   input.addEventListener("keydown", (e) => {
+    if (e.isComposing) return;
     if (e.key === "Enter") {
       clearTimeout(searchTimer);
       searchAbort?.abort();

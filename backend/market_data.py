@@ -1557,7 +1557,7 @@ def _ai_resolve_ashare_symbols(query: str, limit: int = 8) -> list[dict[str, Any
         return []
 
 
-def search_ashare_symbols(query: str, limit: int = 10, allow_ai: bool = False) -> list[dict[str, Any]]:
+def search_ashare_symbols(query: str, limit: int = 10, allow_ai: bool = False, *, auto_ai: bool = True) -> list[dict[str, Any]]:
     q = _normalize_search_query(query)
     if not q:
         return []
@@ -1720,7 +1720,7 @@ def search_ashare_symbols(query: str, limit: int = 10, allow_ai: bool = False) -
 
     # 5. DeepSeek AI semantic resolution (explicit or when Chinese text has no local/Eastmoney hits)
     has_chinese = bool(re.search(r"[\u4e00-\u9fff]", q))
-    if allow_ai or (not matches and has_chinese):
+    if allow_ai or (auto_ai and not matches and has_chinese):
         for ai_item in _ai_resolve_ashare_symbols(q, limit=limit):
             _add_match(ai_item)
 

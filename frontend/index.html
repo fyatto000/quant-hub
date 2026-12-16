@@ -7,7 +7,8 @@
   <link rel="icon" href="/static/mark.svg?v=stable2" />
   <link rel="stylesheet" href="/static/style.css?v=stable2" />
   <link rel="stylesheet" href="/static/terminal.css?v=stable2" />
-  <link rel="stylesheet" href="/static/liquid.css?v=viewport-stable" />
+  <link rel="stylesheet" href="/static/liquid.css?v=boards-1" />
+  <link rel="stylesheet" href="/static/boards.css?v=boards-1" />
   <script src="/static/motion.js?v=stable2" defer></script>
   <script src="/static/atlas.js?v=stable2" defer></script>
   <script src="/static/vendor/echarts.min.js"></script>
@@ -55,10 +56,11 @@
         <input
           id="symbol-search"
           type="text"
-          aria-label="搜索股票代码或名称" placeholder="搜索代码 / 名称"
+          aria-label="搜索股票、ETF 或板块" placeholder="股票 / 板块"
           autocomplete="off"
         />
         <button id="btn-load-symbol" aria-label="加载标的" title="加载标的" data-glyph="search" type="button"></button>
+        <button type="button" id="btn-boards" title="浏览全部通达信板块" aria-haspopup="dialog">板块</button>
         <div id="search-dropdown" class="search-dropdown hidden"></div>
       </div>
 
@@ -1552,7 +1554,44 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=viewport-stable"></script>
-  <script src="/static/nebula_ui.js?v=viewport-stable"></script>
+  <dialog id="board-view" aria-labelledby="board-heading">
+    <header class="bv-header">
+      <h2 id="board-heading">板块行情</h2>
+      <span class="muted" id="bv-source">通达信板块目录</span>
+      <button type="button" class="btn btn-secondary" id="bv-refresh">刷新行情</button>
+      <button type="button" class="btn" id="bv-close" aria-label="关闭板块行情">✕</button>
+    </header>
+    <div class="bv-layout">
+      <aside>
+        <input id="bv-search" type="search" placeholder="板块名 / 代码" aria-label="筛选通达信板块" autocomplete="off">
+        <select id="bv-kind" aria-label="板块分类"><option value="">全部板块</option></select>
+        <div id="bv-list"></div>
+      </aside>
+      <main>
+        <div id="bv-status" role="status"></div>
+        <div id="bv-summary"></div>
+        <div id="bv-breadth" hidden></div>
+        <section id="bv-reference" hidden>
+          <div id="bv-chart-title"></div>
+          <div id="bv-chart" aria-label="同主题参考指数分时走势"></div>
+        </section>
+        <div class="bv-controls">
+          <b id="bv-count">成分股</b>
+          <input type="search" id="bv-filter" placeholder="筛选股票" aria-label="筛选成分股">
+          <select id="bv-sort" aria-label="成分股排序">
+            <option value="up">涨幅优先</option><option value="down">跌幅优先</option>
+            <option value="amount">成交额优先</option><option value="code">代码顺序</option>
+          </select>
+        </div>
+        <div id="bv-table">
+          <table><thead><tr><th>股票 / 代码</th><th>现价</th><th>涨跌幅</th><th>成交额</th><th>报价时间</th></tr></thead>
+          <tbody id="bv-rows"></tbody></table>
+        </div>
+      </main>
+    </div>
+  </dialog>
+  <script src="/static/app.js?v=boards-1"></script>
+  <script src="/static/boards.js?v=boards-1"></script>
+  <script src="/static/nebula_ui.js?v=boards-1"></script>
 </body>
 </html>
