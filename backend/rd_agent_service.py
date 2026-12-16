@@ -63,7 +63,7 @@ def _compute_factor_health(cand_mat: pd.DataFrame) -> dict[str, Any]:
             "rank_autocorr_5d": None,
             "health_warnings": ["因子输出矩阵为空"],
         }
-    oos_slice = cand_mat.iloc[int(len(cand_mat) * 0.55) :]
+    oos_slice = cand_mat.iloc[int(len(cand_mat) * .55):int(len(cand_mat) * .80)]
     arr = oos_slice.to_numpy(dtype="float64")
     total_cells = max(1, arr.size)
     finite_mask = np.isfinite(arr)
@@ -484,7 +484,8 @@ async def stream_rd_evolution(
                 )
                 continue
 
-            max_corr, corr_name = await asyncio.to_thread(compute_max_factor_corr, cand_mat, active_matrices)
+            pre_holdout = cand_mat.iloc[:int(len(cand_mat) * .80)]
+            max_corr, corr_name = await asyncio.to_thread(compute_max_factor_corr, pre_holdout, active_matrices)
             health = await asyncio.to_thread(_compute_factor_health, cand_mat)
             metrics["max_corr_with_active"] = max_corr
             metrics["most_correlated_factor"] = corr_name

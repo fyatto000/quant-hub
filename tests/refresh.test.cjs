@@ -247,3 +247,29 @@ test("ledger reconciles costs, flags unmatched entries and escapes symbols", () 
     estimated_roundtrip:2,estimated_sell_cost:3})`);
   assert.match(costs,/35 bp · 跳过 1 笔/);
 });
+
+test("forward quality distinguishes neutral calls, coverage and locked pairs", () => {
+  const {run} = loadPage();
+  const html = run(`qualityHtml([{engine:"<engine>",horizon:1, excluded:0,interval_n:0,interval_pct:null,
+    raw:{samples:20,days:1,calls:18,hits:7,direction_pct:38.89,coverage_pct:90,mae:1.5,mae_n:20,brier:.36,brier_n:20},
+    adjusted:{samples:0}}])`);
+  assert.match(html,/7\/18/);
+  assert.match(html,/预测日不足/);
+  assert.match(html,/90.0%/);
+  assert.doesNotMatch(html,/<engine>|NaN|配对校准/);
+});
+
+test("P6 shows all failures and the scope of a forward suspension", () => {
+  const {run} = loadPage();
+  const html = run(`validationHtml({backtest:{validation_windows:{train:{ic_days:100},oos:{ic_days:40},
+    holdout:{ic_days:30},gap:6,permutation_days:40},validation_gate:{reasons:["样本外","留出失败","<x>"]}},
+    active_factors:[{name:"<factor>",weight_pct:0,evidence:{means:[-.04,-.06],wins:[7,4],status:"weak"}}]})`);
+  assert.match(html,/留出失败/);
+  assert.match(html,/持续偏弱/);
+  assert.match(html,/剔除 6/);
+  assert.doesNotMatch(html,/<factor>|<x>/);
+  const monitor = run(`labDiagnostics({protocol:"paired-v3",horizon:5,
+    health:{icir:{paused:true,status:"normal",n:6,mean_pp:-.5,wins:2,worst_pp:-2}},
+    evaluation:{factors:{n:0},weighting:{n:0}}})`);
+  assert.match(monitor,/同版暂停买入/);
+});

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import math
 import sqlite3
 from typing import Any
@@ -209,12 +210,12 @@ def _simulate_slice_portfolio(
         exit_dt = dates[g + 1 + rebalance_days]
 
         scores = score_df.loc[sig_dt].dropna()
-        buyable_ok = (
-            next_open.loc[sig_dt].notna()
-            & exit_open.loc[sig_dt].notna()
-            & (~unbuyable.loc[sig_dt])
-        )
-        candidates = scores[scores.index.isin(buyable_ok[buyable_ok].index)].sort_values(ascending=False)
+        # Lock ranks before observing trade prices. Blocked slots stay cash.
+        candidates = scores.sort_index().sort_values(ascending=False, kind="stable")
+
+        def can_fill(sym):
+            px = next_open.at[sig_dt, sym]
+            return np.isfinite(px) and px > 0 and not unbuyable.at[sig_dt, sym]
 
         bench_valid = next_open.loc[sig_dt].notna() & exit_open.loc[sig_dt].notna()
         if int(bench_valid.sum()) > 0:
@@ -223,7 +224,9 @@ def _simulate_slice_portfolio(
             b_ret = 0.0
 
         if policy is None:
-            picked = list(candidates.index[:top_k])
+            picked = [s for s in candidates.index[:top_k] if can_fill(s)]
+            if any(not np.isfinite(exit_open.at[sig_dt, s]) or exit_open.at[sig_dt, s] <= 0 for s in picked):
+                raise ValueError("回测入选标的缺少退出行情，无法验证")
             if picked:
                 curr_set = set(picked)
                 if not prev_picks:
@@ -232,9 +235,10 @@ def _simulate_slice_portfolio(
                     turnover = len(curr_set - prev_picks) / max(1, len(curr_set))
                 gross_r = float((exit_open.loc[sig_dt, picked] / next_open.loc[sig_dt, picked] - 1.0).mean())
                 avg_cost = float(np.mean([cost_rate[s] for s in picked]))
-                s_ret = gross_r - turnover * avg_cost
+                s_ret = (gross_r - turnover * avg_cost) * (len(picked) / top_k)
                 prev_picks = curr_set
             else:
+                prev_picks = set()
                 turnover = 0.0
                 s_ret = 0.0
         else:
@@ -258,9 +262,8 @@ def _simulate_slice_portfolio(
                 peak_px = float(st["peak_price"])
                 h_days = int(st["hold_days"])
                 px_in = next_open.loc[sig_dt, sym] if sym in next_open.columns else np.nan
-                px_out = exit_open.loc[sig_dt, sym] if sym in exit_open.columns else np.nan
-                if pd.isna(px_in) or pd.isna(px_out) or float(px_in) <= 0 or entry_px <= 0:
-                    continue
+                if not np.isfinite(px_in) or px_in <= 0 or entry_px <= 0:
+                    raise ValueError("回测持仓缺少开盘行情，无法验证")
                 px_in_f = float(px_in)
                 peak_px = max(peak_px, entry_px, px_in_f)
                 pnl_pct = (px_in_f / entry_px - 1.0) * 100.0
@@ -321,8 +324,9 @@ def _simulate_slice_portfolio(
 
             new_weights = dict(kept_weights)
             rem_w = max(0.0, 1.0 - sum(new_weights.values()))
+            available_slots = top_k - len(new_weights)
             for sym in candidates.index:
-                if rem_w < 1e-4 or len(new_weights) >= top_k:
+                if rem_w < 1e-4 or available_slots <= 0:
                     break
                 if sym in new_weights or sym in exited_this_bar:
                     continue
@@ -334,6 +338,9 @@ def _simulate_slice_portfolio(
                         if ret5_pct > policy.anti_chase_5d_pct:
                             anti_chase_filtered += 1
                             continue
+                available_slots -= 1
+                if not can_fill(sym):
+                    continue
                 px_in = float(next_open.loc[sig_dt, sym])
                 alloc = min(unit_w, rem_w)
                 new_weights[sym] = alloc
@@ -407,6 +414,8 @@ def _simulate_slice_portfolio(
                         else:
                             trailing_stop_triggers += 1
                     else:
+                        if not np.isfinite(px_out) or px_out <= 0:
+                            raise ValueError("回测持仓缺少退出行情，无法验证")
                         sym_ret = px_out / px_in - 1.0
                         surviving_state[sym] = {
                             "entry_price": epx,
@@ -532,7 +541,7 @@ def _summarize_ic(
     oos_icir = (oos_mean / oos_std) if oos_std > 1e-10 else 0.0
     oos_win = float((oos_ic > 0).mean() * 100.0) if len(oos_ic) else 0.0
 
-    hold_mean = float(hold_ic.mean()) if len(hold_ic) else oos_mean
+    hold_mean = float(hold_ic.mean()) if len(hold_ic) else 0.0
     hold_std = float(hold_ic.std()) if len(hold_ic) > 1 else 0.0
     hold_icir = (hold_mean / hold_std) if hold_std > 1e-10 else 0.0
     return {
@@ -565,13 +574,20 @@ def _evaluate_score_three_vaults(
     holdout_str = holdout_date.strftime("%Y-%m-%d")
 
     ic_series = ic_ser if ic_ser is not None else compute_fast_rank_ic(score_df, panel["net_fwd"])
-    ic_stats = _summarize_ic(ic_series, split_date, holdout_date)
+    # The exit for signal t is the open at t+1+h. Exclude labels that
+    # cross a boundary even when a precomputed series was provided.
+    lag = rebalance_days + 1
+    train = dates[:max(0, is_end_idx - lag)]
+    oos = dates[is_end_idx:max(is_end_idx, holdout_idx - lag)]
+    hold = dates[holdout_idx:max(holdout_idx, len(dates) - lag)]
+    valid_ic = ic_series.reindex(train.append(oos).append(hold)).replace([np.inf, -np.inf], np.nan).dropna()
+    ic_stats = _summarize_ic(valid_ic, split_date, holdout_date)
 
     post_is_stats, post_is_rets = _simulate_slice_portfolio(
         score_df,
         panel,
         is_end_idx,
-        len(dates),
+        holdout_idx,
         rebalance_days,
         top_k,
         holdout_date_str=holdout_str,
@@ -588,7 +604,8 @@ def _evaluate_score_three_vaults(
         policy=policy,
         regime_series=regime_series,
     )
-    perm_res = run_permutation_test(score_df, panel["net_fwd"], split_date, n_perms=n_perms)
+    perm_res = run_permutation_test(score_df.reindex(oos), panel["net_fwd"].reindex(oos),
+                                    split_date, n_perms=n_perms)
     dsr_res = compute_deflated_sharpe(post_is_rets, rebalance_days=rebalance_days, n_trials=n_trials)
 
     gate = evaluate_validation_gate(
@@ -604,10 +621,21 @@ def _evaluate_score_three_vaults(
         n_trials=dsr_res["n_trials"],
     )
 
+    def window(signals, end):
+        return {"start": str(signals[0].date()) if len(signals) else None,
+                "last_signal": str(signals[-1].date()) if len(signals) else None,
+                "last_exit": str(dates[end - 1].date()) if len(signals) else None,
+                "ic_days": int(valid_ic.index.isin(signals).sum())}
+
     combined = sanitize_json(
         {
             **ic_stats,
             **post_is_stats,
+            "validation_windows": {"train": window(train, is_end_idx), "oos": window(oos, holdout_idx),
+                                   "holdout": window(hold, len(dates)), "gap": lag,
+                                   "permutation_days": perm_res["n_dates"]},
+            "holdout_periods": holdout_stats["oos_periods"],
+            "holdout_curve": holdout_stats["curve"],
             "holdout_ann_return_pct": holdout_stats["oos_ann_return_pct"],
             "holdout_excess_ann_return_pct": holdout_stats["oos_excess_ann_return_pct"],
             "holdout_sharpe": holdout_stats["oos_sharpe"],
@@ -825,6 +853,21 @@ def _cap_positive(weights: np.ndarray) -> np.ndarray:
     return result
 
 
+def factor_evidence(values):
+    """Two consecutive blocks of matured, finite IC observations, oldest first."""
+    finite = np.asarray(values, dtype=float)
+    finite = finite[np.isfinite(finite)][-40:]
+    if len(finite) < 40:
+        return {"status": "insufficient", "n": len(finite)}
+    blocks = np.split(finite, 2)
+    means = [float(v.mean()) for v in blocks]
+    wins = [int((v > 0).sum()) for v in blocks]
+    weak = all(m < -.025 and w <= 8 for m, w in zip(means, wins))
+    stable = all(m >= .01 and w >= 11 for m, w in zip(means, wins))
+    return {"n": 40, "means": [round(m, 4) for m in means], "wins": wins,
+            "status": "weak" if weak else "stable" if stable else "mixed"}
+
+
 def _compute_causal_icir_weights_arr(
     ic_window: np.ndarray,
     use_factor_momentum: bool = True,
@@ -835,6 +878,7 @@ def _compute_causal_icir_weights_arr(
     if ic_window.shape[0] <= 2:
         return np.full(n_factors, 1.0 / max(1, n_factors), dtype="float64")
 
+    eligible = np.ones(n_factors, dtype=bool)
     raw = np.zeros(n_factors, dtype="float64")
     for j in range(n_factors):
         col = ic_window[:, j]
@@ -856,12 +900,17 @@ def _compute_causal_icir_weights_arr(
                 raw[j] = 0.65 * base_icir + 0.35 * mom_icir
         else:
             raw[j] = base_icir
+        if adaptive and use_factor_momentum and factor_evidence(vals)["status"] == "weak":
+            raw[j] = 0.
+            eligible[j] = False
 
     total = float(np.sum(raw))
     if total > 1e-8:
         weights = raw / total
         return _cap_positive(weights) if adaptive and use_factor_momentum else weights
-    return np.full(n_factors, 1.0 / max(1, n_factors), dtype="float64")
+    if eligible.any():
+        return eligible.astype(float) / eligible.sum()
+    return np.zeros(n_factors, dtype="float64")
 
 
 def _combine_norm_mats_row(
@@ -875,9 +924,9 @@ def _combine_norm_mats_row(
     for j, arr in enumerate(norm_arrs):
         row = arr[row_idx]
         ok = np.isfinite(row)
-        any_ok |= ok
         w = float(weights_vec[j])
         if w > 0.0:
+            any_ok |= ok
             acc[ok] += row[ok] * w
     acc[~any_ok] = np.nan
     return acc
@@ -949,6 +998,7 @@ def _build_prism_moe_scores(
 
     def _fit_expert_table(ic_hist: np.ndarray, reg_hist: np.ndarray) -> tuple[np.ndarray, dict[str, np.ndarray], dict[str, int]]:
         w_global = _compute_causal_icir_weights_arr(ic_hist, use_factor_momentum=use_factor_momentum)
+        veto = np.array([factor_evidence(c)["status"] == "weak" for c in ic_hist.T]) if use_factor_momentum else None
         experts: dict[str, np.ndarray] = {}
         counts: dict[str, int] = {}
         for r in regimes:
@@ -959,6 +1009,8 @@ def _build_prism_moe_scores(
                 w_reg = _compute_causal_icir_weights_arr(ic_hist[mask], use_factor_momentum=use_factor_momentum)
                 alpha = min(0.75, n_r / 40.0)
                 w_blend = alpha * w_reg + (1.0 - alpha) * w_global
+                if veto is not None:
+                    w_blend[veto] = 0.
                 s = float(np.sum(w_blend))
                 blended = (w_blend / s) if s > 1e-8 else w_global
                 experts[r] = _cap_positive(blended) if use_factor_momentum else blended
@@ -1146,6 +1198,7 @@ def run_multi_factor_screener(
     factor_summaries: list[dict[str, Any]] = []
     title_by_name: dict[str, str] = {}
 
+    rejected_factors = []
     for f in active_factors:
         try:
             f_metrics, mat = evaluate_factor_with_matrix(
@@ -1155,12 +1208,13 @@ def run_multi_factor_screener(
                 rebalance_days=rebalance_days,
                 top_k=min(5, top_k),
                 panel=panel,
-                verify_lookahead=False,
+                verify_lookahead=True,
                 n_trials=total_trials,
                 n_perms=80,
             )
             update_factor_metrics(int(f["id"]), f_metrics)
-        except Exception:
+        except Exception as exc:
+            rejected_factors.append({"name": f["name"], "reason": str(exc)[:180]})
             continue
 
         fname = f["name"]
@@ -1184,6 +1238,7 @@ def run_multi_factor_screener(
         factor_summaries.append(
             {
                 "id": f["id"],
+                "code_hash": hashlib.sha256(f["code"].encode()).hexdigest(),
                 "name": fname,
                 "title": f["title"],
                 "category": f["category"],
@@ -1231,7 +1286,7 @@ def run_multi_factor_screener(
         )
 
     weight_method = ("lgbm-importance" if model_type == "lgbm" else
-                     "adaptive-icir-v2" if use_factor_momentum else "icir-no-momentum")
+                     "adaptive-icir-v3" if use_factor_momentum else "icir-no-momentum")
     cutoff = max(0, len(panel["dates"]) - 1 - rebalance_days)
     mature_ic = np.column_stack([ic_by_factor[k].reindex(panel["dates"]).values[:cutoff] for k in norm_mats])
     legacy_pct = _display_weight_pct(_compute_causal_icir_weights_arr(mature_ic, adaptive=False))
@@ -1241,6 +1296,7 @@ def run_multi_factor_screener(
         recent = col[np.isfinite(col)][-40:]
         fs["recent_ic"] = round(float(recent.mean()), 4) if len(recent) else None
         fs["recent_n"] = len(recent)
+        fs["evidence"] = factor_evidence(col)
         if model_type == "icir" and use_factor_momentum:
             fs["legacy_weight_pct"] = legacy_pct[j]
         fs["weight_pct"] = display_pct[j]
@@ -1329,6 +1385,7 @@ def run_multi_factor_screener(
             "regime_moe": regime_moe,
             "weight_method": weight_method,
             "active_factors": factor_summaries,
+            "rejected_factors": rejected_factors,
             "top_picks": top_picks,
             "all_ranks": all_ranks,
             "backtest": composite_eval,

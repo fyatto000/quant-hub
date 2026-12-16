@@ -8,6 +8,7 @@ from typing import Any
 
 import pandas as pd
 
+from .prediction_quality import quality_report
 from .trading_calendar import future_sessions
 from .config import DATA_DIR, DB_PATH
 from .market_data import KNOWN_SYMBOL_NAMES, fetch_daily_ohlcv, parse_symbol, resolve_chinese_name
@@ -604,6 +605,7 @@ def get_review_summary(
             "pending": pending_count,
         },
         "horizon_stats": horizon_stats,
+        "quality": quality_report(all_settled, datetime.now(CST)),
     }
 
     return {

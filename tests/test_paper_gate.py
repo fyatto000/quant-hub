@@ -74,6 +74,20 @@ class PaperGateTests(unittest.TestCase):
         self.assertEqual(res["buy_plan"], [])
         self.assertFalse(any(o["side"] == "buy" for o in res["executed_orders"]))
 
+    def test_frozen_strategy_pause_blocks_entries_but_not_stop(self):
+        self.screen["active_factors"] = [{"name":"a", "code_hash":"x"}]
+        self.hold(8., OTHER)
+        with patch("backend.strategy_lab.entry_monitor", return_value={"paused":True,"status":"alert"}) as monitor:
+            result = self.rebalance()
+        self.assert_locked(result)
+        self.assertIn("前瞻持续落后", "".join(result["execution_gate"]["reasons"]))
+        self.assertEqual([o["side"] for o in result["executed_orders"]], ["sell"])
+        self.assertEqual(monitor.call_args.args[:3], ("ashare_core",5,"prism_moe"))
+
+    def test_failed_factor_cannot_silently_change_buy_model(self):
+        self.screen["rejected_factors"] = [{"name":"failed","reason":"invalid"}]
+        self.assert_locked(self.rebalance())
+
     def test_cost_limit_blocks_only_auto_entries_and_keeps_exits(self):
         paper.update_account_risk(1, {"max_roundtrip_bps": 10})
         with self.assertRaises(ValueError):

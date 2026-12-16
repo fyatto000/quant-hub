@@ -17,7 +17,7 @@ from .trading_calendar import future_sessions
 
 CST = timezone(timedelta(hours=8))
 
-_CALIBRATOR_META_KEY = "kronos_calibrator_v2"
+_CALIBRATOR_META_KEY = "kronos_calibrator_v3"
 
 
 def _connect() -> sqlite3.Connection:
@@ -174,9 +174,17 @@ def _fit_horizon(rows: list[dict], minimum: int) -> dict:
     pred = predict(tx, weights)
     prob_x = np.column_stack([np.ones(len(tx)), raw_prob - .5, pred / 5])
     pred_prob = np.clip(prob_x @ prob_weights, .08, .92)
-    def direction_hits(r, p, threshold, probability):
-        return np.where((r >= threshold) & (p >= probability), actual > 0,
-                        np.where((r <= -threshold) & (p <= 1-probability+1e-12), actual < 0, abs(actual) <= 1))
+    def calls(r, p, threshold, probability):
+        return np.where((r >= threshold) & (p >= probability), 1,
+                        np.where((r <= -threshold) & (p <= 1-probability+1e-12), -1, 0))
+
+    raw_calls = calls(raw, raw_prob, 0., .55)
+    cal_calls = calls(pred, pred_prob, .45, .54)
+
+    def directional(mask, signals):
+        active = signals[mask] != 0
+        return int(active.sum()), int((signals[mask] * actual[mask] > 0).sum())
+
     dates = sorted({r["base_date"] for r in test})
     cut = dates[len(dates)//2]
     earlier = np.array([r["base_date"] < cut for r in test])
@@ -186,12 +194,20 @@ def _fit_horizon(rows: list[dict], minimum: int) -> dict:
         after = float(np.mean(abs(pred[mask]-actual[mask])))
         raw_brier = np.mean((raw_prob[mask] - (actual[mask] > 0)) ** 2)
         cal_brier = np.mean((pred_prob[mask] - (actual[mask] > 0)) ** 2)
+        rn, rh = directional(mask, raw_calls)
+        cn, ch = directional(mask, cal_calls)
+        # Abstaining on hard days cannot, by itself, qualify the calibrator.
+        direction_ok = cn >= max(1, rn) and ch * rn >= rh * cn
         windows.append(dict(samples=int(mask.sum()), raw_mae=before, cal_mae=after,
+                            raw_calls=rn, raw_hits=rh, cal_calls=cn, cal_hits=ch, direction_ok=direction_ok,
                             raw_brier=float(raw_brier), cal_brier=float(cal_brier),
-                            passed=bool(after < before and cal_brier <= raw_brier)))
-    raw_acc = float(direction_hits(raw, raw_prob, 0., .55).mean()*100)
-    cal_acc = float(direction_hits(pred, pred_prob, .45, .54).mean()*100)
-    active = all(w["passed"] for w in windows) and cal_acc >= raw_acc
+                            passed=bool(after < before and cal_brier <= raw_brier and direction_ok)))
+    def accuracy(which):
+        calls_n = sum(w[which + "_calls"] for w in windows)
+        return 100 * sum(w[which + "_hits"] for w in windows) / calls_n if calls_n else None
+
+    raw_acc, cal_acc = accuracy("raw"), accuracy("cal")
+    active = all(w["passed"] for w in windows) and (raw_acc is None or cal_acc >= raw_acc)
     result.update(active=active, status="active" if active else "observing", reg_lambda=lam,
                   test_start=dates[0], test_end=dates[-1], windows=windows,
                   weights_ret=weights.tolist(), weights_prob=prob_weights.tolist(),
@@ -221,16 +237,15 @@ def fit_kronos_calibrator(min_samples: int = 20) -> dict[str, Any]:
         revision = _settled_revision(conn)
         rows = [dict(r) for r in conn.execute(
             """SELECT * FROM predictions WHERE status='settled' AND source_engine='Kronos-GPU'
-               ORDER BY base_date, id""")]
+               ORDER BY base_date, created_at, id""")]
+    from .prediction_quality import timely
     grouped = {}
+    seen = set()
     for row in rows:
         try:
-            created = datetime.fromisoformat(row["created_at"]).astimezone(CST)
-            settled = datetime.fromisoformat(row["settled_at"]).astimezone(CST)
-            base, actual = row["base_date"], row["actual_date"]
             horizon = int(row["horizon_days"])
-            if not (1 <= horizon <= 20 and base == created.date().isoformat() < row["target_date"]
-                    <= actual <= settled.date().isoformat() and created < settled <= now):
+            key = (row["symbol"], row["base_date"], horizon)
+            if key in seen or not 1 <= horizon <= 20 or not timely(row, now):
                 continue
             if not (0 <= row["up_probability"] <= 1 and math.isfinite(row["expected_return_pct"])
                     and math.isfinite(row["actual_return_pct"])):
@@ -238,14 +253,15 @@ def fit_kronos_calibrator(min_samples: int = 20) -> dict[str, Any]:
             parse_symbol(row["symbol"])
         except (ValueError, TypeError, AttributeError):
             continue
-        row["known_day"] = settled.date().isoformat()
+        seen.add(key)
+        row["known_day"] = datetime.fromisoformat(row["settled_at"]).astimezone(CST).date().isoformat()
         grouped.setdefault(str(horizon), []).append(row)
     stats = {h: _fit_horizon(group, min_samples) for h, group in grouped.items()}
     samples = sum(v["samples"] for v in stats.values())
     days = len({r["base_date"] for g in grouped.values() for r in g})
     active = [h for h, v in stats.items() if v["active"]]
     tested = [v for v in stats.values() if v.get("windows")]
-    state = dict(version="v2", revision=revision, updated_at=now.isoformat(timespec="seconds"),
+    state = dict(version="v3", revision=revision, updated_at=now.isoformat(timespec="seconds"),
                  samples=samples, excluded=len(rows)-samples, dates=days, min_samples=min_samples,
                  horizon_stats=stats, active=bool(active), active_horizons=active,
                  sentiment_missing=sum(v["sentiment_missing"] for v in stats.values()),
@@ -257,10 +273,15 @@ def fit_kronos_calibrator(min_samples: int = 20) -> dict[str, Any]:
         n = sum(v["oos_samples"] for v in tested)
         def mean(key):
             return sum(v[key]*v["oos_samples"] for v in tested)/n
+        def direction_accuracy(which):
+            windows = [w for v in tested for w in v["windows"]]
+            count = sum(w[which + "_calls"] for w in windows)
+            return round(100 * sum(w[which + "_hits"] for w in windows)/count, 1) if count else None
+
         before, after = mean("raw_mae"), mean("cal_mae")
         state.update(oos_samples=n, oos_mae_before=round(before, 3), oos_mae_after=round(after, 3),
-                     oos_dir_acc_before=round(mean("oos_dir_acc_before"), 1),
-                     oos_dir_acc_after=round(mean("oos_dir_acc_after"), 1),
+                     oos_dir_acc_before=direction_accuracy("raw"),
+                     oos_dir_acc_after=direction_accuracy("cal"),
                      mean_bias_pct=round(mean("mean_bias_pct"), 3),
                      mae_reduction_pct=round(100*(before-after)/max(before, .000001), 1),
                      note=("通过的预测周期（交易日） " + "、".join(active)) if active
@@ -273,7 +294,7 @@ def get_kronos_calibrator() -> dict[str, Any]:
     cached = _read_meta(_CALIBRATOR_META_KEY)
     if cached:
         with _connect() as conn:
-            if cached.get("revision") == _settled_revision(conn):
+            if cached.get("version") == "v3" and cached.get("revision") == _settled_revision(conn):
                 return _calibration_view(cached)
     return fit_kronos_calibrator()
 
@@ -337,7 +358,7 @@ def calibrate_kronos_prediction(
         cal_dir = "bearish"
 
     return {
-        "active": True,
+        "active": True, "revision": state["revision"], "version": state["version"],
         "samples": int(model.get("samples") or 0),
         "raw_expected_return_pct": round(float(raw_expected_return_pct), 2),
         "sentiment_missing": sentiment_score is None,
@@ -766,7 +787,7 @@ def audit_active_factors_rolling_ic(
     loaded: tuple | None = None,
 ) -> dict[str, Any]:
     """Audit active factors on recent 40-day rolling RankIC using local Parquet/CSV cache (zero network stall)."""
-    from .backtest_engine import _build_panel, _compute_factor_matrix
+    from .backtest_engine import _build_panel, _compute_factor_matrix, factor_evidence
     from .factor_engine import SEED_FACTORS, get_active_factors, hibernate_factor
     from .quant_universe import _load_meta, _read_cached_frame, get_pool_symbols, read_parquet_frames
 
@@ -825,7 +846,8 @@ def audit_active_factors_rolling_ic(
                 health = "decaying"
 
             did_hibernate = False
-            if auto_hibernate and health == "decaying" and not is_seed and len(ics) == 40:
+            evidence = factor_evidence(ics[::-1])
+            if auto_hibernate and health == "decaying" and not is_seed and evidence["status"] == "weak":
                 did_hibernate = hibernate_factor(int(f["id"]), f"{pool_id} 近40个有效截面 IC {recent_ic}")
                 if did_hibernate:
                     hibernated.append({"id": int(f["id"]), "name": f["name"], "title": f["title"], "recent_40d_ic": recent_ic})
@@ -838,7 +860,7 @@ def audit_active_factors_rolling_ic(
                     "is_seed": is_seed,
                     "recent_40d_ic": recent_ic,
                     "recent_pos_rate_pct": recent_pos_rate,
-                    "samples": len(ics),
+                    "samples": len(ics), "evidence": evidence,
                     "health": health,
                     "hibernated": did_hibernate,
                 }

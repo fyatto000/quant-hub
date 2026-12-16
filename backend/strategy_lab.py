@@ -24,6 +24,7 @@ from .validation_gate import compute_fast_rank_ic
 
 MODELS = {"seed": "种子 ICIR", "icir": "活跃 ICIR", "prism_moe": "PRISM", "lgbm": "LightGBM"}
 LAB_PATH = DB_PATH.with_name("strategy_lab.db")
+PROTOCOL = "paired-v3"
 TOP = 5
 PER_FOLD = 4
 FOLDS = 5
@@ -75,7 +76,7 @@ def _scores(panel, horizon, start):
         current, ics, panel, start, horizon, use_cached_sentiment=False)
     scores["lgbm"], weights["lgbm"] = bt._build_lgbm_walk_forward_scores(current, panel, start, horizon)
     versions = {"seed": list(seeds), "active": list(current), "weights": weights,
-                "factor_ids": [f["id"] for f in active], "protocol": "paired-v2"}
+                "factor_ids": [f["id"] for f in active], "protocol": PROTOCOL}
     return scores, versions, coverage, control
 
 
@@ -188,7 +189,18 @@ def _health(gaps):
     status = "insufficient" if len(window) < 6 else "normal"
     if weak(window):
         status = "alert" if weak(gaps[-7:-1]) else "watch"
-    return {**_spread(window), "status": status}
+    # Recompute the state from frozen returns. Re-reading the same cohort
+    # cannot advance either the quarantine or its recovery clock.
+    paused_at = None
+    for end in range(7, len(gaps) + 1):
+        if paused_at is not None:
+            recent = gaps[end-3:end]
+            if end - paused_at >= 3 and sum(x > 1e-9 for x in recent) >= 2 and sum(recent) > 0:
+                paused_at = None
+        elif weak(gaps[end-6:end]) and weak(gaps[end-7:end-1]):
+            paused_at = end
+    return {**_spread(window), "status": status, "paused": paused_at is not None,
+            "since_pause": len(gaps) - paused_at if paused_at is not None else None}
 
 
 def _diagnostics(rows):
@@ -209,7 +221,7 @@ def _diagnostics(rows):
         result = json.loads(row["outcome"])
         for model in gaps:
             gaps[model].append(100 * (result[model] - result["seed"]))
-        if key[0] == "paired-v2" and "control" in result:
+        if key[0] in ("paired-v2", PROTOCOL) and "control" in result:
             if key[1] != key[2]:
                 factors.append(100 * (result["control"] - result["seed"]))
             weighting.append(100 * (result["icir"] - result["control"]))
@@ -230,7 +242,7 @@ def _history(conn, pool, horizon):
         if row["outcome"]:
             versions = json.loads(row["snapshot"])["versions"]
             changed += set(versions["seed"]) != set(versions["active"])
-    return {**_diagnostics(rows),
+    return {**_diagnostics(rows), "horizon": horizon, "pool": pool,
             "last_control": json.loads(last["snapshot"]).get("control", []) if last else [],
             "settled": len(settled), "pending": len(pending), "changed": changed,
             "signal": last["signal"] if last else None, "due": pending[0]["exit_day"] if pending else None,
@@ -238,6 +250,21 @@ def _history(conn, pool, horizon):
             "factor_gap": round(values["icir"] - values["seed"], 3) if settled else None,
             "last_baskets": json.loads(last["snapshot"])["baskets"] if last else {},
             "last_version": json.loads(last["snapshot"])["versions"] if last else {}}
+
+
+def entry_monitor(pool, horizon, model, factors):
+    """Only apply a forward pause to the exact strategy family that earned it."""
+    if not LAB_PATH.exists():
+        return {"paused": False, "status": "insufficient"}
+    with closing(sqlite3.connect(LAB_PATH.as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
+        conn.row_factory = sqlite3.Row
+        history = _history(conn, pool, horizon)
+    version = history["last_version"]
+    seeds = {hashlib.sha256(f["code"].encode()).hexdigest() for f in SEED_FACTORS}
+    if (history["protocol"] != PROTOCOL or set(version["seed"]) != seeds or
+            set(version["active"]) != {f["code_hash"] for f in factors}):
+        return {"paused": False, "status": "unmatched"}
+    return {**history["health"][model], "signal": history["signal"], "protocol": PROTOCOL}
 
 
 def get_history(pool, horizon):
@@ -330,7 +357,9 @@ def scheduled_comparison():
     for horizon in (5, 10):
         result = run_comparison(horizon=horizon, track=True, _loaded=loaded)
         history = result["history"]
-        alerts = [MODELS[m] for m, item in history.get("health", {}).items() if item["status"] == "alert"]
+        alerts = [MODELS[m] for m, item in history.get("health", {}).items()
+                  if item["status"] == "alert" or (history.get("protocol") == PROTOCOL
+                                                  and horizon == 5 and item.get("paused"))]
         warning = " · 持续落后 " + "、".join(alerts) if alerts else ""
         actions.append(f"{horizon} 日 {history['action']}{warning}")
     return {"date": now.date().isoformat(), "action": "，".join(actions)}

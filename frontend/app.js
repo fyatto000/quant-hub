@@ -1469,6 +1469,8 @@ async function lockCurrentKronosForecast() {
       expected_return_pct: f.expected_return_pct,
       up_probability: f.up_probability,
       source_engine: "Kronos-GPU",
+      global_context: {schema:"kronos-lock-v1", model:f.model, samples:f.sample_count,
+        p10:f.p10_return_pct, p90:f.p90_return_pct, calibration:f.calibration},
     });
     if (cancelled) {
       lockBtn.disabled = false;
@@ -2631,6 +2633,44 @@ function renderReviewAnalytics(data) {
   }
 }
 
+function qualityHtml(groups) {
+  const percent = n => n == null ? "—" : Number(n).toFixed(1) + "%";
+  const number = (n,k) => n == null ? "—" : Number(n).toFixed(k);
+  const row = (label,v) => `<tr><td>${label}</td><td>${Number(v.samples)} / ${Number(v.days)}</td>
+    <td>${percent(v.direction_pct)} · ${Number(v.hits)}/${Number(v.calls)}</td><td>${percent(v.coverage_pct)}</td>
+    <td>${number(v.mae,3)} (${Number(v.mae_n)})</td><td>${number(v.brier,4)} (${Number(v.brier_n)})</td></tr>`;
+  return `<div class="budget-head"><strong>预测质量 · 收盘后锁定</strong><span>按来源、周期与预测日核对</span></div>
+    ${groups.length ? groups.map(g => `<div class="quality-line"><b>${escapeHtml(g.engine)} · ${Number(g.horizon)} 日</b>
+      <span>${g.raw.days < 20 ? "预测日不足 20 天 · 仅供观察" : "已结算"} · 排除 ${Number(g.excluded)} 条</span>
+      <span>P10–P90 区间覆盖 ${percent(g.interval_pct)}（${Number(g.interval_n)} 条）</span></div>
+      <div class="lab-grid"><table><thead><tr><th>口径</th><th>条数 / 预测日</th><th>方向命中</th><th>方向覆盖</th><th>MAE 百分点 (条)</th><th>Brier (条)</th></tr></thead>
+      <tbody>${row("原始", g.raw)}${g.adjusted.samples ? row("配对原始",g.paired_raw)+row("配对校准",g.adjusted) : ""}</tbody></table></div>`).join("") : "暂无已结算预测"}
+    <div class="muted">仅计基准日 15:10 后锁定并按目标日结算的记录。方向命中只看明确看涨或看跌的预测，方向覆盖是这类预测占比。MAE 衡量涨跌幅误差，Brier 衡量上涨概率误差，两者越低越好。配对行仅比较锁定时已保存校准结果的同一批记录。</div>`;
+}
+
+function validationHtml(data) {
+  const w = data.backtest?.validation_windows;
+  if (!w) return "";
+  const bands = [["train","训练"],["oos","样本外"],["holdout","最终留出"]].map(([key,label])=>{
+    const b = w[key];
+    return `<div>${label} · ${Number(b.ic_days)} 个有效 IC<b>${escapeHtml(b.start || "—")} 至 ${escapeHtml(b.last_exit || "—")}</b>最后信号 ${escapeHtml(b.last_signal || "—")}</div>`;
+  }).join("");
+  const states = {weak:"持续偏弱",stable:"近期稳定",mixed:"分化",insufficient:"样本不足"};
+  const rows = (data.active_factors || []).map(f => {
+    const e = f.evidence || {};
+    const block = i => e.means ? Number(e.means[i]).toFixed(4)+" · "+Number(e.wins[i])+"/20" : "—";
+    return `<tr><td>${escapeHtml(f.title || f.name)}</td><td>${escapeHtml(f.gate_grade || "—")}</td>
+      <td>${block(0)}</td><td>${block(1)}</td><td>${escapeHtml(states[e.status] || "待核验")}</td><td>${Number(f.weight_pct)}%</td></tr>`;
+  }).join("");
+  const problems = [...(data.backtest.validation_gate?.reasons || []), ...(data.rejected_factors || []).map(f=>f.name+" · "+f.reason)];
+  return `<section class="validation-evidence"><div class="budget-stats">${bands}</div>
+    <div>分界前剔除 ${Number(w.gap)} 个跨期信号 · 排列检验 ${Number(w.permutation_days)} 日 · 样本外与留出期分别起算，曲线在分界处接续展示。</div>
+    ${problems.length ? `<div class="budget-warnings">${problems.map(escapeHtml).join("<br>")}</div>` : ""}
+    <details><summary>因子有效性 · 最近两段各 20 个已到期截面</summary>
+    <div class="lab-grid"><table><thead><tr><th>因子</th><th>评级</th><th>前段 IC · 正值数</th><th>后段 IC · 正值数</th><th>近期表现</th><th>${data.model_type === "lgbm" ? "重要性" : "权重"}</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>近期表现取自处理后的因子，单因子评级使用完整历史验证。近期稳定不代表通过组合验证。</details></section>`;
+}
+
 async function loadReviewDashboard() {
   try {
     const engine = $("review-engine-filter")?.value || "all";
@@ -2639,6 +2679,7 @@ async function loadReviewDashboard() {
     const res = await fetch(`/api/predictions/review?limit=${limit}&status=${encodeURIComponent(status)}&engine=${encodeURIComponent(engine)}`);
     const data = await res.json();
     state.reviewData = data;
+    $("review-quality").innerHTML = qualityHtml(data.analytics?.quality || []);
 
     const pStats = data.analytics?.period_stats || {};
     const dStat = pStats.latest_day || {};
@@ -2833,7 +2874,15 @@ function ensureQuantChart() {
 
 function renderQuantEquityChart(backtest) {
   const chart = ensureQuantChart();
-  const curve = backtest?.curve || { dates: [], strategy_nav: [], benchmark_nav: [] };
+  const curve = {...(backtest?.curve || {})};
+  const held = backtest?.holdout_curve;
+  if (curve.dates?.length && held?.dates?.length) {
+    curve.dates = curve.dates.concat(held.dates);
+    for (const key of ["strategy_nav", "benchmark_nav"]) {
+      const base = curve[key].at(-1);
+      curve[key] = curve[key].concat(held[key].map(x=>Number((base*x).toFixed(4))));
+    }
+  }
   if (!curve.dates?.length) return;
   const holdMarker = curve.holdout_date ? curve.dates.find((d) => d >= curve.holdout_date) || null : null;
 
@@ -2936,7 +2985,7 @@ function labDiagnostics(h) {
     ? `均差 ${labNumber(v.mean_pp)} 点 · 胜 ${Number(v.wins)}/${Number(v.n)} · 最低 ${labNumber(v.worst_pp)} 点`
     : "等待结算";
   const monitors = Object.entries(h.health).map(([key,v]) =>
-    `<div>${escapeHtml(labNames[key] || key)}<b class="monitor-${v.status === "alert" ? "alert" : v.status === "watch" ? "watch" : "idle"}">${escapeHtml(labels[v.status] || "未知")}</b>${spread(v)}</div>`).join("");
+    `<div>${escapeHtml(labNames[key] || key)}<b class="monitor-${v.status === "alert" ? "alert" : v.status === "watch" ? "watch" : "idle"}">${v.paused && h.protocol === "paired-v3" && h.horizon === 5 ? "持续落后 · 同版暂停买入" : escapeHtml(labels[v.status] || "未知")}</b>${spread(v)}</div>`).join("");
   const effects = [["factors","更换因子 · 固定旧权重算法"],["weighting","动态调权 · 固定活跃因子"]].map(([key,label]) => {
     const v = h.evaluation[key];
     return `<div>${label}<b>${Number(v.n)} 期${v.sufficient ? "" : " · 样本不足"}</b>${spread(v)}</div>`;
@@ -2946,7 +2995,7 @@ function labDiagnostics(h) {
     <div class="budget-stats">${monitors}</div>
     <strong>进化效果</strong> · 仅统计新版配对${h.protocol === "paired-v1" ? "，旧记录没有独立调权对照" : ""}
     <div class="budget-stats">${effects}</div>
-    <div class="muted">近 6 期胜出不超过 2 期且平均落后至少 0.50 个百分点，进入观察。连续两个窗口触发预警。仅供研究，不会切换模型或发出委托。</div>
+    <div class="muted">近 6 期胜出不超过 2 期且平均落后至少 0.50 个百分点，进入观察。连续两个窗口触发预警。新版 5 日对照会暂停同池同版模拟自动买入和排名轮动。暂停后至少再结算 3 期，最近 3 期胜出至少 2 期且均差为正才解除。独立止损止盈保留。</div>
   </section>`;
 }
 
@@ -3062,11 +3111,11 @@ async function runQuantScreen() {
     if (gateEl) {
       const g = bt.validation_gate;
       if (g) {
-        const reasonTxt = (g.reasons || []).length ? ` · 提示：${escapeHtml(g.reasons[0])}` : "";
+        const reasonTxt = !bt.validation_windows && (g.reasons || []).length ? ` · 提示：${escapeHtml(g.reasons[0])}` : "";
         const moe = data.regime_moe;
         const parity = bt.policy_parity;
         const fusionBits = [];
-        if (data.weight_method === "adaptive-icir-v2" && data.active_factors?.length) {
+        if (["adaptive-icir-v2","adaptive-icir-v3"].includes(data.weight_method) && data.active_factors?.length) {
           const weights = [...data.active_factors].sort((a,b)=>b.weight_pct-a.weight_pct).map(f =>
             `<div>${escapeHtml(f.name)} · ${f.legacy_weight_pct == null ? "" : Number(f.legacy_weight_pct)+"% → "}<b>${Number(f.weight_pct)}%</b> · 近期 IC ${f.recent_ic == null ? "—" : Number(f.recent_ic).toFixed(4)}（${Number(f.recent_n)} 期）</div>`).join("");
           fusionBits.push(`<details><summary>动态因子权重 · ${data.model_type === "icir" ? "旧算法 → 当前" : "当前路由"}</summary>${weights}</details>`);
@@ -3088,7 +3137,7 @@ async function runQuantScreen() {
           ? `<div class="muted" style="margin-top:2px;">${fusionBits.join(" · ")}</div>`
           : "";
         gateEl.innerHTML = `<div><span class="gate-badge grade-${escapeHtml(g.grade)}">质检 ${escapeHtml(g.grade)} 级 · ${g.passed ? "通过防过拟合验证 ✓" : "待加强稳健性"}</span> <span style="margin-left:6px;">Vault1 样本内 IC <b>${bt.is_rank_ic ?? "--"}</b> → Vault2 样本外 IC <b>${bt.oos_rank_ic ?? "--"}</b> → Vault3 留出终审 IC <b>${bt.holdout_rank_ic ?? "--"}</b> (超额 <b>${fmtPct(bt.holdout_excess_ann_return_pct)}</b>)</span>${reasonTxt}</div>
-        <div class="muted">排列检验 p=<b>${bt.perm_p_value ?? "--"}</b> · 缩水夏普 DSR=<b>${bt.dsr_prob !== undefined ? `${(bt.dsr_prob * 100).toFixed(1)}%` : "--"}</b> (已按 ${bt.n_trials ?? 1} 次试错校正)</div>${fusionHtml}`;
+        <div class="muted">排列检验 p=<b>${bt.perm_p_value ?? "--"}</b> · 缩水夏普 DSR=<b>${bt.dsr_prob !== undefined ? `${(bt.dsr_prob * 100).toFixed(1)}%` : "--"}</b> (已按 ${bt.n_trials ?? 1} 次试错校正)</div>${fusionHtml}${validationHtml(data)}`;
       }
     }
 
@@ -3866,7 +3915,7 @@ function renderPaperAudit(rows = []) {
     const factors = Object.entries(row.factor_weights_pct || {}).sort((a,b) => b[1]-a[1])
       .map(([key, value]) => escapeHtml(key) + " " + (value == null ? "—" : Number(value) + "%")).join(" · ");
     const method = row.weight_method === "lgbm-importance" ? "模型特征重要性"
-      : row.weight_method === "adaptive-icir-v2" ? "动态因子权重" : "因子权重";
+      : ["adaptive-icir-v2","adaptive-icir-v3"].includes(row.weight_method) ? "动态因子权重" : "因子权重";
     const label = `#${row.id} · ${row.created_at.slice(0, 19).replace("T", " ")} · ${row.model_type} · ${row.pool_id} · ${row.grade || "未评级"} · ${outcome}`;
     return `<div style="margin-top:8px"><b>${escapeHtml(label)}</b><div class="muted">${escapeHtml(reason)} · ${escapeHtml(row.version)}</div>
       ${row.portfolio_risk ? `<details><summary>查看当时的组合风控</summary>${portfolioRiskHtml(row.portfolio_risk)}</details>` : ""}
@@ -4277,6 +4326,7 @@ function renderPaperAutoPlan(plan) {
     <b>${status}</b> · 组合评级 ${escapeHtml(gate?.grade || "未知")} · ${escapeHtml(gate?.expected_trade_date || "交易日未知")}
     · ${plan.dry_run ? "预览" : "执行"} #${escapeHtml(String(plan.audit_id ?? "—"))}
     <div>${escapeHtml([...(plan.prereq_steps || []), ...reasons].join(" · "))}</div>
+    ${gate?.entry_monitor ? `<div>5 日前瞻监测 · ${escapeHtml(({unmatched:"暂无匹配版本", insufficient:"样本不足", normal:"未触发预警", watch:"观察", alert:"持续落后", unavailable:"读取失败"})[gate.entry_monitor.status] || "未知")}${gate.entry_monitor.paused ? " · 暂停自动买入" : ""} · 窗口已结算 ${Number(gate.entry_monitor.n || 0)} / 6 期</div>` : ""}
     ${validation.length ? `<details><summary>查看组合验证明细</summary>${validation.map(escapeHtml).join("<br>")}</details>` : ""}
   </div>`;
 
@@ -5278,7 +5328,7 @@ function renderEvolutionHub(hub) {
                   ? "badge-rejected"
                   : "";
             const icTxt = it.recent_40d_ic != null ? `${it.recent_40d_ic >= 0 ? "+" : ""}${Number(it.recent_40d_ic).toFixed(3)}` : "--";
-            return `<span class="badge-pill ${cls}" style="font-size:11px;" title="${escapeHtml(it.name)} 近40日正IC占比 ${it.recent_pos_rate_pct ?? "--"}%">${escapeHtml(it.title)} IC ${icTxt} · ${it.samples || 0}/40${it.is_seed ? " · 种子免休眠" : ""}${it.error ? " · " + escapeHtml(it.error) : ""}</span>`;
+            return `<span class="badge-pill ${cls}" style="font-size:11px;" title="${escapeHtml(it.name)} 近40日正IC占比 ${it.recent_pos_rate_pct ?? "--"}%">${escapeHtml(it.title)} IC ${icTxt} · ${it.samples || 0}/40${it.is_seed ? " · 种子免休眠" : ""}${it.evidence?.status === "weak" ? " · 两段持续偏弱" : ""}${it.error ? " · " + escapeHtml(it.error) : ""}</span>`;
           })
           .join("")
       : `<span class="muted">暂无因子近40日审计数据</span>`;

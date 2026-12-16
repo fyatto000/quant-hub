@@ -415,6 +415,11 @@ class KronosService:
                             "resistance_price": h_item["resistance_price"],
                             "confidence": h_item["confidence"],
                             "source_engine": "Kronos-GPU",
+                            "global_context": {
+                                "schema": "kronos-lock-v1", "model": KRONOS_MODEL_ID,
+                                "samples": res["sample_count"], "p10": h_item.get("p10_return_pct"),
+                                "p90": h_item.get("p90_return_pct"), "calibration": h_item.get("calibration"),
+                            },
                             "rationale": h_item["rationale"],
                             "overwrite": overwrite,
                         }

@@ -108,6 +108,17 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(before["weights_ret"], after["weights_ret"])
         self.assertEqual(before["weights_prob"], after["weights_prob"])
 
+    def test_lower_error_from_neutral_only_cannot_enable_calibration(self):
+        rows = self.rows(60)
+        for row in rows:
+            row["actual_return_pct"] = .2
+        fit = hub._fit_horizon(rows, 20)
+        self.assertLess(fit["cal_mae"], fit["raw_mae"])
+        self.assertFalse(fit["active"])
+        for window in fit["windows"]:
+            self.assertEqual(window["cal_calls"], 0)
+            self.assertFalse(window["direction_ok"])
+
     def test_same_day_not_enough_and_equal_error_does_not_pass(self):
         self.assertFalse(hub._fit_horizon(self.rows(1)*100, 20)["active"])
         rows = self.rows(60)

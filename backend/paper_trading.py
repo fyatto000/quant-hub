@@ -1129,6 +1129,22 @@ def run_auto_quant_rebalance(
         sentiment_ok=sentiment_ok, sent_date=sent_date, stale_positions=stale_positions, meta=meta_gate,
     )
     held = {p["canonical_key"] for p in positions}
+    from .strategy_lab import entry_monitor
+    monitored = screener.get("active_factors") or []
+    if screener.get("rejected_factors"):
+        gate["allow_buy"] = False
+        gate["reasons"].append("部分活跃因子检验失败，禁止使用残缺组合自动买入")
+    if monitored and all(isinstance(f, dict) and f.get("code_hash") for f in monitored):
+        try:
+            monitor = entry_monitor(pool_id, 5, model_type, monitored)
+        except (sqlite3.Error, KeyError, TypeError, ValueError, OSError):
+            logger.exception("Unable to read frozen strategy monitor")
+            monitor = {"paused": True, "status": "unavailable"}
+        gate["entry_monitor"] = monitor
+        if monitor["paused"]:
+            gate["allow_buy"] = False
+            gate["reasons"].append("策略监测不可用，暂停自动买入" if monitor["status"] == "unavailable"
+                                   else "同版本 5 日前瞻持续落后，暂停自动买入和排名轮动，继续跟踪")
     symbols = held | ({p["canonical_key"] for p in top_picks} if gate["allow_buy"] else set())
     try:
         groups, risk_flags = portfolio.classifications(symbols)

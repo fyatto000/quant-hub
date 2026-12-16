@@ -249,3 +249,11 @@ input[type=checkbox],input[type=range],input[type=radio] {accent-color:var(--gol
 #paper-performance summary,.lab-monitor summary { cursor:pointer; color:#ebcc91; margin:8px 0; }
 #paper-performance .lab-grid { margin:6px 0; }
 #paper-performance .muted,.lab-monitor .muted { line-height:1.65; }
+
+.validation-evidence { flex:1 0 100%; min-width:0; }
+.validation-evidence summary { cursor:pointer; color:#edcd89; margin-top:10px; }
+.validation-evidence .budget-stats { grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr)); }
+.validation-evidence .budget-warnings { overflow-wrap:anywhere; margin-top:8px; }
+#review-quality { min-width:0; max-width:100%; box-sizing:border-box; line-height:1.6; }
+.quality-line { display:flex; flex-wrap:wrap; gap:6px 18px; border-top:1px solid #f5d69425; padding-top:10px; margin-top:12px; }
+.quality-line b { color:#f5d694; }
