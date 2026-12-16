@@ -737,6 +737,22 @@ def quant_toggle_factor(factor_id: int):
         raise HTTPException(status_code=404 if "not found" in str(exc) else 409, detail=str(exc)) from exc
 
 
+@app.get("/api/quant/shadow")
+def shadow_summary():
+    from .shadow_lab import overview
+    return overview()
+
+
+@app.post("/api/quant/shadow")
+def shadow_record():
+    from .shadow_lab import overview, run_shadow
+    try:
+        result = run_shadow()
+        return {**overview(), **result}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 class EnsembleRequest(BaseModel):
     pool: Literal["ashare_core", "ashare_peer"] = "ashare_peer"
     horizon: Literal[5, 10] = 5

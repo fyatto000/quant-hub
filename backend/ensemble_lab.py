@@ -1,6 +1,7 @@
 """Research-only rolling ensemble. Does not write account, factor or paired strategy state."""
 from collections import Counter
 import hashlib
+from typing import NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -236,6 +237,36 @@ def _evaluate(panel, scores, states, horizon):
             "delta": delta, "trials": trials, "exposure": exposure}
 
 
+class _Fusion(NamedTuple):
+    start: int
+    active: list
+    seeds: dict
+    current: dict
+    ics: dict
+    coverage: dict
+    states: np.ndarray
+    refits: list
+    blend: pd.DataFrame
+    equal: pd.DataFrame
+    weights: np.ndarray
+    similar: int
+
+
+def _fusion(panel, horizon, factors=None):
+    dates = panel["dates"]
+    start = int(.55 * len(dates))
+    warmup = start - 140
+    if warmup - horizon < 150:
+        raise ValueError("共同历史过短，不能完成预热与滚动训练")
+    active, seeds, current, ics, coverage = lab._prepare_factors(panel, factors)
+    code_names = {hashlib.sha256(f["code"].encode()).hexdigest(): f["name"] for f in active}
+    names = [code_names[k] for k in current]
+    states = _states(panel).to_numpy()
+    experts, refits = _rolling_experts(panel, current, ics, names, states, warmup, horizon)
+    blend, equal, weights, similar = _blend(experts, panel, states, warmup, horizon)
+    return _Fusion(start, active, seeds, current, ics, coverage, states, refits, blend, equal, weights, similar)
+
+
 def run_experiment(pool="ashare_peer", horizon=5):
     if pool not in ("ashare_core", "ashare_peer") or horizon not in (5, 10):
         raise ValueError("仅支持核心池、同业扩展池及 5 / 10 日周期")
@@ -245,22 +276,14 @@ def run_experiment(pool="ashare_peer", horizon=5):
         frames = load_history(pool)
         panel = bt._build_panel(frames, {}, horizon)
         dates = panel["dates"]
-        start = int(.55 * len(dates))
-        warmup = start - 140
-        if warmup - horizon < 150:
-            raise ValueError("共同历史过短，不能完成预热与滚动训练")
-        active, seeds, current, ics, coverage = lab._prepare_factors(panel)
-        code_names = {hashlib.sha256(f["code"].encode()).hexdigest(): f["name"] for f in active}
-        names = [code_names[k] for k in current]
-        states = _states(panel).to_numpy()
+        (start, active, seeds, current, ics, coverage, states, refits,
+         blend, equal, weights, similar) = _fusion(panel, horizon)
         scores = {}
         scores["seed"], _ = bt._build_icir_scores(seeds, ics, panel, start, horizon, adaptive=False)
         scores["icir"], _ = bt._build_icir_scores(current, ics, panel, start, horizon)
         scores["prism_moe"], *_ = bt._build_prism_moe_scores(
             current, ics, panel, start, horizon, use_cached_sentiment=False)
         scores["lgbm"], _ = bt._build_lgbm_walk_forward_scores(current, panel, start, horizon, n_jobs=2)
-        experts, refits = _rolling_experts(panel, current, ics, names, states, warmup, horizon)
-        blend, equal, weights, similar = _blend(experts, panel, states, warmup, horizon)
         scores.update(equal=equal, ensemble=blend)
         result = _evaluate(panel, scores, states, horizon)
         return {**result, "pool": pool, "horizon": horizon, "size": len(frames),

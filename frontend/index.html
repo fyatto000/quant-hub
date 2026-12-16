@@ -7,7 +7,7 @@
   <link rel="icon" href="/static/mark.svg?v=stable2" />
   <link rel="stylesheet" href="/static/style.css?v=stable2" />
   <link rel="stylesheet" href="/static/terminal.css?v=stable2" />
-  <link rel="stylesheet" href="/static/liquid.css?v=p8-exposure" />
+  <link rel="stylesheet" href="/static/liquid.css?v=p9-shadow" />
   <script src="/static/motion.js?v=stable2" defer></script>
   <script src="/static/atlas.js?v=stable2" defer></script>
   <script src="/static/vendor/echarts.min.js"></script>
@@ -476,6 +476,23 @@
           四组均用收盘分数前五名，等权、次日开盘进入，每期按完整往返成本 0.30% 估算。涨停过滤后留现金，缺价中止。每段含四期，前四段至少三段跑赢种子组且平均差为正才可入选，只对领先者做留出判定。
           新版另记活跃因子的旧权重组合，只做拆分，不参加评选。换因子效果仅在活跃与种子因子不同时统计，调权效果按相同活跃因子比较。预警和拆分只看最新连续同版本，至少 6 期才显示样本达标。
           历史结果用当前池与因子回放，可能存在选择偏差。前瞻对照按收盘时冻结的名单结算，不发出委托，不模拟全部账户风控、停牌或跌停的成交限制。结算需再次运行记录或启用独立定时项。
+        </details>
+      </section>
+
+      <section class="card strategy-lab" aria-labelledby="shadow-title">
+        <div class="lab-toolbar">
+          <div>
+            <h3 id="shadow-title">影子账户 · 前瞻验证</h3>
+            <div class="muted">虚拟本金 100 万元 · 四组独立记账 · 与模拟盘隔离</div>
+          </div>
+          <button type="button" class="btn btn-amber" id="shadow-run">收盘记账并冻结</button>
+        </div>
+        <div id="shadow-status" class="muted" role="status"></div>
+        <div id="shadow-results"></div>
+        <details class="lab-method">
+          <summary>如何开始与结算</summary>
+          交易日北京时间 15:10 后记录。首次为每组分配 25 万元，锁定股票池和因子版本，次日开盘模拟入场。之后每日再次点击，或在定时任务中启用影子记账。
+          漏跑只补算已冻结的持仓，空档保留现金。涨跌停和费用为估算，持仓可能重叠。检查通过仅供研究，不会自动下单或更换模型。
         </details>
       </section>
 
@@ -1376,7 +1393,8 @@
           <label class="bento-check-pill"><input id="st-backup" type="checkbox" checked /> 6. SQLite 自动热备份</label>
           <label class="bento-check-pill"><input id="st-daily" type="checkbox" /> 7. 收盘研究与进化</label>
           <label class="bento-check-pill"><input id="st-comparison" type="checkbox" /> 8. 策略前瞻对照（同业 60 只 · 5 日和 10 日）</label>
-          <span class="muted">第 7 项包含前 3 项，交易日北京时间 15:10 后运行。冻结自选股预测，在 A 股核心池验证本地因子，不调用付费大模型、不下单。第 8 项独立运行，只记录模拟对照，不下单。</span>
+          <label class="bento-check-pill"><input id="st-shadow" type="checkbox" /> 9. 影子记账与前瞻验证（15:10 后）</label>
+          <span class="muted">第 7 项包含前 3 项，交易日北京时间 15:10 后运行。冻结自选股预测，在 A 股核心池验证本地因子，不调用付费大模型、不下单。第 8 项记录策略对照，第 9 项使用独立影子账本。两项均不下单。</span>
         </div>
         <div class="sched-actions-row">
           <button id="btn-sched-save" class="btn btn-primary btn-xs" type="button">💾 保存定时设置</button>
@@ -1508,7 +1526,7 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=p8-exposure"></script>
+  <script src="/static/app.js?v=p9-shadow"></script>
   <script src="/static/nebula_ui.js?v=stable2"></script>
 </body>
 </html>

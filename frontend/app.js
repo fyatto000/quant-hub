@@ -3029,7 +3029,7 @@ function renderLab(data) {
     <div class="muted">最新行业分组可覆盖 ${Number(c.eligible)}/${Number(data.size)} 只 · ${Number(c.groups)} 组 · 有行业快照 ${Number(c.industry_days)} 日。${data.same_factors ? "当前活跃因子与种子因子相同，暂不能衡量因子进化的增益。" : ""}</div>`;
 }
 
-function exposureCurve(section) {
+function exposureCurve(section, title="留出期累计净收益") {
   const pts = section.ledger;
   if (!pts.length) return "";
   const lines = [["full","原融合","#a5b0c6"],["half","固定半仓","#63cbb6"],["guard","择时与回撤控制","#f3ca78"]];
@@ -3045,9 +3045,9 @@ function exposureCurve(section) {
       points="${points.map((v,i)=>x(i)+","+y(v)).join(" ")}"/>
       ${pts.map((p,i)=>`<circle cx="${x(i+1)}" cy="${y(points[i+1])}" r="2.4" fill="${color}"><title>${escapeHtml(p.end)} · ${label} ${labNumber(points[i+1])}%</title></circle>`).join("")}`;
   }).join("");
-  return `<div class="exposure-chart"><div class="lab-summary"><b>留出期累计净收益</b>
+  return `<div class="exposure-chart"><div class="lab-summary"><b>${escapeHtml(title)}</b>
     ${lines.map(([,label,color])=>`<span style="color:${color}">● ${label}</span>`).join("")}</div>
-    <svg viewBox="0 0 690 174" role="img" aria-label="留出期三种仓位策略的期末累计净收益对比">
+    <svg viewBox="0 0 690 174" role="img" aria-label="${escapeHtml(title)}对比">
       ${grid}${paths}<text x="64" y="166">${escapeHtml(pts[0].signal)}</text>
       <text x="674" y="166" text-anchor="end">${escapeHtml(pts.at(-1).end)}</text>
     </svg></div>`;
@@ -3181,6 +3181,78 @@ async function updateLab(mode="history") {
       controls.forEach(id => $(id).disabled = false);
       labBusy = false;
     }
+  }
+}
+
+function shadowHtml(d) {
+  const esc = escapeHtml;
+  const money = value => Number(value).toLocaleString("zh-CN", {minimumFractionDigits:2,maximumFractionDigits:2});
+  const pct = value => value == null ? "—" : Number(value).toFixed(2)+"%";
+  const name = s => (s.pool === "ashare_core" ? "核心" : "同业") + " · " + Number(s.horizon) + " 日";
+  const verdict = {collecting:"样本不足",observing:"未通过全部检查",passed:"通过研究检查"}[d.status];
+  const stats = [["控仓权益（元）",money(d.equity.guard)],["可用现金（元）",money(d.cash)],
+    ["控仓净收益",pct(d.returns.guard)],["日终最大回撤",pct(d.drawdown)],
+    ["原融合",pct(d.returns.full)],["固定半仓",pct(d.returns.half)],["控仓双倍成本",pct(d.returns.stress)]];
+  const groups = d.sleeves.map(s => `<div>
+    <div class="lab-summary"><strong>${name(s)}</strong><span>${esc(s.status)}</span></div>
+    <b>¥ ${money(s.equity)}</b>
+    <div>资金占比 ${pct(s.weight)} · 目标仓位 ${pct(s.target)}</div>
+    <div>已结算 ${Number(s.settled)} 期 · 成交 ${Number(s.invested)} · 盈利 ${Number(s.positive)}</div>
+    <progress max="12" value="${Math.min(12,Number(s.invested))}" aria-label="${name(s)}样本进度"></progress>
+    <div>上期 ${pct(s.last_return)} · 预计退出 ${esc(s.due || "待定")}</div>
+    ${s.snapshot.day ? `<details class="lab-method"><summary>${esc(s.snapshot.day)} 冻结名单与持仓</summary>
+      ${esc(s.snapshot.regime)} · ${esc(s.reason)}<br>现金 ¥ ${money(s.cash)} · 累计盈亏 ¥ ${money(s.pnl)}
+      ${s.snapshot.picks.map(p=>`<div class="lab-summary"><span>${esc(p.symbol)}</span><span>${s.positions[p.symbol] == null ? "未持有" : "¥ "+money(s.positions[p.symbol])}</span></div>`).join("")}
+      行情摘要 ${esc(s.snapshot.input_hash.slice(0,12))}</details>` : ""}
+    </div>`).join("");
+  const holdings = d.holdings.map(h => `<tr><td>${esc(h.symbol)}</td><td>${Number(h.groups)} 组</td>
+    <td>${money(h.value)}</td><td>${pct(h.weight)}</td></tr>`).join("");
+  const checks = d.checks.map(c => `<div>${c.ok ? "✓" : "○"} ${esc(c.label)}</div>`).join("");
+  const rows = d.recent.map(e => {
+    const details = d.sleeves.flatMap(s => {
+      const r = e.records[s.id];
+      if (!r) return [];
+      const parts = [];
+      if (r.blocked.length) parts.push("未入场 "+r.blocked.join("、"));
+      if (r.stops.includes("guard")) parts.push("触发回撤控制");
+      const delayed = r.deferred.filter(([m])=>m==="guard").map(([,sym])=>sym);
+      if (delayed.length) parts.push("延期 "+delayed.join("、"));
+      if (r.exits.guard) parts.push("退出 "+r.exits.guard.join("、"));
+      if (r.returns) parts.push("结算 "+pct(100*r.returns.guard));
+      return parts.length ? [name(s)+"　"+esc(parts.join(" · "))] : [];
+    });
+    return `<tr><td>${esc(e.day)}${e.catchup?" · 补算":""}</td><td>${money(e.equity.guard)}</td><td>${details.join("<br>") || "日终估值"}</td></tr>`;
+  }).join("");
+  return `<div class="lab-summary"><strong>${verdict}</strong>
+      <span>${d.asof ? "截至 "+esc(d.asof)+" · 已估值 "+Number(d.days)+" 日 · 含补算 "+Number(d.catchup)+" 日" : "尚未开始 · 首次记录仅冻结名单"}</span></div>
+    <div class="budget-stats">${stats.map(([k,v])=>`<div>${k}<b>${v}</b></div>`).join("")}</div>
+    <div class="budget-stats shadow-groups">${groups}</div>
+    ${holdings ? `<details class="lab-method"><summary>合并持仓 · ${d.holdings.length} 只 · 跨组持有 ${d.holdings.filter(h=>h.groups>1).length} 只 · 最大单股占比 ${pct(d.holdings[0].weight)}</summary>
+      <div class="lab-grid"><table><thead><tr><th>股票</th><th>持有组数</th><th>市值（元）</th><th>占组合权益</th></tr></thead><tbody>${holdings}</tbody></table></div></details>` : ""}
+    ${exposureCurve({ledger:d.curve}, "前瞻累计净收益")}
+    <details class="lab-method"><summary>稳定性检查 · 每组至少结算 12 个有成交的周期</summary>${checks}
+      ${d.windows.length === 3 ? "三段净收益　"+d.windows.map(pct).join(" / ") : ""}
+      <div>${esc(d.version)} · ${esc(d.fingerprint?.slice(0,16) || "待冻结")}</div></details>
+    ${rows ? `<details class="lab-method"><summary>最近 20 个交易日 · 控仓记录</summary>
+      <div class="lab-grid"><table><thead><tr><th>日期</th><th>权益（元）</th><th>执行情况</th></tr></thead><tbody>${rows}</tbody></table></div></details>` : ""}`;
+}
+
+async function updateShadow(record=false) {
+  const button = $("shadow-run");
+  if (button.disabled) return;
+  const status = $("shadow-status");
+  button.disabled = true;
+  if (record) status.textContent = "正在核对行情和持仓，首次训练需要一些时间…";
+  try {
+    const res = await fetch("/api/quant/shadow", {method:record ? "POST" : "GET"});
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "无法读取账本");
+    $("shadow-results").innerHTML = shadowHtml(data);
+    status.textContent = data.action || "";
+  } catch (error) {
+    status.textContent = "影子账户未更新 · "+error.message;
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -5726,6 +5798,7 @@ function switchTab(tabId) {
   }
   if (tabId === "quant") {
     updateLab();
+    updateShadow();
     requestAnimationFrame(() => state.quantChart?.resize());
     loadFactorLibrary();
     loadStorageStats();
@@ -6198,6 +6271,7 @@ function initEvents() {
 
   $("btn-quant-sync").addEventListener("click", syncQuantPool);
   $("btn-quant-screen").addEventListener("click", runQuantScreen);
+  $("shadow-run").addEventListener("click", () => updateShadow(true));
   $("lab-review").addEventListener("click", () => updateLab("review"));
   $("lab-ensemble").addEventListener("click", () => updateLab("ensemble"));
   $("lab-track").addEventListener("click", () => updateLab("track"));
@@ -7072,6 +7146,8 @@ function renderSchedulerSummary(sched) {
     el.textContent += ` · 五维结算 ${d.evolved}，新增 ${d.created}，保留 ${d.frozen} · 休眠 ${d.hibernated} · ${status[d.decision] || "已验证"}`;
   }
   if (step?.error) el.textContent += " · " + step.error;
+  const shadow = r.steps?.shadow_forward;
+  if (shadow) el.textContent += " · 影子记账 " + (shadow.error || shadow.summary?.action || "已完成");
   const comparison = r.steps?.strategy_comparison;
   if (comparison) el.textContent += " · 策略对照 " + (comparison.error || comparison.summary?.action || "已完成");
 }
@@ -7091,6 +7167,7 @@ async function loadSystemOverview() {
     if ($("st-settle")) $("st-settle").checked = tasks.settle_review !== false;
     if ($("st-meta")) $("st-meta").checked = tasks.meta_evolve !== false;
     if ($("st-daily")) $("st-daily").checked = Boolean(tasks.daily_evolution);
+    if ($("st-shadow")) $("st-shadow").checked = Boolean(tasks.shadow_forward);
     if ($("st-comparison")) $("st-comparison").checked = Boolean(tasks.strategy_comparison);
     if ($("st-mtm")) $("st-mtm").checked = tasks.paper_mtm !== false;
     if ($("st-monitor")) $("st-monitor").checked = tasks.monitor_scan !== false;
@@ -7153,6 +7230,7 @@ async function saveSchedulerSettings() {
           settle_review: Boolean($("st-settle")?.checked),
           meta_evolve: Boolean($("st-meta")?.checked),
           daily_evolution: Boolean($("st-daily")?.checked),
+          shadow_forward: Boolean($("st-shadow")?.checked),
           strategy_comparison: Boolean($("st-comparison")?.checked),
           paper_mtm: Boolean($("st-mtm")?.checked),
           monitor_scan: Boolean($("st-monitor")?.checked),

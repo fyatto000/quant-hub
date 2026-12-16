@@ -281,3 +281,10 @@ input[type=checkbox],input[type=range],input[type=radio] {accent-color:var(--gol
 .exposure-checks .muted {margin-top:6px;}
 @media(max-width:900px) { .exposure-split {grid-template-columns:minmax(0,1fr);} }
 @media(max-width:540px) { .exposure-chart {overflow-x:auto;} .exposure-chart svg {min-width:480px;} }
+
+.shadow-groups { grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr)); }
+.shadow-groups>div { background:linear-gradient(130deg,#f1cb7810,#17140f40); border-color:#f3cf802b; line-height:1.8; font-size:12px; }
+.shadow-groups .lab-summary { margin-top:0; }
+.shadow-groups b { font-size:17px; margin-bottom:5px; }
+.shadow-groups progress { width:100%; height:5px; accent-color:#eec878; vertical-align:middle; }
+#shadow-status:not(:empty) { margin-top:10px; }

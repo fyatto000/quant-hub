@@ -323,3 +323,31 @@ test("P8 shows matched baselines, a non-passing split and escaped period details
   assert.doesNotMatch(html,/<bad>|<x>|NaN|undefined/);
   assert.equal(run('exposureHtml(undefined)'),"");
 });
+
+test("P9 only records on request and preserves the displayed ledger after a refused update", async () => {
+  const {run,context} = loadPage();
+  const calls = [];
+  const data = {status:"collecting",asof:"2026-12-02",days:1,catchup:0,version:"shadow-v1",
+    equity:{guard:1000},cash:800,returns:{guard:0,full:-1,half:-.5,stress:-2},drawdown:-1,
+    sleeves:[{id:"core",pool:"ashare_core",horizon:5,status:"持仓中",weight:25,target:50,equity:250,
+      settled:0,invested:0,positive:0,cash:50,pnl:0,reason:"<bad>",positions:{A:200},
+      snapshot:{day:"2026-12-01",picks:[{symbol:"A"},{symbol:"<unsafe>"}],input_hash:"abc"}}],
+    checks:[{ok:false,label:"<unsafe>"}],holdings:[{symbol:"A",groups:2,value:200,weight:20}],
+    curve:[{signal:"day",end:"day2",curve:{guard:0,full:-1,half:-.5}}],windows:[],
+    recent:[{day:"day2",equity:{guard:1000},records:{core:{blocked:["<bad>"],stops:[],exits:{},deferred:[]}}}]};
+  context.fetch=async (url,opts)=>{
+    calls.push([url,opts.method]);
+    return opts.method==="GET" ? {ok:true,json:async()=>data} : {ok:false,json:async()=>({detail:"15:10 后"})};
+  };
+  await run("updateShadow()");
+  const html=run('$("shadow-results").innerHTML');
+  assert.match(html,/前瞻累计净收益/);
+  assert.match(html,/跨组持有 1 只/);
+  assert.match(html,/样本不足/);
+  assert.doesNotMatch(html,/<unsafe>|<bad>|undefined|NaN|留出期/);
+  await run("updateShadow(true)");
+  assert.deepEqual(calls,[["/api/quant/shadow","GET"],["/api/quant/shadow","POST"]]);
+  assert.equal(run('$("shadow-results").innerHTML'),html);
+  assert.match(run('$("shadow-status").textContent'),/15:10/);
+  assert.equal(run('$("shadow-run").disabled'),false);
+});

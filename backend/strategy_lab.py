@@ -31,8 +31,9 @@ FOLDS = 5
 _LOCK = threading.Lock()
 
 
-def _prepare_factors(panel):
-    active = get_active_factors()
+def _prepare_factors(panel, active=None):
+    if active is None:
+        active = get_active_factors()
     if not active:
         raise ValueError("没有活跃因子")
     dates = panel["dates"]
