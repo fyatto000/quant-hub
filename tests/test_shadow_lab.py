@@ -215,15 +215,21 @@ class TestShadow(unittest.TestCase):
         sh._advance(state, self.market.return_value, "2026-12-02", FACTORS)
         state.pop("policy")
         state.pop("risk_overlay")
+        state.pop("execution")
         for b in state["books"].values():
             b["cycle"].pop("entry_day")
         self.assertIsNone(sh._report(state, [])["allocation"]["start"])
         self.assertIsNone(sh._report(state, [])["risk_overlay"])
+        self.assertIsNone(sh._report(state, [])["execution"])
         self.at(7)
         events, frozen = sh._advance(state, self.market.return_value, "2026-12-10", FACTORS)
         self.assertEqual(len(frozen), 2)
         self.assertEqual(sum("allocation" in e for e in events), 1)
         self.assertEqual(sum("risk" in e for e in events), 1)
+        self.assertEqual(sum("execution" in e for e in events), 1)
+        execution = sh._report(state, events)["execution"]
+        self.assertEqual(execution["equity"], sh.CAPITAL)
+        self.assertEqual(execution["pending"], 10)
         overlay = sh._report(state, events)["risk_overlay"]
         self.assertEqual(overlay["start"], "2026-12-10")
         self.assertEqual(overlay["base"], sh.CAPITAL)
@@ -242,7 +248,7 @@ class TestShadow(unittest.TestCase):
         self.startPatch(sh.shadow_risk, "industries", return_value={})
         dates = pd.bdate_range("2026-10-08", "2026-12-15")
         prices = [10 + (i % 5)*.02 for i in range(len(dates))]
-        frame = pd.DataFrame(dict(date=dates, open=prices, close=prices, volume=10.))
+        frame = pd.DataFrame(dict(date=dates, open=prices, close=prices, volume=1_000_000.))
         for i, dt in enumerate(dates):
             if i in (8, 9, 12, 21, 22, 23):
                 continue
@@ -261,3 +267,11 @@ class TestShadow(unittest.TestCase):
         self.assertTrue(all("risk" in e for e in d["recent"]))
         self.assertIn("未重复", sh.run_shadow()["action"])
         self.assertEqual(risk, sh.overview()["risk_overlay"])
+        self.assertEqual(d["execution"]["reference"], risk["guarded"])
+        self.assertTrue(all("execution" in e for e in d["recent"]))
+        executed = d["execution"]
+        self.assertGreater(executed["totals"]["fills"], 0)
+        self.assertGreater(executed["totals"]["tax"], 0)
+        self.assertAlmostEqual(executed["cash"] + sum(h["value"] for h in executed["positions"]),
+                               executed["equity"], delta=.11)
+        self.assertEqual(d["execution"], sh.overview()["execution"])

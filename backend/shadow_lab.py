@@ -10,7 +10,7 @@ import sqlite3
 import pandas as pd
 
 from . import ensemble_lab as fusion, exposure_lab as risk, strategy_lab as lab
-from . import shadow_policy as policy, shadow_risk
+from . import shadow_execution, shadow_policy as policy, shadow_risk
 from .config import DB_PATH
 from .factor_engine import list_factors
 from .quant_universe import get_pool_symbols
@@ -181,6 +181,9 @@ def _advance(state, frames, day, factors):
     if "risk_overlay" not in state:
         state["risk_overlay"] = shadow_risk.new(state["books"], CAPITAL, day)
     overlay = state["risk_overlay"]
+    if "execution" not in state:
+        state["execution"] = shadow_execution.new(CAPITAL, day)
+    execution = state["execution"]
     events = []
     if previous:
         data = {s: frames[s].set_index("date") for s in symbols}
@@ -207,6 +210,8 @@ def _advance(state, frames, day, factors):
                 policy.update(allocation, state["books"], events[-1])
             if events[-1]["day"] >= overlay["start"]:
                 shadow_risk.mark(overlay, state["books"], events[-1])
+            if events[-1]["day"] >= execution["start"]:
+                shadow_execution.mark(execution, state["books"], data, events[-1])
     frozen = []
     for key, book in state["books"].items():
         if book["cycle"]:
@@ -217,6 +222,7 @@ def _advance(state, frames, day, factors):
         allocation["rows"][key]["nav"] = book["accounts"]["guard"]["nav"]
         frozen.append(key)
     shadow_risk.review(overlay, state["books"], allocation, frames, frozen, day, datetime.now(CST))
+    shadow_execution.freeze(execution, state["books"], overlay, frozen, day)
     state.setdefault("inception", day)
     state["asof"] = day
     return events, frozen
@@ -279,7 +285,8 @@ def _report(state, events):
         ("按交易日三等分，至少两段盈利", len(windows) == 3 and sum(w > 0 for w in windows) >= 2),
     )]
     allocation = state.get("policy") or policy.new(SLEEVES, CAPITAL, None)
-    return {"risk_overlay": shadow_risk.report(state.get("risk_overlay")),
+    return {"execution": shadow_execution.report(state.get("execution")),
+            "risk_overlay": shadow_risk.report(state.get("risk_overlay")),
             "allocation": policy.report(allocation, state["books"]),
             "version": VERSION, "initial": CAPITAL, "asof": state.get("asof"), "sleeves": items,
             "holdings": sorted(positions.values(), key=lambda row: -row["value"]),

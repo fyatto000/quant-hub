@@ -387,3 +387,21 @@ test("P11 distinguishes current and projected losses and handles missing industr
   assert.doesNotMatch(sector,/<industry>|NaN/);
   assert.match(run("riskOverlayHtml(null)"),/下次收盘/);
 });
+
+test("P12 renders order costs, T+1 and deferred positions without injecting stock names", () => {
+  const {run,context} = loadPage();
+  context.fills = {start:"2026-12-15",cash:900,equity:1000,reference:1100,excess:-.01,pending:1,
+    utilization:null,rules:{window:20,participation:.001,slip_bps:5,minimum:5},
+    totals:{commission:5,tax:1,slip:2,impact:3,orders:2,fills:1,partial:0,delayed:1,skipped:0},
+    positions:[{symbol:"<bad>",key:"ashare_core-5",entry:"day",left:0,qty:100,value:100}],
+    recent:[{day:"day",key:"ashare_core-5",symbol:"<bad>",side:"卖",qty:0,price:null,gross:0,
+      commission:0,tax:0,slip:0,impact:0,reason:"开盘跌停 <unsafe>"}]};
+  const html = run("executionHtml(fills)");
+  assert.match(html,/T\+1/);
+  assert.match(html,/开盘跌停/);
+  assert.match(html,/延期退出/);
+  assert.match(html,/待入场/);
+  assert.match(html,/0.10%/);
+  assert.doesNotMatch(html,/<unsafe>|<bad>|undefined|NaN/);
+  assert.match(run("executionHtml(null)"),/下次收盘/);
+});

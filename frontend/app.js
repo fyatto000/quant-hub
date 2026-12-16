@@ -3317,6 +3317,41 @@ function riskOverlayHtml(r) {
   </section>`;
 }
 
+function executionHtml(e) {
+  if (!e) return '<div class="lab-method">按股成交模拟 · 下次收盘记账时开始独立核算</div>';
+  const esc = escapeHtml;
+  const money = x => x == null ? "—" : Number(x).toLocaleString("zh-CN", {minimumFractionDigits:2, maximumFractionDigits:2});
+  const group = k => (k.startsWith("ashare_core-") ? "核心" : "同业")+" · "+Number(k.split("-").at(-1))+" 日";
+  const t = e.totals, r = e.rules;
+  const stats = [["按股权益（元）",money(e.equity)],["同期比例对照（元）",money(e.reference)],
+    ["收益差（百分点）",labNumber(e.excess)],["现金（元）",money(e.cash)],
+    ["买入预算使用率",e.utilization == null ? "待入场" : Number(e.utilization).toFixed(2)+"%"],
+    ["有成交 / 尝试",Number(t.fills)+" / "+Number(t.orders)]];
+  const open = e.positions.map(h=>`<tr><td>${esc(h.symbol)}</td><td>${group(h.key)}</td><td>${esc(h.entry)}</td>
+    <td>${Number(h.qty)}</td><td>${money(h.value)}</td><td>${h.left<=0 ? "延期退出" : h.stop ? "待止损退出" : "距计划退出 "+Number(h.left)+" 日"}</td></tr>`).join("");
+  const log = e.recent.map(o=>`<tr><td>${esc(o.day)}</td><td>${group(o.key)}</td><td>${esc(o.symbol)}</td><td>${esc(o.side)}</td>
+    <td>${money(o.budget)}</td><td>${o.capacity == null ? "—" : Number(o.capacity)}</td><td>${Number(o.qty)}</td>
+    <td>${money(o.price)}</td><td>${money(o.gross)}</td><td>${money(o.commission+o.tax)}</td>
+    <td>${money(o.slip+o.impact)}</td><td>${esc(o.reason)}</td></tr>`).join("");
+  return `<section class="shadow-policy"><div class="lab-summary">
+    <strong>按股成交模拟 · T+1</strong><span>${esc(e.start)} 起 · 待入场 ${Number(e.pending)} 笔 · 独立记账</span></div>
+    <div class="budget-stats">${stats.map(([k,v])=>`<div>${k}<b>${v}</b></div>`).join("")}</div>
+    <div class="lab-summary"><span>佣金 ¥ ${money(t.commission)}　卖出税费 ¥ ${money(t.tax)}</span>
+      <span>已计入成交价的滑点 ¥ ${money(t.slip)}　冲击 ¥ ${money(t.impact)}</span></div>
+    <div class="lab-summary">部分成交 ${Number(t.partial)} 笔 · 卖出延期 ${Number(t.delayed)} 次 · 因旧仓未清跳过 ${Number(t.skipped)} 组新信号</div>
+    <details class="lab-method"><summary>按股持仓 · ${e.positions.length} 笔</summary>
+      ${open ? `<div class="lab-grid"><table><thead><tr><th>股票</th><th>组合</th><th>买入日</th><th>股数</th><th>市值（元）</th><th>状态</th></tr></thead><tbody>${open}</tbody></table></div>` : "暂无持仓"}</details>
+    <details class="lab-method"><summary>最近 60 笔成交与未成交原因</summary>
+      ${log ? `<div class="lab-grid"><table><thead><tr><th>日期</th><th>组合</th><th>股票</th><th>方向</th><th>预算</th><th>可用量</th><th>成交股数</th>
+        <th>成交价</th><th>金额</th><th>佣金与税</th><th>滑点与冲击</th><th>结果</th></tr></thead><tbody>${log}</tbody></table></div>` : "尚无执行记录"}</details>
+    <details class="lab-method"><summary>成交假设与局限</summary>
+      跟随风险组合冻结的预算，按下一交易日开盘价模拟。普通股票按 100 股整手，科创板买入至少 200 股。
+      每只股票共享此前 ${Number(r.window)} 日成交量中位数的 ${Number(r.participation*100).toFixed(2)}%，优先模拟卖出。
+      基础滑点 ${Number(r.slip_bps)} 个基点，冲击另计，佣金每笔至少 ${money(r.minimum)} 元。
+      日线与前复权价格无法还原真实盘口、排队顺序及全部公司行动。对照已含原模型成本，收益差还包含未成交和持仓变化。</details>
+  </section>`;
+}
+
 async function updateShadow(record=false) {
   const button = $("shadow-run");
   if (button.disabled) return;
@@ -3329,9 +3364,11 @@ async function updateShadow(record=false) {
     if (!res.ok) throw new Error(data.detail || "无法读取账本");
     const allocation = allocationHtml(data.allocation);
     const risk = riskOverlayHtml(data.risk_overlay);
+    const execution = executionHtml(data.execution);
     $("shadow-results").innerHTML = shadowHtml(data);
     $("shadow-allocation").innerHTML = allocation;
     $("shadow-risk").innerHTML = risk;
+    $("shadow-execution").innerHTML = execution;
     status.textContent = data.action || "";
   } catch (error) {
     status.textContent = "影子账户未更新 · "+error.message;
