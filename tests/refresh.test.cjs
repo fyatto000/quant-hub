@@ -190,3 +190,32 @@ test("comparison preview does not record a new cohort", async () => {
   assert.equal(run('$("lab-track").disabled'), false);
   assert.match(run('$("lab-status").textContent'), /缺少行情/);
 });
+
+test("portfolio limits show escaped exposures and a distinct drawdown halt", () => {
+  const {run} = loadPage();
+  const html = run(`portfolioRiskHtml({valid:true, label:"弱势防御", paused:true, effective_mode:"balanced",
+    drawdown_pct:12, pause_pct:10, target_pct:20, before_pct:38, projected_pct:22,
+    industry_limit_pct:18, before_groups:{"<行业>":38}, projected_groups:{"<行业>":22},
+    skipped:["<无效>"], notes:["T+1 冻结"]})`);
+  assert.match(html,/回撤暂停买入/);
+  assert.match(html,/38.0% → 22.0%/);
+  assert.match(html,/risk-sector excess/);
+  assert.match(html,/&lt;行业&gt;/);
+  assert.match(html,/T\+1 冻结/);
+  assert.doesNotMatch(html,/<无效>|<行业>/);
+});
+
+test("portfolio trimming is opt-in and independent from forecast exits", async () => {
+  const {run,context} = loadPage();
+  const calls = [];
+  context.fetch = async (url, opts) => {
+    calls.push(JSON.parse(opts.body));
+    return {ok:true,json:async()=>({dry_run:true,execution_gate:{allow_buy:true,reasons:[]}})};
+  };
+  await run('$("p-auto-mode").value="adaptive";runPaperAutoTrade(true)');
+  await run('$("p-trim-excess").checked=true;$("p-forecast-exit").value="off";runPaperAutoTrade(true)');
+  assert.equal(calls[0].trim_excess,false);
+  assert.equal(calls[1].trim_excess,true);
+  assert.equal(calls[1].rebalance_mode,"adaptive");
+  assert.equal(calls[1].forecast_exit_mode,"off");
+});

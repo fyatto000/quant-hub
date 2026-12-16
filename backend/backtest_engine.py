@@ -764,6 +764,19 @@ def _classify_panel_regimes(panel: dict[str, Any]) -> pd.Series:
     return pd.Series(labels, index=panel["dates"], dtype="object")
 
 
+def _market_risk(panel):
+    close = panel["close"].tail(21)
+    daily = close.pct_change(fill_method=None).iloc[1:]
+    valid = (close.notna().all() & (close > 0).all())
+    if len(daily) != 20 or valid.sum() < max(5, len(close.columns) * .6):
+        return {}
+    prices = close.loc[:, valid]
+    vol = daily.loc[:, valid].mean(axis=1).std() * math.sqrt(252) * 100
+    breadth = (prices.iloc[-1] > prices.tail(20).mean()).mean() * 100
+    return {"regime": _classify_panel_regimes(panel).iloc[-1], "ann_vol_pct": _clean_num(vol, 3),
+            "above_ma20_pct": _clean_num(breadth, 1), "symbols": int(valid.sum())}
+
+
 def _read_cached_sentiment_cycle(latest_bar_date: pd.Timestamp) -> tuple[str | None, str | None]:
     """Read locally cached sentiment cycle_stage without network requests."""
     if not DB_PATH.exists():
@@ -1184,7 +1197,7 @@ def run_multi_factor_screener(
         fs["weight_pct"] = round(weights.get(fs["name"], 0.0) * 100.0, 1)
 
     policy = PortfolioPolicy(
-        rebalance_mode="active_rotation" if rebalance_mode == "active_rotation" else "balanced"
+        rebalance_mode=rebalance_mode if rebalance_mode in ("adaptive", "active_rotation") else "balanced"
     )
     composite_eval, _ = _evaluate_score_three_vaults(
         composite,
@@ -1257,6 +1270,7 @@ def run_multi_factor_screener(
             "rebalance_days": rebalance_days,
             "top_k": top_k,
             "industry_neutralize": bool(industry_neutralize),
+            "market_risk": _market_risk(panel),
             "industry_mapped_count": len(industry_map),
             "industry_neutralized_count": min((n for n, _ in coverage), default=0),
             "industry_group_count": min((g for _, g in coverage), default=0),

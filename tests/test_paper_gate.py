@@ -37,13 +37,14 @@ class PaperGateTests(unittest.TestCase):
                                                    return_value={"active": False, "symbol_signals": {}}))
         self.fund = self.enterContext(patch.object(fundamentals_store, "load_fundamentals_df"))
         self.fund.return_value = pd.DataFrame([
-            dict(symbol=sym, updated_ts=time.time(), source="test", has_risk_flag=False)
+            dict(symbol=sym, updated_ts=time.time(), source="test", industry="同行业", has_risk_flag=False)
             for sym in (SYM, OTHER)
         ])
         self.validation = dict(grade="B", passed=True, reasons=[])
         self.pick = dict(canonical_key=SYM, name="测试", last_close=10, last_date=DAY,
-                         rank=1, score=0.8, ret_5d_pct=1)
+                         rank=1, score=0.8, ret_5d_pct=1, ann_vol_20d_pct=15.)
         self.screen = dict(as_of_date=DAY, model_type="prism_moe", pool_id="ashare_core",
+                           market_risk=dict(regime="choppy_neutral", ann_vol_pct=15., above_ma20_pct=50.),
                            top_picks=[self.pick], all_ranks={SYM: dict(rank=1, score=0.8)},
                            sync_errors_count=0, stale_symbols=[], backtest={"validation_gate": self.validation})
         self.screener = self.enterContext(patch.object(
@@ -318,3 +319,169 @@ class PaperGateTests(unittest.TestCase):
         res = self.rebalance()
         self.assertEqual([o["qty"] for o in res["executed_orders"]], [1000])
         self.assertIn("L1", res["sell_plan"][0]["reason"])
+
+    def adaptive(self, dry=True, trim=False, **kwargs):
+        return paper.run_auto_quant_rebalance(1, pool_id="ashare_core", dry_run=dry, trim_excess=trim,
+                                              rebalance_mode="adaptive", **kwargs)
+
+    def large_holding(self, qty=20000, locked=False):
+        paper.place_paper_order(1, SYM, "buy", qty, price=10, stop_loss_price=8)
+        if not locked:
+            self.db.execute("UPDATE paper_positions SET last_buy_date='2026-12-14'")
+            self.db.commit()
+        self.bars[SYM] = (10, DAY)
+
+    def second_pick(self):
+        self.screen["all_ranks"][OTHER] = dict(rank=2, score=.7)
+        self.screen["top_picks"].append(dict(self.pick, canonical_key=OTHER, rank=2, score=.7))
+
+    def test_adaptive_requires_agreement_and_low_volatility(self):
+        self.sent.update(cycle_stage="主升发酵", sentiment_score=68.)
+        self.assertEqual(self.adaptive()["rebalance_mode"], "balanced")
+        self.screen["market_risk"]["regime"] = "trend_bull"
+        result = self.adaptive()
+        self.assertEqual((result["rebalance_mode"], result["target_total_pct"]), ("active_rotation", 80))
+        self.screen["market_risk"]["ann_vol_pct"] = 36.
+        result = self.adaptive()
+        self.assertEqual((result["rebalance_mode"], result["target_total_pct"]), ("balanced", 40))
+        self.screen["market_risk"].update(regime="defense_bear", ann_vol_pct=12.)
+        self.assertEqual(self.adaptive()["target_total_pct"], 35)
+
+    def test_sector_budget_includes_sibling_orders_and_holds(self):
+        self.second_pick()
+        self.large_holding(12000)
+        preview = self.adaptive(industry_neutralize=False)
+        orders = preview["buy_plan"]
+        self.assertTrue(orders)
+        self.assertLessEqual(sum(o["est_amount"] for o in orders) + 120000, 300000)
+        run = self.adaptive(False, industry_neutralize=False)
+        self.assertEqual(run["buy_plan"], orders)
+        self.assertEqual(run["blocked"], [])
+        self.assertLessEqual(run["snapshot"]["summary"]["position_pct"], 30.)
+        self.assertEqual(run["portfolio_risk"], run["snapshot"]["recent_rebalances"][0]["portfolio_risk"])
+        self.assertEqual(self.adaptive()["buy_plan"], [])
+
+    def test_two_industries_and_vol_scale(self):
+        self.second_pick()
+        self.fund.return_value.loc[1,"industry"] = "其他行业"
+        self.pick["ann_vol_20d_pct"] = 36.
+        plan = self.adaptive()
+        self.assertEqual(len(plan["buy_plan"]), 2)
+        first, second = plan["buy_plan"]
+        self.assertEqual(first["vol_scale"], .5)
+        self.assertLessEqual(first["qty"], second["qty"] / 2 + 100)
+        plan = self.adaptive(False)
+        self.assertEqual(len(plan["executed_orders"]), 2)
+
+    def test_pause_survives_repeated_nav_refresh_and_preserves_stop(self):
+        self.hold(8)
+        self.db.execute("UPDATE paper_accounts SET cash=1200000")
+        paper.get_account_snapshot(1)
+        self.db.execute("UPDATE paper_accounts SET cash=990000")
+        for _ in range(2):
+            plan = self.adaptive()
+            self.assertTrue(plan["portfolio_risk"]["paused"])
+            self.assert_locked(plan)
+            self.assertGreater(plan["portfolio_risk"]["drawdown_pct"], 10.)
+        result = self.adaptive(False)
+        self.assertEqual([o["side"] for o in result["executed_orders"]], ["sell"])
+
+    def test_half_drawdown_threshold_cuts_budget_and_partial_settings_persist(self):
+        paper.update_account_risk(1, {"max_industry_pct": 21})
+        account = paper.update_account_risk(1, {"drawdown_pause_pct": 8})
+        self.assertEqual(account["max_industry_pct"], 21)
+        self.db.execute("UPDATE paper_accounts SET cash=960000")
+        self.assertEqual(self.adaptive()["target_total_pct"], 32.5)
+        self.db.execute("UPDATE paper_accounts SET cash=920000")
+        self.assert_locked(self.adaptive())
+        self.assertFalse(paper.reset_paper_account(1)["summary"]["max_drawdown_pct"])
+
+    def test_optional_trim_respects_validation_independence_once_per_day(self):
+        self.large_holding()
+        paper.update_account_risk(1, {"max_industry_pct": 10})
+        self.validation.update(grade="D", passed=False)
+        self.assertFalse(self.adaptive()["sell_plan"])
+        preview = self.adaptive(trim=True)
+        self.assertTrue(preview["portfolio_risk"]["trimmed"])
+        self.assertIn("组合降险", preview["sell_plan"][0]["reason"])
+        self.assertEqual(len(preview["snapshot"]["orders"]), 1)
+        result = self.adaptive(False, True)
+        self.assertEqual(result["sell_plan"], preview["sell_plan"])
+        self.assertEqual(len(result["executed_orders"]), 1)
+        self.assert_locked(result)
+        self.assertEqual(self.adaptive(False, True)["executed_orders"], [])
+
+    def test_trim_residual_only_and_no_stack_with_take_profit(self):
+        self.large_holding()
+        paper.update_account_risk(1, {"max_industry_pct": 10})
+        self.bars[SYM] = (12, DAY)
+        result = self.adaptive(False, True)
+        self.assertEqual(len(result["executed_orders"]), 1)
+        sell = result["sell_plan"][0]
+        self.assertIn("L4", sell["reason"])
+        self.assertIn("组合降险", sell["reason"])
+        self.assertLess(sell["qty"], 12000)
+        self.assertGreater(sell["qty"], 10000)
+
+    def test_locked_and_missing_inputs_never_force_trim(self):
+        self.large_holding(locked=True)
+        paper.update_account_risk(1, {"max_industry_pct": 5})
+        self.assertFalse(self.adaptive(trim=True)["sell_plan"])
+        self.db.execute("UPDATE paper_positions SET last_buy_date='2026-12-14'")
+        for field, val in [("ann_vol_pct", None), ("ann_vol_pct", float("nan")), ("regime", "")]:
+            with patch.dict(self.screen["market_risk"], {field: val}):
+                result = self.adaptive(trim=True)
+                self.assert_locked(result)
+                self.assertFalse(result["sell_plan"])
+        self.fund.return_value.loc[0,"industry"] = ""
+        result = self.adaptive(trim=True)
+        self.assert_locked(result)
+        self.assertFalse(result["sell_plan"])
+
+    def test_unknown_or_flagged_candidates_excluded_even_without_neutralization(self):
+        self.fund.return_value["industry"] = ""
+        self.assertFalse(self.adaptive(industry_neutralize=False)["buy_plan"])
+        self.fund.return_value["industry"] = "test"
+        self.fund.return_value["has_risk_flag"] = True
+        self.assertFalse(self.adaptive()["buy_plan"])
+
+    def test_execution_rechecks_budget_under_lock(self):
+        original = paper.place_paper_order
+        def tighten(**kwargs):
+            paper.update_account_risk(1, {"max_industry_pct": 5})
+            return original(**kwargs)
+        with patch.object(paper, "place_paper_order", side_effect=tighten):
+            res = self.adaptive(False)
+        self.assertFalse(res["executed_orders"])
+        self.assertIn("风控设置", res["blocked"][0]["detail"])
+
+    def test_equity_cap_can_trigger_trim_without_sector_excess(self):
+        self.large_holding()
+        self.screen["market_risk"]["ann_vol_pct"] = 90.0
+        preview = self.adaptive(trim=True)
+        self.assertAlmostEqual(preview["target_total_pct"], 13.)
+        self.assertFalse(preview["buy_plan"])
+        self.assertIn("组合超限", preview["sell_plan"][0]["reason"])
+        self.assertLessEqual(preview["portfolio_risk"]["projected_pct"], 13.1)
+
+    def test_etfs_are_one_group_and_need_no_stock_classification(self):
+        from backend.portfolio_risk import ETF_GROUP, classifications
+        groups, flags = classifications({"XSHG:510300", "XSHE:159915"})
+        self.assertEqual(set(groups.values()), {ETF_GROUP})
+        self.assertFalse(flags)
+        self.fund.assert_not_called()
+
+    def test_check_buy_includes_fee_and_sibling_fills(self):
+        from backend.portfolio_risk import check_buy
+        guard = dict(groups={SYM:"银行", OTHER:"银行"}, peak=100000., target_pct=75., drawdown_pct=0.)
+        account = dict(cash=80000, drawdown_pause_pct=10, max_industry_pct=30, max_single_pct=25)
+        book = [dict(canonical_key=OTHER, total_qty=2000, last_price=10)]
+        check_buy(guard, account, book, SYM, 900, 10, 9005, 100000)
+        with self.assertRaisesRegex(ValueError, "行业"):
+            check_buy(guard, account, book, SYM, 1000, 10, 10005, 100000)
+        with self.assertRaisesRegex(ValueError, "回撤"):
+            check_buy(guard, account, book, SYM, 900, 10, 9005, 120000)
+
+    def test_short_history_cannot_supply_market_budget(self):
+        panel = {"close": pd.DataFrame([[10.]*10]*20)}
+        self.assertEqual(backtest_engine._market_risk(panel), {})

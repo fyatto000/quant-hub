@@ -3015,6 +3015,7 @@ async function runQuantScreen() {
         model_type,
         rebalance_days,
         top_k: 8,
+        rebalance_mode: $("quant-rotation")?.value || "balanced",
         industry_neutralize,
         use_factor_momentum,
       }),
@@ -3835,13 +3836,15 @@ function renderPaperAudit(rows = []) {
       : `成交 ${row.executed} 笔 · 拒绝 ${row.blocked} 笔`;
     const reason = row.allow_buy ? "通过买入校验" : row.reasons.join(" · ");
     const label = `#${row.id} · ${row.created_at.slice(0, 19).replace("T", " ")} · ${row.model_type} · ${row.pool_id} · ${row.grade || "未评级"} · ${outcome}`;
-    return `<div style="margin-top:8px"><b>${escapeHtml(label)}</b><div class="muted">${escapeHtml(reason)} · ${escapeHtml(row.version)}</div></div>`;
+    return `<div style="margin-top:8px"><b>${escapeHtml(label)}</b><div class="muted">${escapeHtml(reason)} · ${escapeHtml(row.version)}</div>
+      ${row.portfolio_risk ? `<details><summary>查看当时的组合风控</summary>${portfolioRiskHtml(row.portfolio_risk)}</details>` : ""}</div>`;
   }).join("");
 }
 
 function renderPaperSnapshot(snap) {
   if (!snap) return;
   if (state.paperSnapshot && state.paperSnapshot.account?.id !== snap.account?.id) {
+    $("p-trim-excess").checked = false;
     $("paper-auto-plan").textContent = "已切换账户，请重新预览调仓方案。";
     $("paper-status").textContent = "";
   }
@@ -3862,6 +3865,9 @@ function renderPaperSnapshot(snap) {
   if ($("p-max-single")) $("p-max-single").value = acc.max_single_pct ?? 30;
   if ($("p-max-total")) $("p-max-total").value = acc.max_total_pct ?? 85;
   if ($("p-def-stop")) $("p-def-stop").value = acc.default_stop_loss_pct ?? 8;
+  $("p-max-industry").value = acc.max_industry_pct ?? 30;
+  $("p-dd-pause").value = acc.drawdown_pause_pct ?? 10;
+  $("p-vol-target").value = acc.target_vol_pct ?? 18;
 
   renderPaperNavChart(snap.nav_history || []);
 
@@ -4159,6 +4165,36 @@ async function createNewPaperAccount() {
   await loadPaperAccounts(data.account?.id);
 }
 
+function portfolioRiskHtml(risk) {
+  if (!risk) return "";
+  const pct = n => n == null ? "—" : Number(n).toFixed(1) + "%";
+  const before = risk.before_groups || {};
+  const after = risk.projected_groups || {};
+  const sectors = [...new Set([...Object.keys(before), ...Object.keys(after)])]
+    .sort((a, b) => (after[b] || 0) - (after[a] || 0));
+  const bars = sectors.map(name => {
+    const value = Number(after[name] || 0);
+    const size = Math.min(100, Math.max(0, value / risk.industry_limit_pct * 100));
+    return `<div class="risk-sector${value > risk.industry_limit_pct ? " excess" : ""}">
+      <span>${escapeHtml(name)}</span><span class="risk-meter"><i style="width:${size}%"></i></span>
+      <span>${pct(before[name] || 0)} → ${pct(value)}</span></div>`;
+  }).join("");
+  const mode = risk.effective_mode === "active_rotation" ? "积极轮动" : "稳健缓冲";
+  const warnings = [...(risk.unresolved || []), ...(risk.notes || []), ...(risk.skipped || [])];
+  return `<section class="portfolio-budget">
+    <div class="budget-head"><strong>${escapeHtml(risk.label)} · ${mode}</strong>
+      <span>${risk.paused ? "回撤暂停买入" : risk.trim_requested ? "主动降险已选" : "主动降险关闭"}</span></div>
+    <div class="budget-stats">
+      <div>计划仓位<b>${pct(risk.before_pct)} → ${pct(risk.projected_pct)}</b></div>
+      <div>动态上限<b>${risk.valid ? pct(risk.target_pct) : "待核验"}</b></div>
+      <div>回撤 / 暂停线<b>${pct(risk.drawdown_pct)} / ${pct(risk.pause_pct)}</b></div>
+      <div>池波动 / 预算<b>${pct(risk.ann_vol_pct)} / ${pct(risk.target_vol_pct)}</b></div>
+    </div>
+    <div class="muted">行情池 · ${escapeHtml(risk.pool_regime)} · 高于 20 日均线 ${pct(risk.above_ma20_pct)} · 单行业上限 ${pct(risk.industry_limit_pct)}</div>
+    ${bars}${warnings.length ? `<div class="budget-warnings">${warnings.map(escapeHtml).join(" · ")}</div>` : ""}
+  </section>`;
+}
+
 function renderPaperAutoPlan(plan) {
   const box = $("paper-auto-plan");
   if (!box || !plan) return;
@@ -4228,7 +4264,7 @@ function renderPaperAutoPlan(plan) {
     : "";
 
   const t1Html = skipped.length
-    ? `<div class="muted" style="margin-top:6px;color:#fbbf24;">🔒 T+1 冻结待执行：${skipped.map((x) => `${escapeHtml(x.name)}(${x.total_qty}股)`).join("、")}</div>`
+    ? `<div class="muted" style="margin-top:6px;color:#fbbf24;">🔒 T+1 冻结，解锁后重新评估：${skipped.map((x) => `${escapeHtml(x.name)}(${x.total_qty}股)`).join("、")}</div>`
     : "";
   const chaseHtml = antiChase.length
     ? `<div class="muted" style="margin-top:4px;">情绪高潮防追高已过滤：${escapeHtml(antiChase.join("、"))}</div>`
@@ -4242,7 +4278,7 @@ function renderPaperAutoPlan(plan) {
         <summary style="color:var(--gold-bright);cursor:pointer">预测止盈 · ${signals.filter(s => s.triggered).length} 只满足条件</summary>
         ${signals.map(s => `<div class="muted">${escapeHtml(s.name)} · ${s.mode === "alert" ? "仅提示 · " : ""}${escapeHtml(s.note)}</div>`).join("")}
       </details>` : "";
-  box.innerHTML = warnHtml + headerHtml + signalsHtml + sellHtml + buyHtml + reasonHtml + holdHtml + t1Html + chaseHtml + vetoHtml;
+  box.innerHTML = warnHtml + headerHtml + portfolioRiskHtml(plan.portfolio_risk) + signalsHtml + sellHtml + buyHtml + reasonHtml + holdHtml + t1Html + chaseHtml + vetoHtml;
 }
 
 async function runPaperAutoTrade(dryRun = true) {
@@ -4270,6 +4306,7 @@ async function runPaperAutoTrade(dryRun = true) {
         dry_run: dryRun,
         allow_odd_lots: true,
         forecast_exit_mode: $("p-forecast-exit")?.value || "adaptive",
+        trim_excess: Boolean($("p-trim-excess")?.checked),
         rebalance_mode,
         model_type,
         industry_neutralize: true,
@@ -4386,6 +4423,14 @@ async function runPaperMtm() {
 
 async function savePaperRisk() {
   const accId = state.paperAccountId || 1;
+  const fields = ["p-max-single", "p-max-total", "p-def-stop", "p-max-industry", "p-dd-pause", "p-vol-target"];
+  for (const field of fields) {
+    const el = $(field);
+    if (!el.value || !el.reportValidity()) {
+      $("paper-status").textContent = "请填写范围内的风控参数。";
+      return;
+    }
+  }
   const res = await fetch(`/api/paper/accounts/${accId}/risk`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -4393,12 +4438,19 @@ async function savePaperRisk() {
       max_single_pct: Number($("p-max-single")?.value || 30),
       max_total_pct: Number($("p-max-total")?.value || 85),
       default_stop_loss_pct: Number($("p-def-stop")?.value || 8),
+      max_industry_pct: Number($("p-max-industry").value),
+      drawdown_pause_pct: Number($("p-dd-pause").value),
+      target_vol_pct: Number($("p-vol-target").value),
     }),
   });
   const data = await res.json();
+  if ((state.paperAccountId || 1) !== accId) return;
   if (res.ok) {
     renderPaperSnapshot(data.snapshot);
-    $("paper-status").textContent = "硬风控参数已保存生效。";
+    $("paper-status").textContent = "风控参数已保存，请重新预览调仓。";
+    $("paper-auto-plan").textContent = "参数已变化，请重新预览调仓方案。";
+  } else {
+    $("paper-status").textContent = typeof data.detail === "string" ? data.detail : "保存失败，请核对风控参数范围。";
   }
 }
 
@@ -5663,7 +5715,7 @@ function initEvents() {
   $("btn-paper-auto-preview")?.addEventListener("click", () => runPaperAutoTrade(true));
   $("btn-paper-auto-exec")?.addEventListener("click", async () => {
     const ok = await showConfirmModal(
-      `本次选择「${$("p-forecast-exit").selectedOptions[0].textContent}」。执行时会重新校验，结果可能与预览不同。未通过组合验证时暂停买入和排名轮动，仍可能模拟止损、止盈。预测止盈与已有退出规则不叠加，按较大卖出数量执行。确认执行？`,
+      `本次选择「${$("p-forecast-exit").selectedOptions[0].textContent}」。${$("p-trim-excess").checked ? "已开启主动降险，超限时即使评级不通过也可能额外减仓。" : "主动降险关闭。"}执行时会重新校验，结果可能与预览不同。未通过组合验证时暂停买入和排名轮动，仍可能模拟止损、止盈。预测止盈与已有退出规则不叠加，按较大卖出数量执行。确认执行？`,
       { title: "确认运行量化自动模拟交易", type: "info", okText: "立即自动买卖" },
     );
     if (ok) runPaperAutoTrade(false);

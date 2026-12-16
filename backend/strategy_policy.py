@@ -20,7 +20,7 @@ class PortfolioPolicy:
     tick-stock-panel (fundamental risk veto), and quant-strategy-factory (dead-money time exit).
     """
 
-    rebalance_mode: str = "balanced"  # "balanced" | "active_rotation"
+    rebalance_mode: str = "balanced"  # "balanced" | "active_rotation" | "adaptive"
     stop_loss_pct: float = 8.0
     etf_stop_loss_pct: float = 5.0
     take_profit_pct: float = 15.0
@@ -114,7 +114,10 @@ def evaluate_holding_exit(
         return ("hold", 0.0, "")
 
     # Layer 5: Cost-Decoupled Rank Buffer & Dead-Money Time Exit (Qlib + VibeQuant + Strategy-Factory)
-    if policy.rebalance_mode == "active_rotation" and not in_top_rank:
+    rotate = policy.rebalance_mode == "active_rotation" or (
+        policy.rebalance_mode == "adaptive" and regime == "trend_bull"
+    )
+    if rotate and not in_top_rank:
         rank_txt = f"#{factor_rank}" if factor_rank is not None else "池外"
         return (
             "sell_full",

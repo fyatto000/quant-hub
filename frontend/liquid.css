@@ -226,3 +226,16 @@ input[type=checkbox],input[type=range],input[type=radio] {accent-color:var(--gol
   .lab-actions { width:100%; display:grid; grid-template-columns:1fr 1fr; }
   .lab-actions select,.lab-actions button { min-width:0; max-width:100%; font-size:12px; padding-inline:6px; }
 }
+
+.portfolio-budget { margin:12px 0; padding:14px; border:1px solid #e0c28136; border-radius:14px; background:linear-gradient(125deg,#e9b96010,#14121090); font-size:12px; font-variant-numeric:tabular-nums; }
+.budget-head { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; color:#efd291; }
+.budget-head strong { font-size:14px; }
+.budget-stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(128px,1fr)); gap:8px; margin:10px 0; color:#c9bfae; }
+.budget-stats>div { background:#0003; padding:10px; border-radius:9px; border:1px solid #ffffff0b; }
+.budget-stats b { display:block; color:#fff4d8; font-size:14px; margin-top:5px; }
+.risk-sector { display:grid; grid-template-columns:minmax(68px,1fr) 2fr auto; gap:12px; align-items:center; margin-top:9px; overflow-wrap:anywhere; }
+.risk-meter { height:5px; background:#ffffff12; border-radius:5px; overflow:hidden; }
+.risk-meter i { display:block; height:100%; background:linear-gradient(90deg,#b18a49,#ffdf98); }
+.risk-sector.excess .risk-meter i { background:#fa9180; }
+.risk-sector.excess,.budget-warnings { color:#ffb994; }
+.budget-warnings { line-height:1.6; margin-top:8px; overflow-wrap:anywhere; }

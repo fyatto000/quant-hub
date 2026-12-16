@@ -13,6 +13,7 @@ from .trading_calendar import held_sessions, is_session
 from .config import DATA_DIR, DB_PATH
 from .market_data import KNOWN_SYMBOL_NAMES, fetch_daily_ohlcv, parse_symbol
 from .forecast_exit import forecast_exit, reduced_today, sell_amounts
+from . import portfolio_risk as portfolio
 from .paper_gate import evaluate_paper_gate, valid_meta_gate
 from .strategy_policy import (
     PortfolioPolicy,
@@ -147,6 +148,14 @@ def init_paper_db() -> None:
             )
             """
         )
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(paper_accounts)")}
+        for field, default in (("max_industry_pct", 30), ("drawdown_pause_pct", 10), ("target_vol_pct", 18)):
+            if field not in columns:
+                conn.execute(f"ALTER TABLE paper_accounts ADD COLUMN {field} REAL NOT NULL DEFAULT {default}")
+        if "peak_equity" not in {r[1] for r in conn.execute("PRAGMA table_info(paper_nav_history)")}:
+            conn.execute("ALTER TABLE paper_nav_history ADD COLUMN peak_equity REAL")
         seeded = conn.execute("SELECT value FROM app_meta WHERE key = 'paper_seeded'").fetchone()
         if not seeded:
             cnt = conn.execute("SELECT COUNT(*) FROM paper_accounts").fetchone()[0]
@@ -222,7 +231,7 @@ def _record_nav_point(
     total_ret_pct = round((equity / initial - 1.0) * 100.0, 2)
 
     prev_peaks = conn.execute(
-        "SELECT COALESCE(MAX(total_equity), ?) FROM paper_nav_history WHERE account_id = ? AND nav_date <= ?",
+        "SELECT COALESCE(MAX(COALESCE(peak_equity,total_equity)), ?) FROM paper_nav_history WHERE account_id = ? AND nav_date <= ?",
         (initial, account_id, nav_date),
     ).fetchone()[0]
     peak = max(float(prev_peaks or initial), equity, initial)
@@ -247,23 +256,23 @@ def _record_nav_point(
         conn.execute(
             """
             INSERT INTO paper_nav_history (
-                account_id, nav_date, total_equity, cash, market_value, total_return_pct, max_drawdown_pct
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                account_id, nav_date, total_equity, cash, market_value, total_return_pct, max_drawdown_pct, peak_equity
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(account_id, nav_date) DO UPDATE SET
                 total_equity = excluded.total_equity,
                 cash = excluded.cash,
                 market_value = excluded.market_value,
                 total_return_pct = excluded.total_return_pct,
-                max_drawdown_pct = excluded.max_drawdown_pct
+                peak_equity = excluded.peak_equity, max_drawdown_pct = excluded.max_drawdown_pct
             """,
-            (account_id, nav_date, equity, cash_r, mv_r, total_ret_pct, dd_pct),
+            (account_id, nav_date, equity, cash_r, mv_r, total_ret_pct, dd_pct, peak),
         )
     return {
         "total_equity": equity,
         "cash": cash_r,
         "market_value": mv_r,
         "total_return_pct": total_ret_pct,
-        "max_drawdown_pct": dd_pct,
+        "max_drawdown_pct": dd_pct, "peak_equity": peak,
     }
 
 
@@ -306,18 +315,14 @@ def create_paper_account(name: str, initial_cash: float = 1_000_000.0) -> dict[s
 
 def update_account_risk(account_id: int, payload: dict[str, Any]) -> dict[str, Any]:
     init_paper_db()
-    max_single = max(5.0, min(100.0, float(payload.get("max_single_pct", 30.0))))
-    max_total = max(10.0, min(100.0, float(payload.get("max_total_pct", 85.0))))
-    def_stop = max(1.0, min(30.0, float(payload.get("default_stop_loss_pct", 8.0))))
+    bounds = {"max_single_pct": (5, 100), "max_total_pct": (10, 100), "default_stop_loss_pct": (1, 30),
+              "max_industry_pct": (5, 100), "drawdown_pause_pct": (2, 50), "target_vol_pct": (5, 60)}
+    updates = {k: float(payload[k]) for k in bounds if payload.get(k) is not None}
+    if not updates or any(not bounds[k][0] <= v <= bounds[k][1] for k, v in updates.items()):
+        raise ValueError("风控参数超出范围或为空")
     with _connect() as conn:
-        cur = conn.execute(
-            """
-            UPDATE paper_accounts
-            SET max_single_pct = ?, max_total_pct = ?, default_stop_loss_pct = ?
-            WHERE id = ?
-            """,
-            (max_single, max_total, def_stop, account_id),
-        )
+        assignments = ", ".join(f"{k}=?" for k in updates)
+        cur = conn.execute(f"UPDATE paper_accounts SET {assignments} WHERE id=?", (*updates.values(), account_id))
         if cur.rowcount == 0:
             raise ValueError(f"模拟盘账户不存在: {account_id}")
         conn.commit()
@@ -352,7 +357,7 @@ def reset_paper_account(account_id: int) -> dict[str, Any]:
 
 def _recent_rebalances(conn: sqlite3.Connection, account_id: int) -> list[dict[str, Any]]:
     rows = conn.execute(
-        """SELECT id, created_at, dry_run, model_type, pool_id, gate_json, result_json
+        """SELECT id, created_at, dry_run, model_type, pool_id, gate_json, result_json, plan_json
            FROM paper_rebalance_audit WHERE account_id = ? ORDER BY id DESC LIMIT 5""",
         (account_id,),
     )
@@ -366,6 +371,7 @@ def _recent_rebalances(conn: sqlite3.Connection, account_id: int) -> list[dict[s
             "allow_buy": gate["allow_buy"], "reasons": gate["reasons"], "version": gate["version"],
             "executed": len(result["executed_orders"]) if result else None,
             "blocked": len(result["blocked"]) if result else None,
+            "portfolio_risk": json.loads(row["plan_json"]).get("portfolio_risk"),
         })
     return recent
 
@@ -683,6 +689,7 @@ def place_paper_order(
     source: str = "manual",
     rationale: str = "",
     name: str | None = None,
+    portfolio_guard: dict | None = None,
 ) -> dict[str, Any]:
     init_paper_db()
     parsed = parse_symbol(symbol)
@@ -720,6 +727,16 @@ def place_paper_order(
                 raise ValueError("休市日不执行自动模拟委托")
             # Check again under the SQLite write lock in case two previews raced.
             conn.execute("BEGIN IMMEDIATE")
+            if portfolio_guard:
+                last = conn.execute("SELECT MAX(id) FROM paper_orders WHERE account_id=?", (account_id,)).fetchone()[0]
+                if portfolio_guard["date"] != today_str or last != portfolio_guard["last_order"]:
+                    raise ValueError("交易日或账户委托已变化，请重新生成调仓方案")
+            if (side_clean == "buy" or portfolio.TRIM_TAG in rationale) and conn.execute(
+                """SELECT 1 FROM paper_orders WHERE account_id=? AND trade_date=? AND canonical_key=?
+                   AND source='auto_quant' AND side='sell' AND risk_status='passed' AND instr(rationale,?)>0""",
+                (account_id, today_str, parsed.canonical_key, portfolio.TRIM_TAG)
+            ).fetchone():
+                raise ValueError("今日已执行组合降险，不重复减仓或买回")
             if (side_clean == "buy" or "[预测止盈]" in rationale) and reduced_today(
                 conn, account_id, parsed.canonical_key, today_str
             ):
@@ -736,6 +753,8 @@ def place_paper_order(
         if pos and pos["name"] and not str(pos["name"]).isdigit():
             sym_name = pos["name"]
 
+        if portfolio_guard and any(float(acc[k]) != v for k, v in portfolio_guard["settings"].items()):
+            raise ValueError("风控设置已变化，请重新生成调仓方案")
         slip = float(acc["slippage_bps"]) / 10000.0
         comm_rate = float(acc["commission_rate"])
         min_comm = float(acc["min_commission"])
@@ -756,6 +775,11 @@ def place_paper_order(
                 "SELECT canonical_key, total_qty, last_price FROM paper_positions WHERE account_id = ?",
                 (account_id,),
             ).fetchall()
+            if portfolio_guard:
+                peak = conn.execute("SELECT MAX(COALESCE(peak_equity,total_equity)) FROM paper_nav_history WHERE account_id=? AND nav_date<=?",
+                                    (account_id, today_str)).fetchone()[0]
+                portfolio.check_buy(portfolio_guard, acc, all_pos, parsed.canonical_key,
+                                    qty_int, ref_price, total_cost, peak)
             cur_mv = sum(float(r["total_qty"]) * float(r["last_price"]) for r in all_pos)
             equity_est = max(1.0, float(acc["cash"]) + cur_mv)
             existing_mv = float(pos["total_qty"]) * float(pos["last_price"]) if pos else 0.0
@@ -1010,29 +1034,6 @@ def mark_to_market(
     }
 
 
-def _held_stock_risks(positions: list[dict[str, Any]]) -> tuple[set[str], list[str]]:
-    """Missing risk observations cannot be interpreted as a clean balance sheet."""
-    stocks = {p["canonical_key"] for p in positions if not parse_symbol(p["canonical_key"]).is_etf}
-    if not stocks:
-        return set(), []
-    try:
-        from .fundamentals_store import FUNDAMENTAL_TTL_SECONDS, load_fundamentals_df
-
-        rows = load_fundamentals_df(symbols=sorted(stocks)).to_dict("records")
-        now = time.time()
-        valid = {
-            r["symbol"]: r["has_risk_flag"] for r in rows
-            if r.get("source") and r["source"] != "stub"
-            and 0 <= now - float(r.get("updated_ts") or 0) <= FUNDAMENTAL_TTL_SECONDS
-            and isinstance(r.get("has_risk_flag"), bool)
-        }
-        missing = sorted(stocks - valid.keys())
-        return {key for key in stocks if valid.get(key)}, missing
-    except Exception:
-        logger.exception("Fundamental risk check unavailable")
-        return set(), sorted(stocks)
-
-
 def run_auto_quant_rebalance(
     account_id: int,
     pool_id: str = "mixed_all",
@@ -1043,12 +1044,15 @@ def run_auto_quant_rebalance(
     model_type: str = "prism_moe",
     industry_neutralize: bool = True,
     forecast_exit_mode: str = "adaptive",
+    trim_excess: bool = False,
 ) -> dict[str, Any]:
     """Generate and optionally execute an end-to-end quantitative paper rebalance."""
     from .backtest_engine import run_multi_factor_screener
     from .sentiment_service import _recent_trade_date_str, ensure_fresh_sentiment, sentiment_is_fresh
 
-    mode = "active_rotation" if str(rebalance_mode or "").strip() == "active_rotation" else "balanced"
+    if rebalance_mode not in ("balanced", "active_rotation", "adaptive"):
+        raise ValueError("未知的模拟调仓策略")
+    mode = rebalance_mode
     if not 1 <= top_n <= 8:
         raise ValueError("自动调仓持仓数应为 1 至 8")
     if forecast_exit_mode not in ("adaptive", "alert", "half", "full", "off"):
@@ -1115,15 +1119,20 @@ def run_auto_quant_rebalance(
         screener, expected_td=expected_td, model=model_type, pool=pool_id,
         sentiment_ok=sentiment_ok, sent_date=sent_date, stale_positions=stale_positions, meta=meta_gate,
     )
-    fund_risk_syms: set[str] = set()
-    if gate["allow_buy"]:
-        fund_risk_syms, missing = _held_stock_risks(positions)
-        if missing:
-            issue = "持仓基本面风险数据缺失或超过 24 小时，请同步基本面：" + "、".join(missing)
-            gate["reasons"].append(issue)
-            gate["freshness_issues"].append(issue)
-            gate["allow_buy"] = False
-    allow_buy = gate["allow_buy"]
+    held = {p["canonical_key"] for p in positions}
+    symbols = held | ({p["canonical_key"] for p in top_picks} if gate["allow_buy"] else set())
+    try:
+        groups, risk_flags = portfolio.classifications(symbols)
+    except Exception:
+        logger.exception("Industry and fundamental risk data unavailable")
+        groups, risk_flags = {}, set()
+    missing = sorted(held - groups.keys())
+    if missing:
+        issue = "持仓行业或基本面缺失、过期，请同步基本面：" + "、".join(missing)
+        gate["reasons"].append(issue)
+        gate["freshness_issues"].append(issue)
+        gate["allow_buy"] = False
+    fund_risk_syms = risk_flags & held if gate["allow_buy"] else set()
     sent_score = float(latest_sent["sentiment_score"]) if sentiment_ok else None
     if not sentiment_ok:
         cycle_stage = "不可用"
@@ -1131,7 +1140,6 @@ def run_auto_quant_rebalance(
     max_single_pct = float(acc.get("max_single_pct") or 30.0)
     max_total_pct = float(acc.get("max_total_pct") or 85.0)
     def_stop_pct = float(acc.get("default_stop_loss_pct") or 8.0)
-    policy = PortfolioPolicy(rebalance_mode=mode, stop_loss_pct=def_stop_pct)
 
     if sent_score is not None:
         target_total_pct, anti_chase_enabled, regime_note = get_regime_position_cap(
@@ -1146,11 +1154,36 @@ def run_auto_quant_rebalance(
         if meta_gate.get("note"):
             regime_note = f"{regime_note} · {meta_gate['note']}"
 
+    risk = portfolio.build_budget(acc, summary, screener.get("market_risk"), cycle_stage,
+                                  sent_score, target_total_pct, mode)
+    risk["requested_mode"] = mode
+    risk["trim_requested"] = trim_excess
+    mode = risk["effective_mode"]
+    policy = PortfolioPolicy(rebalance_mode=mode, stop_loss_pct=def_stop_pct)
+    target_total_pct = risk["target_pct"]
+    anti_chase_enabled |= risk["regime"] == "overheat"
+    if not risk["valid"]:
+        gate["freshness_issues"].append("缺少有效行情池波动率、广度或市场情绪")
+        gate["reasons"].append(gate["freshness_issues"][-1])
+        gate["allow_buy"] = False
+    if risk["paused"]:
+        gate["reasons"].append("账户净值回撤达到暂停线，禁止开仓和加仓")
+        gate["allow_buy"] = False
+    allow_buy = gate["allow_buy"]
+    risk["can_trim"] = (not gate["freshness_issues"] and valid_meta_gate(meta_gate)
+                        and screener.get("pool_id") == pool_id and screener.get("model_type") == model_type)
+    guard = {"groups": groups, "target_pct": target_total_pct, "date": expected_td,
+             "last_order": snap["orders"][0]["id"] if snap["orders"] else None,
+             "peak": summary["peak_equity"], "drawdown_pct": risk["drawdown_pct"],
+             "settings": {k: float(acc[k]) for k in ("max_industry_pct", "max_single_pct", "max_total_pct",
+                                                       "target_vol_pct", "drawdown_pause_pct", "default_stop_loss_pct")}}
+    equity = float(summary["total_equity"]) or 1.
+    risk["before_pct"] = round(summary["market_value"] / equity * 100, 2)
+    risk["before_groups"] = {k: round(v / equity * 100, 2)
+                             for k, v in portfolio.exposure(positions, groups).items()}
     sell_plan: list[dict[str, Any]] = []
     skipped_t1: list[dict[str, Any]] = []
     hold_diagnostics: list[dict[str, Any]] = []
-    projected_sell_cash = 0.0
-    projected_sold_mv = 0.0
     pos_by_sym: dict[str, dict[str, Any]] = {p["canonical_key"]: p for p in positions}
     with _connect() as conn:
         exiting_syms = {r[0] for r in conn.execute(
@@ -1158,10 +1191,16 @@ def run_auto_quant_rebalance(
                AND source='auto_quant' AND side='sell' AND risk_status='passed'
                AND instr(rationale, '[预测止盈]') > 0""", (account_id, expected_td)
         )}
+        already_trimmed = {r[0] for r in conn.execute(
+            """SELECT canonical_key FROM paper_orders WHERE account_id=? AND trade_date=?
+               AND source='auto_quant' AND side='sell' AND risk_status='passed'
+               AND instr(rationale,?)>0""", (account_id, expected_td, portfolio.TRIM_TAG)
+        )}
+        exiting_syms.update(already_trimmed)
     rank_cutoff = max(6, top_n + policy.rank_buffer)
     deep_rank_cutoff = max(10, top_n + policy.deep_rank_buffer)
     all_ranks = screener["all_ranks"] if allow_buy else {}
-    regime_key = map_sentiment_cycle_to_regime(cycle_stage)
+    regime_key = risk["regime"] if risk["valid"] else map_sentiment_cycle_to_regime(cycle_stage)
     signals = {}
     if positions and forecast_exit_mode != "off":
         decision_at = datetime.fromisoformat(_today_cst()[1])
@@ -1270,8 +1309,6 @@ def run_auto_quant_rebalance(
             )
         elif sell_qty > 0:
             est_val = round(sell_qty * last_px, 2)
-            projected_sell_cash += sell_amounts(last_px, sell_qty, acc, parsed_pos.is_etf)[-1]
-            projected_sold_mv += est_val
             sell_plan.append(
                 {
                     "symbol": sym,
@@ -1284,15 +1321,42 @@ def run_auto_quant_rebalance(
                 }
             )
 
-    equity = float(summary["total_equity"]) or 1.0
-    projected_cash = float(summary["cash"]) + projected_sell_cash
-    projected_mv = max(0.0, float(summary["market_value"]) - projected_sold_mv)
+    if trim_excess and risk["can_trim"]:
+        portfolio.trim_excess(positions, groups, equity, risk, sell_plan, already_trimmed)
+        if risk["trimmed"]:
+            exiting_syms.update(s["symbol"] for s in sell_plan)
+            hold_diagnostics = [h for h in hold_diagnostics if h["symbol"] not in exiting_syms]
+            gate["reasons"].append("本轮主动降险，暂停新增仓位")
+            gate["allow_buy"] = allow_buy = False
+    elif trim_excess:
+        risk["notes"].append("输入校验未通过，已跳过主动降险")
+    projected_cash = float(summary["cash"]) + sum(
+        sell_amounts(s["ref_price"], s["qty"], acc, parse_symbol(s["symbol"]).is_etf)[-1] for s in sell_plan)
+    by_group = portfolio.exposure(positions, groups, sell_plan)
+    projected_mv = sum(by_group.values())
+    equity = max(1., projected_cash + projected_mv)
+    sector_cap = equity * risk["industry_limit_pct"] / 100
+    if risk["valid"] and projected_mv > equity * target_total_pct / 100:
+        risk["unresolved"].append(f"总仓超限 ¥{projected_mv-equity*target_total_pct/100:,.0f}")
+    for group, amount in by_group.items():
+        if group != "待核验" and amount > sector_cap:
+            risk["unresolved"].append(f"{group}超限 ¥{amount-sector_cap:,.0f}")
+    if risk["unresolved"]:
+        if not trim_excess:
+            risk["notes"].append("主动降险未开启，超限不触发额外卖出")
+        elif risk["can_trim"]:
+            risk["notes"].append("超限部分按 1 个百分点缓冲、可卖股数及当日已减仓记录处理")
+            for pos in positions:
+                sym = pos["canonical_key"]
+                if pos["locked_today_qty"] and (by_group[groups[sym]] > sector_cap
+                                               or projected_mv > equity * target_total_pct / 100):
+                    risk["notes"].append(f"{sym} T+1 冻结 {pos['locked_today_qty']} 股")
     cur_pos_pct = (projected_mv / equity) * 100.0
     buy_budget = max(0.0, equity * (target_total_pct / 100.0) - projected_mv)
     buy_budget = min(buy_budget, projected_cash * 0.98) if allow_buy else 0.0
     min_order_notional = max(2000.0, equity * 0.015)
     regime_note = (
-        f"{regime_note} · 当前仓位 {cur_pos_pct:.1f}% / 可用买入预算 ¥{buy_budget:,.0f}"
+        f"{regime_note} · 最终上限 {target_total_pct:.1f}% · 卖后仓位 {cur_pos_pct:.1f}% · 买入预算 ¥{buy_budget:,.0f}"
     )
 
     candidates: list[dict[str, Any]] = []
@@ -1305,6 +1369,13 @@ def run_auto_quant_rebalance(
         if parsed_pick.is_index:
             continue
         if sym in exiting_syms:
+            continue
+        if sym not in groups or sym in risk_flags:
+            risk["skipped"].append(f"{sym} 行业或基本面未核验、存在风险")
+            continue
+        vol = pick.get("ann_vol_20d_pct")
+        if type(vol) not in (float, int) or not math.isfinite(vol) or vol <= 0:
+            risk["skipped"].append(f"{sym} 波动率缺失")
             continue
         ret5 = float(pick.get("ret_5d_pct") or 0.0)
         if anti_chase_enabled and ret5 > policy.anti_chase_5d_pct:
@@ -1319,16 +1390,15 @@ def run_auto_quant_rebalance(
         existing = pos_by_sym.get(sym)
         existing_mv = 0.0 if not existing else float(existing["market_value"])
         if existing_mv >= equity * (max_single_pct * 0.85 / 100.0):
+            risk["skipped"].append(f"{sym} 已接近单标上限")
             continue
         candidates.append(pick)
-        if len(candidates) >= top_n:
-            break
 
     buy_plan: list[dict[str, Any]] = []
     rem_budget = buy_budget
-    slots = len(candidates)
-    for idx, pick in enumerate(candidates):
-        if rem_budget < min_order_notional:
+    slots = min(len(candidates), top_n)
+    for pick in candidates:
+        if len(buy_plan) >= slots or rem_budget < min_order_notional:
             break
         sym = pick["canonical_key"]
         parsed_pick = parse_symbol(sym)
@@ -1341,8 +1411,16 @@ def run_auto_quant_rebalance(
         single_cap_left = max(0.0, equity * (max_single_pct * 0.92 / 100.0) - existing_mv)
         msig = sym_meta_sigs.get(sym)
         boost_mult = 1.15 if (meta_gate.get("active") and msig and msig.get("gate_action") == "boost_buy") else 1.0
-        alloc = min((rem_budget / max(1, slots - idx)) * boost_mult, rem_budget, single_cap_left)
+        group = groups[sym]
+        remaining_sector = max(0., sector_cap - by_group[group])
+        vol_scale = min(1., risk["target_vol_pct"] / pick["ann_vol_20d_pct"])
+        weight_cap = min(target_total_pct / slots * boost_mult, max_single_pct * .92) * vol_scale
+        alloc = min(equity * weight_cap / 100 - existing_mv, rem_budget, single_cap_left, remaining_sector)
+        if remaining_sector < min_order_notional:
+            risk["skipped"].append(f"{sym} {group}剩余额度不足")
+            continue
         if alloc < max(min_order_notional, px * 1.002):
+            risk["skipped"].append(f"{sym} 波动调整后额度不足")
             continue
 
         raw_shares = int(alloc // (px * 1.002))
@@ -1354,6 +1432,7 @@ def run_auto_quant_rebalance(
 
         est_amt = round(qty * px, 2)
         rem_budget -= est_amt
+        by_group[group] += est_amt
         eff_stop_buy = min(def_stop_pct, policy.etf_stop_loss_pct) if parsed_pick.is_etf else def_stop_pct
         eff_tp_buy = min(policy.take_profit_pct, policy.etf_take_profit_pct) if parsed_pick.is_etf else policy.take_profit_pct
         sl_px = round(px * (1.0 - eff_stop_buy / 100.0), dec)
@@ -1371,14 +1450,21 @@ def run_auto_quant_rebalance(
                 "qty": qty,
                 "ref_price": px,
                 "est_amount": est_amt,
-                "score": pick["score"],
+                "industry": group, "ann_vol_20d_pct": pick["ann_vol_20d_pct"],
+                "vol_scale": round(vol_scale, 4), "score": pick["score"],
                 "ret_5d_pct": pick.get("ret_5d_pct"),
                 "stop_loss_price": sl_px,
                 "take_profit_price": tp_px,
-                "reason": f"多因子排名 #{pick['rank']}（评分 {pick['score']} · 5日 {float(pick.get('ret_5d_pct') or 0):+.2f}%{meta_tag}）",
+                "reason": f"多因子排名 #{pick['rank']}（评分 {pick['score']} · 5日 {float(pick.get('ret_5d_pct') or 0):+.2f}%{meta_tag}） · {group} · 波动缩放 {vol_scale:.0%}",
             }
         )
 
+    if allow_buy and not candidates and risk["skipped"]:
+        gate["allow_buy"] = allow_buy = False
+        gate["reasons"].append("候选经行业、仓位及风险过滤后无可买标的")
+    risk["industry_by_symbol"] = groups
+    risk["projected_groups"] = {k: round(v/equity*100, 2) for k,v in by_group.items() if v > 0}
+    risk["projected_pct"] = round(sum(by_group.values())/equity*100, 2)
     executed: list[dict[str, Any]] = []
     blocked: list[dict[str, Any]] = []
     final_snapshot = snap
@@ -1387,7 +1473,7 @@ def run_auto_quant_rebalance(
     # A null result on a non-preview run indicates interrupted execution.
     _, now_iso = _today_cst()
     audit_plan = {
-        "forecast_version": "paired-v1", "forecast_exit_mode": forecast_exit_mode, "forecast_exits": list(signals.values()),
+        "portfolio_risk": risk, "forecast_version": "paired-v1", "forecast_exit_mode": forecast_exit_mode, "forecast_exits": list(signals.values()),
         "mode": mode, "top_n": top_n, "industry_neutralize": industry_neutralize,
         "sentiment_date": sent_date, "sentiment_score": sent_score, "cycle_stage": cycle_stage,
         "factors": [f.get("name") for f in (screener.get("active_factors") or []) if isinstance(f, dict)],
@@ -1421,9 +1507,10 @@ def run_auto_quant_rebalance(
                     take_profit_price=order_req.get("take_profit_price"),
                     source="auto_quant",
                     rationale=f"[量化自动调仓 #{audit_id} · {gate['version']}] {order_req['reason']}",
-                    name=order_req.get("name"),
+                    name=order_req.get("name"), portfolio_guard=guard,
                 )
                 executed.append(res["order"])
+                guard["last_order"] = res["order"]["id"]
                 final_snapshot = res["snapshot"]
             except ValueError as exc:
                 blocked.append({"symbol": order_req["symbol"], "side": order_req["side"], "detail": str(exc)})
@@ -1446,7 +1533,9 @@ def run_auto_quant_rebalance(
                 f"当前总仓位 {cur_pos_pct:.1f}% 已接近今日「{cycle_stage}」情绪控仓上限 {target_total_pct:.0f}%，剩余可用买入预算 ¥{buy_budget:,.0f} 低于最小单笔门槛 ¥{min_order_notional:,.0f}，故不新增买入。"
             )
         elif not candidates:
-            no_trade_reasons.append("候选标的经持仓、退出、防追高及 Meta-Alpha 风控过滤后，无可买入标的。")
+            no_trade_reasons.append("持仓、退出、行业、波动或信号过滤后暂无可买标的。")
+        else:
+            no_trade_reasons.append("动态额度或可买股数不足，保留现金。")
 
     with _connect() as conn:
         final_snapshot["recent_rebalances"] = _recent_rebalances(conn, account_id)
@@ -1459,7 +1548,7 @@ def run_auto_quant_rebalance(
         "regime_moe": screener.get("regime_moe"),
         "policy_parity": screener["backtest"].get("policy_parity") if isinstance(screener.get("backtest"), dict) else None,
         "audit_id": audit_id,
-        "execution_gate": gate,
+        "execution_gate": gate, "portfolio_risk": risk,
         "forecast_exit_mode": forecast_exit_mode,
         "forecast_exits": list(signals.values()),
         "mtm_refreshed": not stale_positions,

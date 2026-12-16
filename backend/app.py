@@ -533,7 +533,7 @@ class QuantScreenRequest(BaseModel):
     force_refresh: bool = False
     industry_neutralize: bool = True
     use_factor_momentum: bool = True
-    rebalance_mode: Literal["balanced", "active_rotation"] = "balanced"
+    rebalance_mode: Literal["balanced", "active_rotation", "adaptive"] = "balanced"
 
 
 class RdEvolutionRequest(BaseModel):
@@ -850,18 +850,22 @@ class PaperMtmRequest(BaseModel):
 
 
 class PaperRiskUpdateRequest(BaseModel):
+    max_industry_pct: float | None = Field(None, ge=5.0, le=100.0)
+    drawdown_pause_pct: float | None = Field(None, ge=2.0, le=50.0)
+    target_vol_pct: float | None = Field(None, ge=5.0, le=60.0)
     max_single_pct: float = Field(30.0, ge=5.0, le=100.0)
     max_total_pct: float = Field(85.0, ge=10.0, le=100.0)
     default_stop_loss_pct: float = Field(8.0, ge=1.0, le=30.0)
 
 
 class PaperAutoTradeRequest(BaseModel):
+    trim_excess: bool = False
     forecast_exit_mode: Literal["adaptive", "off", "alert", "half", "full"] = "adaptive"
     pool_id: Literal["etf_core", "ashare_core", "mixed_all", "ashare_broad", "ashare_peer", "all_local"] = "mixed_all"
     top_n: int = Field(4, ge=1, le=8)
     dry_run: bool = True
     allow_odd_lots: bool = True
-    rebalance_mode: Literal["balanced", "active_rotation"] = "balanced"
+    rebalance_mode: Literal["balanced", "active_rotation", "adaptive"] = "balanced"
     model_type: Literal["prism_moe", "icir", "lgbm"] = "prism_moe"
     industry_neutralize: bool = True
 
@@ -925,10 +929,10 @@ def paper_mtm(account_id: int, req: PaperMtmRequest | None = None):
 @app.post("/api/paper/accounts/{account_id}/risk")
 def paper_update_risk(account_id: int, req: PaperRiskUpdateRequest):
     try:
-        acc = update_account_risk(account_id, req.model_dump())
+        acc = update_account_risk(account_id, req.model_dump(exclude_unset=True))
         return {"account": acc, "snapshot": get_account_snapshot(account_id)}
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(status_code=404 if "不存在" in str(exc) else 400, detail=str(exc)) from exc
 
 
 @app.post("/api/paper/accounts/{account_id}/reset")
@@ -953,6 +957,7 @@ def paper_auto_trade(account_id: int, req: PaperAutoTradeRequest | None = None):
             model_type=payload.model_type,
             industry_neutralize=payload.industry_neutralize,
             forecast_exit_mode=payload.forecast_exit_mode,
+            trim_excess=payload.trim_excess,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
