@@ -83,6 +83,8 @@ class KronosService:
         x_df = hist_slice[["open", "high", "low", "close", "volume", "amount"]].copy()
         x_timestamp = pd.Series(pd.to_datetime(hist_slice["date"]))
         last_date = pd.Timestamp(hist_slice["date"].iloc[-1])
+        from .market_quality import require_uncontested
+        require_uncontested(parsed.canonical_key, str(last_date.date()))
         future_dates = future_sessions(last_date, pred_len)
         y_timestamp = pd.Series(future_dates)
 
@@ -242,6 +244,8 @@ class KronosService:
         x_df = hist_slice[["open", "high", "low", "close", "volume", "amount"]].copy()
         x_timestamp = pd.Series(pd.to_datetime(hist_slice["date"]))
         last_date = pd.Timestamp(hist_slice["date"].iloc[-1])
+        from .market_quality import require_uncontested
+        require_uncontested(parsed.canonical_key, str(last_date.date()))
         future_dates = future_sessions(last_date, max_h)
         y_timestamp = pd.Series(future_dates)
 

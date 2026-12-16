@@ -299,3 +299,182 @@ test("long-window experiment stays independent from frozen strategies and flags 
   assert.match(html,/3.12 个百分点/);
   assert.doesNotMatch(html,/<bad>|<x>|<why>|<gap>|NaN/);
 });
+
+test("P8 shows matched baselines, a non-passing split and escaped period details", () => {
+  const {run} = loadPage();
+  const html = run(`(()=>{
+    const row = {net:16.05,drawdown:-9.06,flat:8,triggers:0,exposure:33.52,
+      deferred:0,stale:0,windows:[23.02,-4.13,-1.6]};
+    const section = {n:26,return_delta:19.64,dd_delta:15.36,
+      stats:{guard:row,market:row,stress:row,half:row,full:row},
+      ledger:[{signal:"2026-08-01",end:"2026-08-10",curve:{guard:16.05,full:-3.59,half:-1.27},
+        reason:"<bad>",net:16,exposure:33,target:35,filled:35}]};
+    return exposureHtml({holdout:section,oos:section,passed:false,
+      sensitivity:{n:6,positive:3,better:4,median:.8,rows:[{offset:0,n:26,gaps:0,net:16.05,full:-3.59,drawdown:-9.06}]},
+      checks:[{label:"分段收益不足",ok:false}],latest:{market_cap:35,reason:"<x>"}});
+  })()`);
+  assert.match(html,/固定半仓/);
+  assert.match(html,/错开调仓日 · 3 \/ 6 组盈利/);
+  assert.match(html,/双倍成本/);
+  assert.match(html,/分段收益不足/);
+  assert.match(html,/未通过全部研究条件/);
+  assert.match(html,/66.48%/);
+  assert.match(html,/polyline/);
+  assert.doesNotMatch(html,/<bad>|<x>|NaN|undefined/);
+  assert.equal(run('exposureHtml(undefined)'),"");
+});
+
+test("P9 only records on request and preserves the displayed ledger after a refused update", async () => {
+  const {run,context} = loadPage();
+  const calls = [];
+  const data = {status:"collecting",asof:"2026-12-02",days:1,catchup:0,version:"shadow-v1",
+    equity:{guard:1000},cash:800,returns:{guard:0,full:-1,half:-.5,stress:-2},drawdown:-1,
+    sleeves:[{id:"core",pool:"ashare_core",horizon:5,status:"持仓中",weight:25,target:50,equity:250,
+      settled:0,invested:0,positive:0,cash:50,pnl:0,reason:"<bad>",positions:{A:200},
+      snapshot:{day:"2026-12-01",picks:[{symbol:"A"},{symbol:"<unsafe>"}],input_hash:"abc"}}],
+    checks:[{ok:false,label:"<unsafe>"}],holdings:[{symbol:"A",groups:2,value:200,weight:20}],
+    curve:[{signal:"day",end:"day2",curve:{guard:0,full:-1,half:-.5}}],windows:[],
+    recent:[{day:"day2",equity:{guard:1000},records:{core:{blocked:["<bad>"],stops:[],exits:{},deferred:[]}}}]};
+  context.fetch=async (url,opts)=>{
+    calls.push([url,opts.method]);
+    return opts.method==="GET" ? {ok:true,json:async()=>data} : {ok:false,json:async()=>({detail:"15:10 后"})};
+  };
+  await run("updateShadow()");
+  const html=run('$("shadow-results").innerHTML');
+  assert.match(html,/前瞻累计净收益/);
+  assert.match(html,/跨组持有 1 只/);
+  assert.match(html,/样本不足/);
+  assert.doesNotMatch(html,/<unsafe>|<bad>|undefined|NaN|留出期/);
+  await run("updateShadow(true)");
+  assert.deepEqual(calls,[["/api/quant/shadow","GET"],["/api/quant/shadow","POST"]]);
+  assert.equal(run('$("shadow-results").innerHTML'),html);
+  assert.match(run('$("shadow-status").textContent'),/15:10/);
+  assert.equal(run('$("shadow-run").disabled'),false);
+});
+
+test("P10 shows budget gaps, rollback, ranking changes and escaped audit messages", () => {
+  const {run,context} = loadPage();
+  context.policy = {start:"2026-12-01",rollback:{day:"day",reason:"<bad>"},dynamic:900,
+    reference:1000,excess:-10,cash:100,reserve:40,rows:[{key:"ashare_peer-5",stage:"paused",
+    samples:12,metrics:{prior:.11,ic:-.02,net:-.02,half:-.01},latest:{ic:null,n:15},
+    value:200,weight:22.22,target:225,reason:"<bad>"}],log:[{day:"day",key:null,detail:"<unsafe>"}]};
+  const html = run("allocationHtml(policy)");
+  assert.match(html,/已触发回滚/);
+  assert.match(html,/0.110 → -0.020/);
+  assert.match(html,/等待已锁定资金/);
+  assert.match(html,/IC 无效/);
+  assert.doesNotMatch(html,/<bad>|<unsafe>|NaN|undefined/);
+  assert.equal(run("allocationHtml(null)"), "");
+});
+
+test("P11 distinguishes current and projected losses and handles missing industry or return samples", () => {
+  const {run, context} = loadPage();
+  context.overlay = {start:"2026-12-15",guarded:1000,base:1000,excess:0,reserve:500,active:.5,
+    planned:.5,limit:.06,market:{day:"today",regime:"<bad>",size:60,mapped:0,rotation:[]},
+    current:[{ratio:.095}],projected:[{scenario:"单股",ratio:.095,name:"<bad>",loss:95}],
+    last:{day:"today",scale:0},rows:[{key:"ashare_peer-10",guarded:0,base:500,reason:"<bad>"}],
+    pairs:[{a:"ashare_core-5",b:"ashare_peer-10",overlap:.8,samples:3,corr:null,flag:true}]};
+  const html = run("riskOverlayHtml(overlay)");
+  assert.match(html,/9.50% → 9.50%/);
+  assert.match(html,/已有持仓压力超限/);
+  assert.match(html,/不执行轮动减配/);
+  assert.match(html,/样本或波动不足/);
+  assert.match(html,/1 对触发/);
+  assert.doesNotMatch(html,/<bad>|undefined|NaN/);
+  context.overlay.market.rotation=[{name:"<industry>",count:4,delta:.02,excess:.01,direction:"升温"}];
+  const sector = run("riskOverlayHtml(overlay)");
+  assert.match(sector,/1 个升温/);
+  assert.doesNotMatch(sector,/<industry>|NaN/);
+  assert.match(run("riskOverlayHtml(null)"),/下次收盘/);
+});
+
+test("P12 renders order costs, T+1 and deferred positions without injecting stock names", () => {
+  const {run,context} = loadPage();
+  context.fills = {start:"2026-12-15",cash:900,equity:1000,reference:1100,excess:-.01,pending:1,
+    utilization:null,rules:{window:20,participation:.001,slip_bps:5,minimum:5},
+    totals:{commission:5,tax:1,slip:2,impact:3,orders:2,fills:1,partial:0,delayed:1,skipped:0},
+    positions:[{symbol:"<bad>",key:"ashare_core-5",entry:"day",left:0,qty:100,value:100}],
+    recent:[{day:"day",key:"ashare_core-5",symbol:"<bad>",side:"卖",qty:0,price:null,gross:0,
+      commission:0,tax:0,slip:0,impact:0,reason:"开盘跌停 <unsafe>"}]};
+  const html = run("executionHtml(fills)");
+  assert.match(html,/T\+1/);
+  assert.match(html,/开盘跌停/);
+  assert.match(html,/延期退出/);
+  assert.match(html,/待入场/);
+  assert.match(html,/0.10%/);
+  assert.doesNotMatch(html,/<unsafe>|<bad>|undefined|NaN/);
+  assert.match(run("executionHtml(null)"),/下次收盘/);
+});
+
+test("P13 local and remote quality checks are distinct and errors preserve the last report", async () => {
+  const {run,context} = loadPage();
+  const calls=[];
+  context.fetch=async (url,opts)=>{
+    calls.push([url,opts.method]);
+    if (opts.method==="POST") return {ok:false,json:async()=>({detail:"15:10 后"})};
+    return {ok:true,json:async()=>({size:2,blocked:1,confirmed:0,single:1,corrected:1,warnings:0,
+      day:"2026-12-15",rows:[{symbol:"<bad>",source:"sina",errors:["<script>"],notes:[]},
+        {symbol:"A",source:"tencent",close:2,corrected_volume:true,errors:[],notes:[]}]})};
+  };
+  await run("updateMarketQuality()");
+  const html=run('$("quality-results").innerHTML');
+  assert.match(html,/已换算为股/);
+  assert.match(html,/单源待核/);
+  assert.doesNotMatch(html,/<bad>|<script>|NaN|undefined/);
+  await run("updateMarketQuality(true)");
+  assert.deepEqual(calls,[["/api/quant/market-quality","GET"],["/api/quant/market-quality","POST"]]);
+  assert.equal(run('$("quality-results").innerHTML'),html);
+  assert.equal(run('$("quality-cross").disabled'),false);
+  assert.match(run('$("quality-status").textContent'),/15:10/);
+  assert.match(run('settlementBasisHtml({base_close:10,settlement_base:9})'),/9.0000/);
+  assert.equal(run('settlementBasisHtml({base_close:10})'),"");
+});
+
+test("P14 audit explains dependencies, retry time, reused work and sanitized failures", () => {
+  const {run,context}=loadPage();
+  context.audit = {elapsed_ms:1590,attempt:2,fail_count:2,retry_at:"2026-12-15T16:20:00+08:00",
+    included:["settle_review"],steps:{
+      market_quality:{ok:false,error:"<bad>",elapsed_ms:1000},
+      daily_evolution:{ok:false,blocked_by:["market_quality"]},
+      monitor_scan:{ok:true,reused:true}}};
+  const html = run("pipelineAuditHtml(audit)");
+  assert.match(html,/等待 行情核验/);
+  assert.match(html,/16:20:00/);
+  assert.match(html,/1.59 秒/);
+  assert.match(html,/成功 · 沿用/);
+  assert.doesNotMatch(html,/<bad>|NaN|undefined/);
+  assert.equal(run("pipelineAuditHtml({steps:{}})"),"");
+});
+
+test("P15 reports pending samples, protects logs and compares matched outcomes", () => {
+  const {run,context} = loadPage();
+  context.report = {state:"retry", retry_at:"2026-12-15T16:05:00+08:00", interface_only:true,
+    shadow:{rollback:{reason:"<warning>"}}, issues:["<invalid>"], recent:[{day:"2026-12-15",attempt:1,
+      elapsed_ms:1500,failed:["market_quality"],reasons:{market_quality:"<bad>"},blocked:["daily_evolution"]}],
+    pairs:[{horizon:5,n:0},{horizon:10,n:7,seed:{n:7,win:52,drawdown:-4,net:6},
+      icir:{n:7,win:41,drawdown:-5,net:2},gap:-4,route:"seed",wins:2}]};
+  const html = run("researchStatusHtml(report)");
+  assert.match(html,/等待结算/);
+  assert.match(html,/回退至种子/);
+  assert.match(html,/-4 个百分点/);
+  assert.match(html,/16:05/);
+  assert.match(html,/仅工作台打开时/);
+  assert.doesNotMatch(html,/<warning>|<invalid>|<bad>|NaN|undefined/);
+});
+
+test("P15 tab lease closes on pagehide and reconnects after restoration", () => {
+  const {run,context} = loadPage();
+  const events = {}, urls = [];
+  context.window.crypto = {getRandomValues: a => a.fill(1)};
+  context.window.addEventListener = (key, fn) => { events[key] = fn; };
+  context.fetch = url => { urls.push(url); return Promise.resolve({ok:false}); };
+  context.navigator = {sendBeacon: url => urls.push(url)};
+  context.setInterval = fn => { events.tick = fn; };
+  run("connectResearchSession()");
+  events.pagehide();
+  events.tick();
+  assert.equal(urls.length,2);
+  assert.equal(urls[1],urls[0]+"&close=true");
+  events.pageshow();
+  assert.equal(urls[2],urls[0]);
+});

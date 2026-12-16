@@ -2776,7 +2776,7 @@ async function loadReviewDashboard() {
             return `<tr>
               <td>#${r.id}</td>
               <td><b>${escapeHtml(r.name || "")}</b><br><span class="muted">${escapeHtml(r.symbol)}</span></td>
-              <td>${r.base_date}<br><span class="muted">${basePxText}</span></td>
+              <td>${r.base_date}<br><span class="muted">${basePxText}</span>${settlementBasisHtml(r)}</td>
               <td>${r.target_date}<br><span class="muted">${r.horizon_days || "--"}天周期</span></td>
               <td>${dirLabel}</td>
               <td>${engineBadgeHtml(r.source_engine, r.engine_family)}</td>
@@ -3029,6 +3029,73 @@ function renderLab(data) {
     <div class="muted">最新行业分组可覆盖 ${Number(c.eligible)}/${Number(data.size)} 只 · ${Number(c.groups)} 组 · 有行业快照 ${Number(c.industry_days)} 日。${data.same_factors ? "当前活跃因子与种子因子相同，暂不能衡量因子进化的增益。" : ""}</div>`;
 }
 
+function exposureCurve(section, title="留出期累计净收益") {
+  const pts = section.ledger;
+  if (!pts.length) return "";
+  const lines = [["full","原融合","#a5b0c6"],["half","固定半仓","#63cbb6"],["guard","择时与回撤控制","#f3ca78"]];
+  const values = pts.flatMap(p=>lines.map(([k])=>Number(p.curve[k])));
+  const low = Math.min(-1,...values), high = Math.max(1,...values);
+  const y = v => 12 + (high-v)/(high-low)*132;
+  const x = i => 64+610*i/pts.length;
+  const grid = [high,0,low].map((v,i)=>`<path d="M64 ${y(v)} H674" stroke="#ffffff28" stroke-dasharray="${i===1?"5 3":"0"}"/>
+    <text x="55" y="${[16,80,147][i]}" fill="#bcb4a5" text-anchor="end">${i===1?"":v.toFixed(1)+"%"}</text>`).join("");
+  const paths = lines.map(([k,label,color])=>{
+    const points = [0,...pts.map(p=>Number(p.curve[k]))];
+    return `<polyline fill="none" stroke="${color}" stroke-width="${k==="guard"?2.6:1.6}" stroke-linejoin="round"
+      points="${points.map((v,i)=>x(i)+","+y(v)).join(" ")}"/>
+      ${pts.map((p,i)=>`<circle cx="${x(i+1)}" cy="${y(points[i+1])}" r="2.4" fill="${color}"><title>${escapeHtml(p.end)} · ${label} ${labNumber(points[i+1])}%</title></circle>`).join("")}`;
+  }).join("");
+  return `<div class="exposure-chart"><div class="lab-summary"><b>${escapeHtml(title)}</b>
+    ${lines.map(([,label,color])=>`<span style="color:${color}">● ${label}</span>`).join("")}</div>
+    <svg viewBox="0 0 690 174" role="img" aria-label="${escapeHtml(title)}对比">
+      ${grid}${paths}<text x="64" y="166">${escapeHtml(pts[0].signal)}</text>
+      <text x="674" y="166" text-anchor="end">${escapeHtml(pts.at(-1).end)}</text>
+    </svg></div>`;
+}
+
+function exposureHtml(e) {
+  if (!e) return "";
+  if (!e.holdout || !e.oos) return '<p class="budget-warnings">控仓验证样本不足</p>';
+  const pct = v => v == null ? "—" : Number(v).toFixed(2)+"%";
+  const hold = e.holdout;
+  const risk = hold.stats.guard;
+  const shift = e.sensitivity;
+  const phases = shift?.n ? `<details><summary>错开调仓日 · ${Number(shift.positive)} / ${Number(shift.n)} 组盈利 · 收益中位数 ${pct(shift.median)}</summary>
+    <div class="muted">仅改变留出期第一个信号日，${Number(shift.better)} 组跑赢同期原融合。各组使用重叠行情，不能当作独立验证。未择优切换。</div>
+    <div class="lab-grid"><table><thead><tr><th>推迟交易日</th><th>配对期数</th><th>共同排除</th><th>原融合</th><th>控仓收益</th><th>控仓回撤</th></tr></thead>
+    <tbody>${shift.rows.map(r=>`<tr><td>${Number(r.offset)}</td><td>${Number(r.n)}</td><td>${Number(r.gaps)}</td><td>${pct(r.full)}</td><td>${pct(r.net)}</td><td>${pct(r.drawdown)}</td></tr>`).join("")}</tbody></table></div>
+    </details>` : "";
+  const names = {full:"原融合",half:"固定半仓",market:"仅市场择时",guard:"择时与回撤控制",stress:"控仓 · 双倍成本"};
+  const rows = Object.entries(names).map(([mode,name])=>{
+    const h=hold.stats[mode], o=e.oos.stats[mode];
+    return `<tr class="${mode==="guard"?"ensemble-row":""}"><td>${name}</td><td>${pct(o.net)}</td><td>${pct(o.drawdown)}</td>
+      <td class="lab-final">${pct(h.net)}</td><td>${pct(h.drawdown)}</td><td>${pct(h.exposure)}</td><td>${Number(h.flat)} / ${hold.n}</td>
+      <td>${Number(h.triggers)}</td></tr>`;
+  }).join("");
+  const history = (label,section) => `<details><summary>${label}逐期记录 · ${Number(section.n)} 期</summary>
+    <div class="lab-grid"><table><thead><tr><th>信号日</th><th>广度 / 波动</th><th>目标 / 成交仓位</th><th>期内均仓</th><th>本期净收益</th><th>仓位依据</th><th>触发 / 最后卖出</th></tr></thead>
+      <tbody>${section.ledger.map(r=>`<tr><td>${escapeHtml(r.signal)}</td><td>${pct(r.breadth)} / ${pct(r.volatility)}</td>
+        <td>${pct(r.target)} / ${pct(r.filled)}</td><td>${pct(r.exposure)}</td><td>${pct(r.net)}</td><td>${escapeHtml(r.reason)}</td>
+        <td>${escapeHtml(r.stop || "—")} / ${escapeHtml(r.last_sale || "—")}</td></tr>`).join("")}</tbody></table></div></details>`;
+  return `<section class="portfolio-budget exposure-report">
+    <div class="budget-head"><strong>控仓与盈利验证 · 状态融合</strong>
+      <span>${e.passed ? "达到研究条件" : "未通过全部研究条件"} · 仅回放</span></div>
+    <div class="budget-stats">
+      <div>留出控仓净收益<b>${pct(risk.net)}</b></div><div>相对原融合<b>${labNumber(hold.return_delta)} 个百分点</b></div>
+      <div>最大回撤改善<b>${labNumber(hold.dd_delta)} 个百分点</b></div><div>留出平均现金<b>${pct(100-risk.exposure)}</b></div>
+    </div>
+    <div class="exposure-split">${exposureCurve(hold)}<div class="exposure-checks">
+      ${e.checks.map(c=>`<div class="${c.ok?"passed":"pending"}">${c.ok?"✓":"×"}　${escapeHtml(c.label)}</div>`).join("")}
+      <div class="muted">留出三段收益　${risk.windows.map(pct).join(" / ")}</div></div></div>
+    <div class="lab-grid"><table><thead><tr><th>方案</th><th>样本外收益</th><th>样本外回撤</th><th>留出收益</th><th>留出回撤</th><th>留出均仓</th><th>留出空仓期</th><th>留出触发数</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <div class="muted">回撤按每日收盘和期末卖出后净值计算。达到 10% 是退出信号，跳空或无法成交可能使实际回撤更大。现金收益按零计。最新市场仓位上限 ${pct(e.latest.market_cap)}（${escapeHtml(e.latest.reason)}），未计账户风控。</div>
+    <div class="muted">留出控仓路径 · 延迟退出 ${Number(risk.deferred)} 次 · 缺价沿用前值 ${Number(risk.stale)} 次</div>
+    <div class="muted">本次复用 P7 已查看过的历史留出期，六项检查只用于筛选研究方案。尚无独立前瞻验证。</div>
+    ${phases}${history("留出",hold)}${history("样本外",e.oos)}
+    <details><summary>空仓与恢复规则</summary>高波动回落，或站上 20 日均线的比例不超过 35% 且 20 日平均收益为负时空仓。按状态和 18% 年化波动预算控制仓位。回撤达到 5% 后下期预算减半，达到 10% 后尝试次日开盘退出，空仓一期。连续两日上行且广度恢复后最多用 25% 仓位试仓，试仓再亏 3% 则重新暂停。两段独立起算，固定规则只用于历史实验。</details>
+  </section>`;
+}
+
 function renderEnsemble(data) {
   const n = v => v == null ? "—" : Number(v).toFixed(3);
   const change = (v,unit="%") => v == null ? "—" :
@@ -3065,6 +3132,7 @@ function renderEnsemble(data) {
     <div class="muted">各期选前五只，按同一组非重叠日期扣费复利，回撤按期末净值计算。评级另用 P6 连续调仓验证，DSR 按 ${Number(data.trials)} 次试验校正，评级不代表绝对收益为正。</div>
     ${data.gaps.length ? `<details class="budget-warnings"><summary>共同排除 ${data.gaps.length} 期 · 结果可能有偏差</summary>
       ${data.gaps.map(g=>escapeHtml(g.day+" · "+g.reason)).join("<br>")}</details>` : ""}
+    ${exposureHtml(data.exposure)}
     <div class="ensemble-panels"><section><strong>最新融合权重</strong>${weights}
       <div class="muted">近 120 个成熟截面中同状态 ${Number(data.similar)} 个。少于 20 个时仅用整体表现。</div></section>
       <section><strong>各状态相对等权的平均差 · 全部配对期</strong>${regimes}</section></div>
@@ -3088,7 +3156,7 @@ async function updateLab(mode="history") {
   if (run) {
     labBusy = true;
     controls.forEach(id => $(id).disabled = true);
-    status.textContent = extended ? "正在核验长样本并逐窗训练六组模型，首次同步需稍候…" : "正在验证四组模型，期间不会下单或切换模型…";
+    status.textContent = extended ? "正在核验长样本、逐窗训练模型并回放五组仓位方案，首次同步需稍候…" : "正在验证四组模型，期间不会下单或切换模型…";
     $("lab-results").innerHTML = "";
   }
   try {
@@ -3113,6 +3181,246 @@ async function updateLab(mode="history") {
       controls.forEach(id => $(id).disabled = false);
       labBusy = false;
     }
+  }
+}
+
+function shadowHtml(d) {
+  const esc = escapeHtml;
+  const money = value => Number(value).toLocaleString("zh-CN", {minimumFractionDigits:2,maximumFractionDigits:2});
+  const pct = value => value == null ? "—" : Number(value).toFixed(2)+"%";
+  const name = s => (s.pool === "ashare_core" ? "核心" : "同业") + " · " + Number(s.horizon) + " 日";
+  const verdict = {collecting:"样本不足",observing:"未通过全部检查",passed:"通过研究检查"}[d.status];
+  const stats = [["控仓权益（元）",money(d.equity.guard)],["可用现金（元）",money(d.cash)],
+    ["控仓净收益",pct(d.returns.guard)],["日终最大回撤",pct(d.drawdown)],
+    ["原融合",pct(d.returns.full)],["固定半仓",pct(d.returns.half)],["控仓双倍成本",pct(d.returns.stress)]];
+  const groups = d.sleeves.map(s => `<div>
+    <div class="lab-summary"><strong>${name(s)}</strong><span>${esc(s.status)}</span></div>
+    <b>¥ ${money(s.equity)}</b>
+    <div>资金占比 ${pct(s.weight)} · 目标仓位 ${pct(s.target)}</div>
+    <div>已结算 ${Number(s.settled)} 期 · 成交 ${Number(s.invested)} · 盈利 ${Number(s.positive)}</div>
+    <progress max="12" value="${Math.min(12,Number(s.invested))}" aria-label="${name(s)}样本进度"></progress>
+    <div>上期 ${pct(s.last_return)} · 预计退出 ${esc(s.due || "待定")}</div>
+    ${s.snapshot.day ? `<details class="lab-method"><summary>${esc(s.snapshot.day)} 冻结名单与持仓</summary>
+      ${esc(s.snapshot.regime)} · ${esc(s.reason)}<br>现金 ¥ ${money(s.cash)} · 累计盈亏 ¥ ${money(s.pnl)}
+      ${s.snapshot.picks.map(p=>`<div class="lab-summary"><span>${esc(p.symbol)}</span><span>${s.positions[p.symbol] == null ? "未持有" : "¥ "+money(s.positions[p.symbol])}</span></div>`).join("")}
+      行情摘要 ${esc(s.snapshot.input_hash.slice(0,12))}</details>` : ""}
+    </div>`).join("");
+  const holdings = d.holdings.map(h => `<tr><td>${esc(h.symbol)}</td><td>${Number(h.groups)} 组</td>
+    <td>${money(h.value)}</td><td>${pct(h.weight)}</td></tr>`).join("");
+  const checks = d.checks.map(c => `<div>${c.ok ? "✓" : "○"} ${esc(c.label)}</div>`).join("");
+  const rows = d.recent.map(e => {
+    const details = d.sleeves.flatMap(s => {
+      const r = e.records[s.id];
+      if (!r) return [];
+      const parts = [];
+      if (r.blocked.length) parts.push("未入场 "+r.blocked.join("、"));
+      if (r.stops.includes("guard")) parts.push("触发回撤控制");
+      const delayed = r.deferred.filter(([m])=>m==="guard").map(([,sym])=>sym);
+      if (delayed.length) parts.push("延期 "+delayed.join("、"));
+      if (r.exits.guard) parts.push("退出 "+r.exits.guard.join("、"));
+      if (r.returns) parts.push("结算 "+pct(100*r.returns.guard));
+      return parts.length ? [name(s)+"　"+esc(parts.join(" · "))] : [];
+    });
+    return `<tr><td>${esc(e.day)}${e.catchup?" · 补算":""}</td><td>${money(e.equity.guard)}</td><td>${details.join("<br>") || "日终估值"}</td></tr>`;
+  }).join("");
+  return `<div class="lab-summary"><strong>${verdict}</strong>
+      <span>${d.asof ? "截至 "+esc(d.asof)+" · 已估值 "+Number(d.days)+" 日 · 含补算 "+Number(d.catchup)+" 日" : "尚未开始 · 首次记录仅冻结名单"}</span></div>
+    <div class="budget-stats">${stats.map(([k,v])=>`<div>${k}<b>${v}</b></div>`).join("")}</div>
+    <div class="budget-stats shadow-groups">${groups}</div>
+    ${holdings ? `<details class="lab-method"><summary>合并持仓 · ${d.holdings.length} 只 · 跨组持有 ${d.holdings.filter(h=>h.groups>1).length} 只 · 最大单股占比 ${pct(d.holdings[0].weight)}</summary>
+      <div class="lab-grid"><table><thead><tr><th>股票</th><th>持有组数</th><th>市值（元）</th><th>占组合权益</th></tr></thead><tbody>${holdings}</tbody></table></div></details>` : ""}
+    ${exposureCurve({ledger:d.curve}, "前瞻累计净收益")}
+    <details class="lab-method"><summary>稳定性检查 · 每组至少结算 12 个有成交的周期</summary>${checks}
+      ${d.windows.length === 3 ? "三段净收益　"+d.windows.map(pct).join(" / ") : ""}
+      <div>${esc(d.version)} · ${esc(d.fingerprint?.slice(0,16) || "待冻结")}</div></details>
+    ${rows ? `<details class="lab-method"><summary>最近 20 个交易日 · 控仓记录</summary>
+      <div class="lab-grid"><table><thead><tr><th>日期</th><th>权益（元）</th><th>执行情况</th></tr></thead><tbody>${rows}</tbody></table></div></details>` : ""}`;
+}
+
+function allocationHtml(p) {
+  if (!p) return "";
+  const money = x => Number(x).toLocaleString("zh-CN", {minimumFractionDigits:2, maximumFractionDigits:2});
+  const names = {collecting:"采集中",normal:"常规",watch:"减半观察",paused:"暂停",probe:"半额试运行",strong:"可增配"};
+  const label = k => k ? (k.startsWith("ashare_core-") ? "核心" : "同业")+" · "+Number(k.split("-").at(-1))+" 日" : "组合";
+  const status = p.rollback ? "已触发回滚" : p.activated ? "动态分配中" : p.start ? "跟踪原组合" : "待首次记账";
+  const stats = [["动态权益（元）",money(p.dynamic)],["同期对照（元）",money(p.reference)],
+    ["收益差（百分点）",labNumber(p.excess)],["现金合计（元）",money(p.cash)],["其中未分配（元）",money(p.reserve)]];
+  const rows = p.rows.map(r => {
+    const m = r.metrics;
+    const ic = m ? Number(m.prior).toFixed(3)+" → "+Number(m.ic).toFixed(3) : "—";
+    return `<tr><td>${label(r.key)}</td><td>${names[r.stage]}</td><td>${Number(r.samples)} / 12</td>
+      <td>${ic}</td><td>${m ? labNumber(100*m.net)+"% / "+labNumber(100*m.half)+"%" : "—"}</td>
+      <td>${money(r.value)} · ${Number(r.weight).toFixed(1)}%</td><td>${money(r.target)}</td></tr>`;
+  }).join("");
+  const reasons = p.rows.map(r=>`<div>${label(r.key)}　${escapeHtml(r.reason)}
+    ${r.latest ? " · 最近排名覆盖 "+Number(r.latest.n || 0)+" 只，IC "+(r.latest.ic == null ? "无效" : Number(r.latest.ic).toFixed(3)) : ""}</div>`).join("");
+  const log = p.log.map(e=>`<div>${escapeHtml(e.day)}　${label(e.key)}　${escapeHtml(e.detail)}
+    ${e.amount == null ? "" : (e.amount > 0 ? "+" : "")+money(e.amount)+" 元"}</div>`).join("");
+  const pending = p.rows.some(r=>Math.abs(r.target-r.value)>.01);
+  return `<section class="shadow-policy">
+    <div class="lab-summary"><strong>动态预算对照 · ${status}</strong>
+      <span>${escapeHtml(p.start || "尚未开始")} · 独立核算，不叠加到上方权益</span></div>
+    ${p.rollback ? `<p class="budget-warnings">${escapeHtml(p.rollback.day)} · ${escapeHtml(p.rollback.reason)}。
+      动态分配已停止，${pending ? "等待已锁定资金结算后逐步恢复对照权重" : "已恢复同期对照权重"}。评级仅供观察。</p>` : ""}
+    <div class="budget-stats">${stats.map(([k,v])=>`<div>${k}<b>${v}</b></div>`).join("")}</div>
+    <div class="lab-grid"><table><thead><tr><th>组合</th><th>评级</th><th>有效期数</th><th>排名 IC<small>前六期 → 近六期</small></th>
+      <th>近六期净收益<small>控仓 / 固定半仓</small></th><th>当前预算（元）</th><th>目标预算（元）</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <details class="lab-method"><summary>评级依据与最近调整（${p.log.length}）</summary>
+      ${reasons}<hr>${log || "尚无调整记录"}</details>
+    <details class="lab-method"><summary>分配、恢复与回滚规则</summary>
+      排名 IC 衡量冻结分数与随后收益的排序相关性。每组至少 12 期有成交且排名有效才评级。
+      暂停时保留原组合跟踪，恢复需先通过三期观察，再半额试运行三期。增配仅使用其他组释放的预算。
+      首次调配后，相对对照的权益比从高点回落 3%，或动态权益从高点回落 8%，即停止动态分配。
+      只在结算后调整未锁定资金，补算日不调仓，回滚保留历史盈亏。
+    </details>
+  </section>`;
+}
+
+function riskOverlayHtml(r) {
+  if (!r) return '<div class="lab-method">组合风险与行业轮动 · 下次收盘记账后开始独立对照</div>';
+  const esc = escapeHtml;
+  const m = r.market;
+  const money = x => Number(x).toLocaleString("zh-CN", {minimumFractionDigits:2,maximumFractionDigits:2});
+  const pct = x => x == null ? "—" : (100*x).toFixed(2)+"%";
+  const group = k => (k.startsWith("ashare_core-") ? "核心" : "同业")+" · "+Number(k.split("-").at(-1))+" 日";
+  const stats = [["市场状态",esc(m.regime)],["站上 20 日均线",pct(m.breadth)],["20 日平均涨跌",pct(m.trend)],
+    ["年化波动估算",pct(m.vol)],["风险组合（元）",money(r.guarded)],["同期对照（元）",money(r.base)],
+    ["收益差（百分点）",labNumber(r.excess)]];
+  const links = r.pairs.map(p=>`<tr><td>${group(p.a)} / ${group(p.b)}</td><td>${Number(p.samples)}</td>
+    <td>${p.corr == null ? "样本或波动不足" : Number(p.corr).toFixed(3)}</td><td>${pct(p.overlap)}</td>
+    <td>${p.flag ? "相关或重叠偏高" : "未触发"}</td></tr>`).join("");
+  const rotation = m.rotation.map(s=>`<tr><td>${esc(s.name)}</td><td>${Number(s.count)}</td>
+    <td>${labNumber(s.delta*100)}</td><td>${labNumber(s.excess*100)}</td><td>${esc(s.direction)}</td></tr>`).join("");
+  const budgets = r.rows.map(b=>`<tr><td>${group(b.key)}</td><td>${esc(b.day || "待冻结")}</td>
+    <td>${money(b.base)}</td><td>${money(b.guarded)}</td><td>${esc(b.reason)}</td></tr>`).join("");
+  const pressure = r.projected.map((p,i)=>`<div><span>${esc(p.scenario)}</span>
+      <b>${pct(r.current[i].ratio)} → ${pct(p.ratio)}</b>
+      <meter min="0" max="${Math.max(Number(r.limit),p.ratio)}" value="${Number(p.ratio)}" aria-label="预计损失率"></meter>
+      <span>${esc(p.name)}　预计损失 ¥ ${money(p.loss)}</span></div>`).join("");
+  const breached = r.current.some(s=>s.ratio > r.limit+1e-9);
+  return `<section class="shadow-policy">
+    <div class="lab-summary"><strong>组合风险与行业轮动</strong><span>${esc(m.day)} · 同业池 ${Number(m.size)} 只 · 行业覆盖 ${Number(m.mapped)} 只</span></div>
+    <div class="budget-stats">${stats.map(([k,v])=>`<div>${k}<b>${v}</b></div>`).join("")}</div>
+    <div class="lab-summary"><strong>压力损失 · 当前 → 预计入场后</strong><span>仓位 ${pct(r.active)} → ${pct(r.planned)} · 假设损失上限 ${pct(r.limit)}</span></div>
+    <div class="budget-stats shadow-pressure">${pressure}</div>
+    ${breached ? '<p class="budget-warnings">已有持仓压力超限，新开仓预算暂停，存量按原计划退出。</p>' : ""}
+    <div class="lab-summary">未分配现金 ¥ ${money(r.reserve)} · ${r.last ? "最近冻结 "+esc(r.last.day)+"，压力检查后保留新增仓位的 "+pct(r.last.scale) : "等待下次冻结"}</div>
+    <details class="lab-method"><summary>行业活跃度 · ${m.rotation.filter(s=>s.direction==="升温").length} 个升温，${m.rotation.filter(s=>s.direction==="降温").length} 个降温</summary>
+      收盘价乘成交量估算活跃度，比较近 5 日与此前 20 日的成交占比。相对涨跌以同业池为基准，不能据此推断资金净流入。
+      ${rotation ? `<div class="lab-grid"><table><thead><tr><th>行业</th><th>样本数</th><th>占比变化（百分点）</th><th>5 日相对涨跌（百分点）</th><th>方向</th></tr></thead><tbody>${rotation}</tbody></table></div>` : "当前有效行情或行业覆盖不足，不执行轮动减配。"}</details>
+    <details class="lab-method"><summary>策略相关性与重叠 · ${r.pairs.filter(p=>p.flag).length} 对触发</summary>
+      最近 60 个估值日，至少 20 个共同持仓日计算收益相关性。冻结日包含待入场的等权候选名单。
+      ${links ? `<div class="lab-grid"><table><thead><tr><th>策略组合</th><th>配对日</th><th>相关系数</th><th>重叠权重</th><th>提示</th></tr></thead><tbody>${links}</tbody></table></div>` : "可比较的组合不足两组。"}</details>
+    <details class="lab-method"><summary>四组预算与限制原因 · 独立记账</summary>
+      自 ${esc(r.start)} 起跟随动态预算权重，仅在新冻结时调整。压力测试按计划全额成交估算，未分类股票归入同一行业。情景损失不代表实际损失上限。
+      <div class="lab-grid"><table><thead><tr><th>组合</th><th>冻结日</th><th>同期对照（元）</th><th>风险组合（元）</th><th>冻结依据</th></tr></thead><tbody>${budgets}</tbody></table></div></details>
+  </section>`;
+}
+
+function marketQualityHtml(data) {
+  const source = s => ({sina:"新浪",tencent:"腾讯"})[s] || "—";
+  const stats = [["研究股票池",data.size],["双源价格通过",data.confirmed],["单源待核",data.single],
+    ["需拦截或补齐",data.blocked],["有提示",data.warnings],["旧缓存单位已修正",data.corrected]];
+  const rows = data.rows.map(row=>{
+    const c = row.check;
+    const result = row.errors.length ? "拦截" : c ? "通过" : "单源";
+    const notes = [...row.errors,...row.notes];
+    if (row.corrected_volume) notes.push("已换算为股");
+    return `<tr><td>${escapeHtml(row.symbol)}</td><td>${source(row.source)}</td>
+      <td>${row.close == null ? "—" : Number(row.close).toFixed(2)}</td>
+      <td>${c ? source(c.secondary)+" · "+Number(c.peer_close).toFixed(2) : "—"}</td>
+      <td>${c ? Number(c.gap_pct).toFixed(3)+"%" : "—"}</td>
+      <td>${c ? escapeHtml(c.checked_at.slice(11,19)) : "—"}</td>
+      <td class="${row.errors.length ? "lab-gain" : ""}">${result}</td>
+      <td>${escapeHtml(notes.join(" · ") || "—")}</td></tr>`;
+  }).join("");
+  return `<div class="budget-stats">${stats.map(([k,v])=>`<div>${k}<b>${Number(v)}</b></div>`).join("")}</div>
+    <details class="lab-method" ${data.blocked ? "open" : ""}><summary>逐股核对 · ${escapeHtml(data.day)} · 异常优先</summary>
+    <div class="lab-grid"><table><thead><tr><th>股票</th><th>主源</th><th>收盘价</th><th>对照源</th>
+    <th>价差</th><th>核对时间</th><th>结果</th><th>说明</th></tr></thead><tbody>${rows}</tbody></table></div></details>`;
+}
+
+async function updateMarketQuality(online=false) {
+  const local = $("quality-local"), cross = $("quality-cross"), status = $("quality-status");
+  if (local.disabled || cross.disabled) return;
+  local.disabled = cross.disabled = true;
+  status.textContent = online ? "正在补齐前复权行情并逐只请求第二来源…" : "正在检查本地日线…";
+  try {
+    const res = await fetch("/api/quant/market-quality",{method:online ? "POST" : "GET"});
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "日线检查失败");
+    $("quality-results").innerHTML = marketQualityHtml(data);
+    status.textContent = data.day+" · "+(online ? "联网核对完成" : "本地检查完成，包含同日已保存的核验结果");
+  } catch (err) {
+    status.textContent = "本次质检未完成 · "+err.message;
+  } finally {
+    local.disabled = cross.disabled = false;
+  }
+}
+
+function settlementBasisHtml(row) {
+  if (row.settlement_base == null || row.base_close == null ||
+      Math.abs(Number(row.settlement_base)-Number(row.base_close)) < .00001) return "";
+  return `<br><span class="muted">复权结算基准 ${Number(row.settlement_base).toFixed(4)}</span>`;
+}
+
+function executionHtml(e) {
+  if (!e) return '<div class="lab-method">按股成交模拟 · 下次收盘记账时开始独立核算</div>';
+  const esc = escapeHtml;
+  const money = x => x == null ? "—" : Number(x).toLocaleString("zh-CN", {minimumFractionDigits:2, maximumFractionDigits:2});
+  const group = k => (k.startsWith("ashare_core-") ? "核心" : "同业")+" · "+Number(k.split("-").at(-1))+" 日";
+  const t = e.totals, r = e.rules;
+  const stats = [["按股权益（元）",money(e.equity)],["同期比例对照（元）",money(e.reference)],
+    ["收益差（百分点）",labNumber(e.excess)],["现金（元）",money(e.cash)],
+    ["买入预算使用率",e.utilization == null ? "待入场" : Number(e.utilization).toFixed(2)+"%"],
+    ["有成交 / 尝试",Number(t.fills)+" / "+Number(t.orders)]];
+  const open = e.positions.map(h=>`<tr><td>${esc(h.symbol)}</td><td>${group(h.key)}</td><td>${esc(h.entry)}</td>
+    <td>${Number(h.qty)}</td><td>${money(h.value)}</td><td>${h.left<=0 ? "延期退出" : h.stop ? "待止损退出" : "距计划退出 "+Number(h.left)+" 日"}</td></tr>`).join("");
+  const log = e.recent.map(o=>`<tr><td>${esc(o.day)}</td><td>${group(o.key)}</td><td>${esc(o.symbol)}</td><td>${esc(o.side)}</td>
+    <td>${money(o.budget)}</td><td>${o.capacity == null ? "—" : Number(o.capacity)}</td><td>${Number(o.qty)}</td>
+    <td>${money(o.price)}</td><td>${money(o.gross)}</td><td>${money(o.commission+o.tax)}</td>
+    <td>${money(o.slip+o.impact)}</td><td>${esc(o.reason)}</td></tr>`).join("");
+  return `<section class="shadow-policy"><div class="lab-summary">
+    <strong>按股成交模拟 · T+1</strong><span>${esc(e.start)} 起 · 待入场 ${Number(e.pending)} 笔 · 独立记账</span></div>
+    <div class="budget-stats">${stats.map(([k,v])=>`<div>${k}<b>${v}</b></div>`).join("")}</div>
+    <div class="lab-summary"><span>佣金 ¥ ${money(t.commission)}　卖出税费 ¥ ${money(t.tax)}</span>
+      <span>已计入成交价的滑点 ¥ ${money(t.slip)}　冲击 ¥ ${money(t.impact)}</span></div>
+    <div class="lab-summary">部分成交 ${Number(t.partial)} 笔 · 卖出延期 ${Number(t.delayed)} 次 · 因旧仓未清跳过 ${Number(t.skipped)} 组新信号</div>
+    <details class="lab-method"><summary>按股持仓 · ${e.positions.length} 笔</summary>
+      ${open ? `<div class="lab-grid"><table><thead><tr><th>股票</th><th>组合</th><th>买入日</th><th>股数</th><th>市值（元）</th><th>状态</th></tr></thead><tbody>${open}</tbody></table></div>` : "暂无持仓"}</details>
+    <details class="lab-method"><summary>最近 60 笔成交与未成交原因</summary>
+      ${log ? `<div class="lab-grid"><table><thead><tr><th>日期</th><th>组合</th><th>股票</th><th>方向</th><th>预算</th><th>可用量</th><th>成交股数</th>
+        <th>成交价</th><th>金额</th><th>佣金与税</th><th>滑点与冲击</th><th>结果</th></tr></thead><tbody>${log}</tbody></table></div>` : "尚无执行记录"}</details>
+    <details class="lab-method"><summary>成交假设与局限</summary>
+      跟随风险组合冻结的预算，按下一交易日开盘价模拟。普通股票按 100 股整手，科创板买入至少 200 股。
+      每只股票共享此前 ${Number(r.window)} 日成交量中位数的 ${Number(r.participation*100).toFixed(2)}%，优先模拟卖出。
+      基础滑点 ${Number(r.slip_bps)} 个基点，冲击另计，佣金每笔至少 ${money(r.minimum)} 元。
+      日线与前复权价格无法还原真实盘口、排队顺序及全部公司行动。对照已含原模型成本，收益差还包含未成交和持仓变化。</details>
+  </section>`;
+}
+
+async function updateShadow(record=false) {
+  const button = $("shadow-run");
+  if (button.disabled) return;
+  const status = $("shadow-status");
+  button.disabled = true;
+  if (record) status.textContent = "正在核对行情和持仓，首次训练需要一些时间…";
+  try {
+    const res = await fetch("/api/quant/shadow", {method:record ? "POST" : "GET"});
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "无法读取账本");
+    const allocation = allocationHtml(data.allocation);
+    const risk = riskOverlayHtml(data.risk_overlay);
+    const execution = executionHtml(data.execution);
+    $("shadow-results").innerHTML = shadowHtml(data);
+    $("shadow-allocation").innerHTML = allocation;
+    $("shadow-risk").innerHTML = risk;
+    $("shadow-execution").innerHTML = execution;
+    status.textContent = data.action || "";
+  } catch (error) {
+    status.textContent = "影子账户未更新 · "+error.message;
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -5240,7 +5548,7 @@ function renderMetaOverview(data) {
                 : `${fmtPct(r.actual_return_pct)} (残差 ${fmtPct(r.residual_pct)})`;
             return `<tr>
               <td>#${r.id} <b>${escapeHtml(r.name)}</b><br><span class="muted">${escapeHtml(r.symbol)}</span></td>
-              <td>${r.base_date} → ${r.target_date}<br><span class="muted">基准 ${r.base_close}</span></td>
+              <td>${r.base_date} → ${r.target_date}<br><span class="muted">基准 ${r.base_close}</span>${settlementBasisHtml(r)}</td>
               <td>${escapeHtml(r.regime)}<br><b class="${r.predicted_return_pct >= 0 ? "up" : "down"}">${fmtPct(r.predicted_return_pct)}</b> (${(Number(r.up_probability) * 100).toFixed(0)}%)</td>
               <td>${act}</td>
               <td>${st}</td>
@@ -5420,7 +5728,98 @@ function renderEvolutionHub(hub) {
   }
 }
 
+// A tab lease never starts work directly. Only the scheduler may claim a run.
+function connectResearchSession() {
+  if (!window.crypto?.getRandomValues) return;
+  const tab = Array.from(window.crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
+  const url = "/api/system/research-session?tab=" + tab;
+  let open = true;
+  const pulse = () => {
+    if (!open) return;
+    fetch(url, {method:"POST", mode:"same-origin"}).then(res => {
+      if (res.ok && open && $("research-status")?.getClientRects().length) loadResearchStatus();
+    }).catch(() => {});
+  };
+  pulse();
+  setInterval(pulse, 45000);
+  window.addEventListener("pagehide", () => {
+    open = false;
+    navigator.sendBeacon(url + "&close=true");
+  });
+  window.addEventListener("pageshow", () => {
+    if (!open) { open = true; pulse(); }
+  });
+}
+
+const researchTasks = {market_quality:"行情核验",sentiment:"收盘情绪",settle_review:"复盘结算",meta_evolve:"五维进化",
+  daily_evolution:"每日研究",strategy_comparison:"策略对照",shadow_forward:"影子记账",
+  paper_mtm:"持仓估值",monitor_scan:"监控扫描",auto_backup:"数据备份"};
+
+function researchStatusHtml(d) {
+  const esc = v => escapeHtml(String(v ?? "—"));
+  const label = k => esc(researchTasks[k] || k);
+  const states = {disabled:"未启用", offline:"等待页面连接", holiday:"休市", done:"今日完成",
+    running:"正在执行", resuming:"等待接续", retry:"等待补跑", failed:"需检查", due:"即将执行", waiting:"等待收盘"};
+  const next = d.state === "offline" ? "页面未连接" : d.retry_at ? "补跑 " + d.retry_at.slice(11,16) :
+    d.current ? (researchTasks[d.current] || d.current) : d.next_day ? d.next_day + " " + d.time : "请在设置中开启";
+  const rows = d.pairs.map(p => {
+    const line = (title,m) => m ? `<tr><td>${title}</td><td>${esc(m.n)}</td><td>${esc(m.net)}%</td><td>${esc(m.drawdown)}%</td><td>${esc(m.win)}%</td></tr>` : "";
+    const route = p.route === "seed" ? "已回退至种子" : p.route === "icir" ? "跟踪进化组" : "未冻结保护组";
+    return `<section class="rs-pair">
+      <header><b>${Number(p.horizon)} 日对照</b><span>${esc(p.n)} 期 · ${p.n < 6 ? "样本不足" : "同版本跟踪"}</span></header>
+      <strong>${p.gap == null ? "等待结算" : (p.gap>0?"+":"")+esc(p.gap)+" 个百分点"}</strong>
+      <small>${p.n ? "进化组累计收益差 · 跑赢 "+esc(p.wins)+" 期" : "进化组与种子组暂无配对收益"}</small>
+      <small>${p.due ? "到期 "+esc(p.due) : "等待新信号"} · ${route}</small>
+      ${p.n ? `<div class="rs-scroll"><table><thead><tr><th>组合</th><th>期数</th><th>净收益</th><th>回撤</th><th>胜率</th></tr></thead>
+        <tbody>${line("种子",p.seed)}${line("进化",p.icir)}${line("保护",p.guard)}</tbody></table></div>` : ""}
+    </section>`;
+  }).join("");
+  const shadow = d.shadow;
+  const logs = d.recent.map(r => {
+    const error = r.failed.map(k => label(k)+" · "+esc(r.reasons[k])).join(" / ");
+    const note = r.decision ? " · "+esc(({active:"晋升",candidate:"候选",rejected:"淘汰",skipped:"复用",exhausted:"模板用完"})[r.decision] || r.decision)
+      +" · 新增预测 "+esc(r.created)+" · 休眠 "+esc(r.hibernated) : "";
+    return `<li><b>${esc(r.day)} · 第 ${esc(r.attempt)} 次${r.resumed?" · 接续":""}</b> · ${(r.elapsed_ms/1000).toFixed(1)} 秒${note}
+      <div>${error || "成功"}${r.blocked.length ? " · 受阻 "+r.blocked.map(label).join("、") : ""}</div></li>`;
+  }).join("");
+  return `<div class="rs-head"><b>自动研究 · ${esc(states[d.state])}</b><span>${esc(next)}（北京时间）</span></div>
+    <div class="rs-caption">${d.interface_only?"仅工作台打开时":"后端运行时"} · 最近完整执行 ${esc(d.last_success || "暂无")} · 影子账本 ${esc(shadow.day || "待建立")}
+    ${shadow.rollback ? " · 已回滚 "+esc(shadow.rollback.reason) : shadow.day ? " · 暂停 "+Number(shadow.paused)+" 组" : ""}</div>
+    <div class="rs-pairs">${rows}</div>
+    ${d.issues.length ? `<div class="rs-warn">${d.issues.map(esc).join("　·　")}</div>` : ""}
+    <details class="lab-method"><summary>运行记录与统计口径 · ${d.recent.length} 次</summary>
+      <ol>${logs || "<li>尚无定时执行记录</li>"}</ol>
+      同业池最新连续版本，使用已结算的扣费收益。胜率按正收益期数计算，回撤按结算点计算。保护组只统计事先冻结选择的期数。对照不足 6 期时仅展示样本。仅作研究，不下单。
+    </details>`;
+}
+
+let researchRequest = 0;
+async function loadResearchStatus() {
+  const el = $("research-status");
+  if (!el) return;
+  const seq = ++researchRequest;
+  try {
+    const res = await fetch("/api/system/research-status");
+    if (!res.ok) throw new Error();
+    const data = await res.json();
+    if (seq !== researchRequest) return;
+    const html = researchStatusHtml(data);
+    if (el.dataset.rendered !== html) {
+      const open = el.querySelector("details")?.open;
+      const scroll = el.querySelector("ol")?.scrollTop;
+      el.innerHTML = html;
+      el.dataset.rendered = html;
+      if (open) el.querySelector("details").open = true;
+      if (scroll) el.querySelector("ol").scrollTop = scroll;
+    }
+    $("research-error").textContent = "";
+  } catch {
+    if (seq === researchRequest) $("research-error").textContent = "状态读取失败，保留上次结果，请刷新诊断。";
+  }
+}
+
 async function loadEvolutionHub(refresh = false) {
+  loadResearchStatus();
   const btn = $("btn-ev-hub-refresh");
   if (refresh && btn) {
     btn.disabled = true;
@@ -5658,6 +6057,7 @@ function switchTab(tabId) {
   }
   if (tabId === "quant") {
     updateLab();
+    updateShadow();
     requestAnimationFrame(() => state.quantChart?.resize());
     loadFactorLibrary();
     loadStorageStats();
@@ -6130,6 +6530,9 @@ function initEvents() {
 
   $("btn-quant-sync").addEventListener("click", syncQuantPool);
   $("btn-quant-screen").addEventListener("click", runQuantScreen);
+  $("quality-local").addEventListener("click", () => updateMarketQuality());
+  $("quality-cross").addEventListener("click", () => updateMarketQuality(true));
+  $("shadow-run").addEventListener("click", () => updateShadow(true));
   $("lab-review").addEventListener("click", () => updateLab("review"));
   $("lab-ensemble").addEventListener("click", () => updateLab("ensemble"));
   $("lab-track").addEventListener("click", () => updateLab("track"));
@@ -6988,15 +7391,39 @@ function renderBackupList(backups, backupDir) {
     .join("");
 }
 
+function pipelineAuditHtml(result) {
+  if (!result?.steps || result.elapsed_ms == null) return "";
+  const labels = researchTasks;
+  const name = key => escapeHtml(labels[key] || key);
+  const seconds = ms => (Number(ms || 0)/1000).toFixed(2)+" 秒";
+  const rows = Object.entries(result.steps).map(([key,s])=>{
+    const status = s.blocked_by ? "受阻" : s.ok ? "成功" : "失败";
+    const detail = s.blocked_by ? "等待 "+s.blocked_by.map(name).join("、")
+      : escapeHtml(s.error || s.summary?.action || (key==="market_quality" ? "双源通过 "+Number(s.summary?.confirmed || 0)+"，单源 "+Number(s.summary?.single || 0) : "已完成"));
+    return `<tr><td>${name(key)}</td><td>${status}${s.reused ? " · 沿用" : ""}</td>
+      <td>${s.reused || s.blocked_by ? "—" : seconds(s.elapsed_ms)}</td><td>${detail}</td></tr>`;
+  }).join("");
+  const timing = result.retry_at ? "下次补跑 "+escapeHtml(result.retry_at.slice(11,19))+"（北京时间）"
+    : result.fail_count ? "本次没有后续自动补跑" : "本轮完成";
+  return `<details class="lab-method" ${result.fail_count ? "open" : ""}>
+    <summary>闭环执行明细 · 第 ${Number(result.attempt || 1)} 次 · ${seconds(result.elapsed_ms)} · ${timing}</summary>
+    ${result.included?.length ? "每日研究已包含 "+result.included.map(name).join("、")+"，不重复执行。" : ""}
+    <div class="lab-grid"><table><thead><tr><th>任务</th><th>状态</th><th>本次耗时</th><th>结果</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>
+    定时失败最多补跑两次，仅在当日执行。已完成的步骤、监控扫描和备份不会自动重跑。手动执行会重新运行当前勾选的任务。
+  </details>`;
+}
+
 function renderSchedulerSummary(sched) {
   const el = $("sched-last-summary");
   if (!el || !sched) return;
+  if ($("pipeline-audit")) $("pipeline-audit").innerHTML = pipelineAuditHtml(sched.last_result);
   if (!sched.last_run_at) {
     el.textContent = sched.enabled ? `已启用：每日 ${sched.run_time} 自动运行（尚无历史记录）` : "当前未启用自动定时调度（可随时手动一键执行）";
     return;
   }
   const r = sched.last_result || {};
-  el.textContent = `最近执行：${String(sched.last_run_at).slice(0, 19).replace("T", " ")} (${sched.last_trigger === "scheduled" ? "定时" : "手动"}) · 成功 ${r.ok_count ?? 0} / 失败 ${r.fail_count ?? 0}`;
+  el.textContent = `最近执行：${String(sched.last_run_at).slice(0, 19).replace("T", " ")} (${sched.last_trigger === "scheduled" ? "定时" : "手动"}) · 成功 ${r.ok_count ?? 0} / 失败 ${(r.fail_count ?? 0) - (r.blocked_count ?? 0)} / 受阻 ${r.blocked_count ?? 0}`;
   const step = r.steps?.daily_evolution;
   if (step?.ok) {
     const d = step.summary;
@@ -7004,6 +7431,10 @@ function renderSchedulerSummary(sched) {
     el.textContent += ` · 五维结算 ${d.evolved}，新增 ${d.created}，保留 ${d.frozen} · 休眠 ${d.hibernated} · ${status[d.decision] || "已验证"}`;
   }
   if (step?.error) el.textContent += " · " + step.error;
+  const quality = r.steps?.market_quality;
+  if (quality) el.textContent += " · 行情核验 " + (quality.error || `双源通过 ${quality.summary.confirmed}，单源 ${quality.summary.single}，拦截 ${quality.summary.blocked}`);
+  const shadow = r.steps?.shadow_forward;
+  if (shadow) el.textContent += " · 影子记账 " + (shadow.error || shadow.summary?.action || "已完成");
   const comparison = r.steps?.strategy_comparison;
   if (comparison) el.textContent += " · 策略对照 " + (comparison.error || comparison.summary?.action || "已完成");
 }
@@ -7015,6 +7446,7 @@ async function loadSystemOverview() {
     const data = await res.json();
 
     const sched = data.scheduler || {};
+    if ($("sched-interface")) $("sched-interface").checked = Boolean(sched.interface_only);
     if ($("sched-enabled")) $("sched-enabled").checked = Boolean(sched.enabled);
     if ($("sched-time") && sched.run_time) $("sched-time").value = sched.run_time;
     if ($("sched-weekdays")) $("sched-weekdays").checked = sched.weekdays_only !== false;
@@ -7023,6 +7455,8 @@ async function loadSystemOverview() {
     if ($("st-settle")) $("st-settle").checked = tasks.settle_review !== false;
     if ($("st-meta")) $("st-meta").checked = tasks.meta_evolve !== false;
     if ($("st-daily")) $("st-daily").checked = Boolean(tasks.daily_evolution);
+    if ($("st-quality")) $("st-quality").checked = Boolean(tasks.market_quality);
+    if ($("st-shadow")) $("st-shadow").checked = Boolean(tasks.shadow_forward);
     if ($("st-comparison")) $("st-comparison").checked = Boolean(tasks.strategy_comparison);
     if ($("st-mtm")) $("st-mtm").checked = tasks.paper_mtm !== false;
     if ($("st-monitor")) $("st-monitor").checked = tasks.monitor_scan !== false;
@@ -7078,6 +7512,7 @@ async function saveSchedulerSettings() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         enabled: Boolean($("sched-enabled")?.checked),
+        interface_only: Boolean($("sched-interface")?.checked),
         run_time: $("sched-time")?.value || "15:15",
         weekdays_only: Boolean($("sched-weekdays")?.checked),
         tasks: {
@@ -7085,6 +7520,8 @@ async function saveSchedulerSettings() {
           settle_review: Boolean($("st-settle")?.checked),
           meta_evolve: Boolean($("st-meta")?.checked),
           daily_evolution: Boolean($("st-daily")?.checked),
+          market_quality: Boolean($("st-quality")?.checked),
+          shadow_forward: Boolean($("st-shadow")?.checked),
           strategy_comparison: Boolean($("st-comparison")?.checked),
           paper_mtm: Boolean($("st-mtm")?.checked),
           monitor_scan: Boolean($("st-monitor")?.checked),
@@ -7095,6 +7532,7 @@ async function saveSchedulerSettings() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "保存失败");
     renderSchedulerSummary(data.scheduler);
+    loadResearchStatus();
   } catch (err) {
     if ($("sched-last-summary")) $("sched-last-summary").textContent = `保存失败: ${err.message}`;
   } finally {
@@ -7115,6 +7553,7 @@ async function runSchedulerNow() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "执行失败");
     renderSchedulerSummary(data.scheduler);
+    loadResearchStatus();
     await Promise.allSettled([loadSystemOverview(), refreshDashboardAll()]);
   } catch (err) {
     if ($("sched-last-summary")) $("sched-last-summary").textContent = `执行失败: ${err.message}`;
@@ -7250,6 +7689,7 @@ window.quantHub = {
 };
 
 window.addEventListener("DOMContentLoaded", () => {
+  connectResearchSession();
   initSearch();
   initEvents();
   updateLiveToggleUI();

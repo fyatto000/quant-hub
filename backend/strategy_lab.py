@@ -31,8 +31,9 @@ FOLDS = 5
 _LOCK = threading.Lock()
 
 
-def _prepare_factors(panel):
-    active = get_active_factors()
+def _prepare_factors(panel, active=None):
+    if active is None:
+        active = get_active_factors()
     if not active:
         raise ValueError("没有活跃因子")
     dates = panel["dates"]
@@ -71,15 +72,15 @@ def _scores(panel, horizon, start):
     weights = {}
     for model, subset in (("seed", seeds), ("icir", current)):
         scores[model], weights[model] = bt._build_icir_scores(
-            subset, ics, panel, start, horizon, adaptive=model != "seed")
+            subset, ics, panel, start, horizon, score_training=False, adaptive=model != "seed")
     # Freeze an auxiliary basket, never eligible for model selection.
     if list(current) == list(seeds):
         control, weights["control"] = scores["seed"], weights["seed"]
     else:
-        control, weights["control"] = bt._build_icir_scores(current, ics, panel, start, horizon, adaptive=False)
+        control, weights["control"] = bt._build_icir_scores(current, ics, panel, start, horizon, score_training=False, adaptive=False)
     scores["prism_moe"], weights["prism_moe"], _, _ = bt._build_prism_moe_scores(
-        current, ics, panel, start, horizon, use_cached_sentiment=False)
-    scores["lgbm"], weights["lgbm"] = bt._build_lgbm_walk_forward_scores(current, panel, start, horizon)
+        current, ics, panel, start, horizon, use_cached_sentiment=False, score_training=False)
+    scores["lgbm"], weights["lgbm"] = bt._build_lgbm_walk_forward_scores(current, panel, start, horizon, n_jobs=2)
     versions = {"seed": list(seeds), "active": list(current), "weights": weights,
                 "factor_ids": [f["id"] for f in active], "protocol": PROTOCOL}
     return scores, versions, coverage, control
@@ -208,6 +209,10 @@ def _health(gaps):
             "since_pause": len(gaps) - paused_at if paused_at is not None else None}
 
 
+def _version_key(version):
+    return (version.get("protocol", "paired-v1"), sorted(version["seed"]), sorted(version["active"]))
+
+
 def _diagnostics(rows):
     # Only the uninterrupted run of the latest frozen protocol and factor set.
     # A new pending version resets monitoring, and never contributes a return.
@@ -216,7 +221,7 @@ def _diagnostics(rows):
     latest = None
     for row in reversed(rows):
         version = json.loads(row["snapshot"])["versions"]
-        key = (version.get("protocol", "paired-v1"), sorted(version["seed"]), sorted(version["active"]))
+        key = _version_key(version)
         if latest is None:
             latest = key
         if key != latest:
@@ -306,6 +311,11 @@ def _track(pool, horizon, panel, snapshot, now):
             return {**history, "action": "保留原对照，未重复记录"}
         if future[-1].year not in CLOSURES:
             return {**history, "action": "日历超出已核对年度，暂停新增对照"}
+        # Decide using only outcomes available at this close. Preserve both
+        # original baskets so recovery can still be evaluated after rollback.
+        same = history["last_version"] and _version_key(history["last_version"]) == _version_key(snapshot["versions"])
+        paused = same and history["health"]["icir"]["paused"]
+        snapshot = {**snapshot, "guarded_icir": "seed" if paused else "icir"}
         conn.execute("""INSERT INTO strategy_pairs
             (pool,horizon,signal,entry,exit_day,created_at,snapshot) VALUES (?,?,?,?,?,?,?)""",
             (pool, horizon, str(day.date()), str(future[0].date()), str(future[-1].date()), now.isoformat(),
@@ -329,6 +339,8 @@ def run_comparison(pool="ashare_peer", horizon=5, track=False, *, _loaded=None):
         ordered = [parse_symbol(s).canonical_key for s in get_pool_symbols(pool)]
         if errors or stale or set(frames) != set(ordered):
             raise ValueError(f"{expected} 行情不齐，过期 {len(stale)}，错误 {len(errors)}，请同步行情池")
+        from .market_quality import require_uncontested
+        require_uncontested(ordered, expected)
         # Parquet's column order may differ from a live refresh. Keep tie handling deterministic.
         frames = {k: frames[k] for k in ordered}
         panel = bt._build_panel(frames, meta, horizon)
@@ -357,11 +369,18 @@ def scheduled_comparison():
     now = datetime.now(CST)
     if not is_session(now.date()) or now.strftime("%H:%M") < "15:10":
         raise ValueError("策略对照需在交易日北京时间 15:10 之后运行")
-    loaded = load_pool_frames("ashare_peer", lookback_days=480, force_refresh=True)
+    loaded = None
     actions = []
     for horizon in (5, 10):
-        result = run_comparison(horizon=horizon, track=True, _loaded=loaded)
-        history = result["history"]
+        history = get_history("ashare_peer", horizon)
+        day = now.date().isoformat()
+        if (history["signal"] and history["signal"] >= day) or (history["due"] and history["due"] > day):
+            history["action"] = "保留已冻结对照，未到期免重训"
+        else:
+            if loaded is None:
+                loaded = load_pool_frames("ashare_peer", lookback_days=480, force_refresh=True)
+            result = run_comparison(horizon=horizon, track=True, _loaded=loaded)
+            history = result["history"]
         alerts = [MODELS[m] for m, item in history.get("health", {}).items()
                   if item["status"] == "alert" or (history.get("protocol") == PROTOCOL
                                                   and horizon == 5 and item.get("paused"))]

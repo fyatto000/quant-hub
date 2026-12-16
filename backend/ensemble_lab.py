@@ -1,11 +1,13 @@
 """Research-only rolling ensemble. Does not write account, factor or paired strategy state."""
 from collections import Counter
 import hashlib
+from typing import NamedTuple
 
 import numpy as np
 import pandas as pd
 
 from . import backtest_engine as bt, strategy_lab as lab
+from .exposure_lab import evaluate_exposure, start_sensitivity
 from .factor_engine import list_factors
 from .research_history import load_history
 from .validation_gate import compute_fast_rank_ic
@@ -153,23 +155,33 @@ def _blend(scores, panel, states, start, horizon):
             pd.DataFrame(ranks.mean(axis=2), index=dates, columns=panel["symbols"]), weights, similar)
 
 
-def _matched(panel, scores, states, horizon):
+def _paired_periods(panel, scores, states, horizon, *, holdout_offset=None):
     """Disjoint periods with a common execution rule. Never replace a failed pick."""
     dates = panel["dates"]
     split, holdout = int(.55*len(dates)), int(.80*len(dates))
     periods = []
     gaps = []
-    for segment, first, end in (("oos", split, holdout), ("holdout", holdout, len(dates))):
+    ranges = [("oos", split, holdout), ("holdout", holdout, len(dates))]
+    if holdout_offset is not None:
+        ranges = [("holdout", holdout + holdout_offset, len(dates))]
+    for segment, first, end in ranges:
         for g in range(first, end - horizon - 1, horizon + 1):
             try:
                 baskets = lab._basket(scores, panel, g)
                 returns = lab._returns(panel, baskets, dates[g], dates[g+1], dates[g+1+horizon])
             except ValueError as exc:
-                gaps.append({"day": str(dates[g].date()), "reason": str(exc)})
+                gaps.append({"day": str(dates[g].date()), "reason": str(exc), "segment": segment})
                 continue
-            periods.append({"segment": segment, "state": states[g], "returns": returns})
-    if not periods:
+            periods.append({"segment": segment, "state": states[g], "returns": returns,
+                            "index": g, "picks": baskets["ensemble"]})
+    if not periods and holdout_offset is None:
         raise ValueError("没有可共同结算的回放期次")
+
+    return periods, gaps
+
+
+def _matched(panel, scores, states, horizon, *, paired=None):
+    periods, gaps = paired if paired is not None else _paired_periods(panel, scores, states, horizon)
 
     def summary(rows, model):
         if not rows:
@@ -193,7 +205,11 @@ def _matched(panel, scores, states, horizon):
 
 
 def _evaluate(panel, scores, states, horizon):
-    paired, counts, gaps, by_state = _matched(panel, scores, states, horizon)
+    periods, gaps = _paired_periods(panel, scores, states, horizon)
+    paired, counts, gaps, by_state = _matched(panel, scores, states, horizon, paired=(periods, gaps))
+    exposure = evaluate_exposure(panel, states, periods, horizon, gaps)
+    shifts = [_paired_periods(panel, scores, states, horizon, holdout_offset=d) for d in range(horizon + 1)]
+    exposure["sensitivity"] = start_sensitivity(panel, states, shifts, horizon)
     rows = []
     trials = max(len(scores), len(list_factors()))
     for key, score in scores.items():
@@ -218,7 +234,37 @@ def _evaluate(panel, scores, states, horizon):
         delta[segment] = (round(paired["ensemble"][segment]-paired["equal"][segment], 3)
                           if counts[segment] else None)
     return {"rows": rows, "counts": counts, "gaps": gaps, "by_state": by_state,
-            "delta": delta, "trials": trials}
+            "delta": delta, "trials": trials, "exposure": exposure}
+
+
+class _Fusion(NamedTuple):
+    start: int
+    active: list
+    seeds: dict
+    current: dict
+    ics: dict
+    coverage: dict
+    states: np.ndarray
+    refits: list
+    blend: pd.DataFrame
+    equal: pd.DataFrame
+    weights: np.ndarray
+    similar: int
+
+
+def _fusion(panel, horizon, factors=None):
+    dates = panel["dates"]
+    start = int(.55 * len(dates))
+    warmup = start - 140
+    if warmup - horizon < 150:
+        raise ValueError("共同历史过短，不能完成预热与滚动训练")
+    active, seeds, current, ics, coverage = lab._prepare_factors(panel, factors)
+    code_names = {hashlib.sha256(f["code"].encode()).hexdigest(): f["name"] for f in active}
+    names = [code_names[k] for k in current]
+    states = _states(panel).to_numpy()
+    experts, refits = _rolling_experts(panel, current, ics, names, states, warmup, horizon)
+    blend, equal, weights, similar = _blend(experts, panel, states, warmup, horizon)
+    return _Fusion(start, active, seeds, current, ics, coverage, states, refits, blend, equal, weights, similar)
 
 
 def run_experiment(pool="ashare_peer", horizon=5):
@@ -230,22 +276,14 @@ def run_experiment(pool="ashare_peer", horizon=5):
         frames = load_history(pool)
         panel = bt._build_panel(frames, {}, horizon)
         dates = panel["dates"]
-        start = int(.55 * len(dates))
-        warmup = start - 140
-        if warmup - horizon < 150:
-            raise ValueError("共同历史过短，不能完成预热与滚动训练")
-        active, seeds, current, ics, coverage = lab._prepare_factors(panel)
-        code_names = {hashlib.sha256(f["code"].encode()).hexdigest(): f["name"] for f in active}
-        names = [code_names[k] for k in current]
-        states = _states(panel).to_numpy()
+        (start, active, seeds, current, ics, coverage, states, refits,
+         blend, equal, weights, similar) = _fusion(panel, horizon)
         scores = {}
-        scores["seed"], _ = bt._build_icir_scores(seeds, ics, panel, start, horizon, adaptive=False)
-        scores["icir"], _ = bt._build_icir_scores(current, ics, panel, start, horizon)
+        scores["seed"], _ = bt._build_icir_scores(seeds, ics, panel, start, horizon, score_training=False, adaptive=False)
+        scores["icir"], _ = bt._build_icir_scores(current, ics, panel, start, horizon, score_training=False)
         scores["prism_moe"], *_ = bt._build_prism_moe_scores(
-            current, ics, panel, start, horizon, use_cached_sentiment=False)
+            current, ics, panel, start, horizon, use_cached_sentiment=False, score_training=False)
         scores["lgbm"], _ = bt._build_lgbm_walk_forward_scores(current, panel, start, horizon, n_jobs=2)
-        experts, refits = _rolling_experts(panel, current, ics, names, states, warmup, horizon)
-        blend, equal, weights, similar = _blend(experts, panel, states, warmup, horizon)
         scores.update(equal=equal, ensemble=blend)
         result = _evaluate(panel, scores, states, horizon)
         return {**result, "pool": pool, "horizon": horizon, "size": len(frames),

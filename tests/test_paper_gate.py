@@ -74,6 +74,37 @@ class PaperGateTests(unittest.TestCase):
         self.assertEqual(res["buy_plan"], [])
         self.assertFalse(any(o["side"] == "buy" for o in res["executed_orders"]))
 
+    def test_conflict_blocks_rank_rotation_but_not_independent_stop(self):
+        self.hold(8., OTHER)
+        with patch("backend.market_quality._read", return_value={
+                "day": DAY, "checks": {SYM: {"conflict": True}}}):
+            result = self.rebalance()
+        self.assert_locked(result)
+        self.assertIn("行情冲突", "".join(result["execution_gate"]["reasons"]))
+        self.assertEqual([o["side"] for o in result["executed_orders"]], ["sell"])
+
+    def test_conflicted_holding_never_triggers_an_automatic_stop(self):
+        self.hold(8., OTHER)
+        with patch("backend.market_quality._read", return_value={
+                "day": DAY, "checks": {OTHER: {"conflict": True}}}):
+            result = self.rebalance()
+            self.assert_locked(result)
+            self.assertEqual(result["executed_orders"], [])
+            with self.assertRaisesRegex(ValueError, "行情冲突"):
+                paper.place_paper_order(1, OTHER, "sell", 100, price=8., source="auto_quant")
+
+    def test_peak_ignores_buy_day_high_and_stale_auto_stop(self):
+        self.hold(10.2, locked=True)
+        bars = pd.DataFrame([dict(date=DAY, high=15., close=10.2)])
+        with patch.object(paper, "fetch_daily_ohlcv", return_value=(None, None, bars)):
+            marked = paper.mark_to_market(1, expected_trade_date=DAY)
+            self.assertAlmostEqual(marked["snapshot"]["positions"][0]["peak_price"], 10.2)
+            bars["close"] = 7.
+            bars.attrs["fallback_bar"] = True
+            stale = paper.mark_to_market(1, auto_stop_loss=True)
+            self.assertEqual(stale["refreshed_symbols"], [])
+            self.assertFalse(stale["risk_alerts"])
+
     def test_frozen_strategy_pause_blocks_entries_but_not_stop(self):
         self.screen["active_factors"] = [{"name":"a", "code_hash":"x"}]
         self.hold(8., OTHER)

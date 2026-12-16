@@ -20,6 +20,7 @@ from pytdx.config.hosts import hq_hosts
 from pytdx.hq import TdxHq_API
 
 from .trading_calendar import is_session, latest_session
+from .bar_quality import validate as validate_bars
 from .config import DATA_DIR, DB_PATH, OHLCV_CACHE_DIR
 from .data_providers import OHLCVProvider, provider_registry
 
@@ -621,6 +622,9 @@ def _apply_tdx_qfq(df: pd.DataFrame, xdxr_list: list[dict[str, Any]]) -> pd.Data
         return df
     out = df.copy()
     dates = pd.to_datetime(out["date"]).dt.tz_localize(None).dt.normalize()
+    # Cash distributions and share changes are affine operations. Apply in
+    # ex-date order, never apply a future announcement to an earlier series.
+    events = {}
     for ev in xdxr_list:
         if ev.get("category") != 1:
             continue
@@ -628,10 +632,20 @@ def _apply_tdx_qfq(df: pd.DataFrame, xdxr_list: list[dict[str, Any]]) -> pd.Data
             ex_dt = pd.Timestamp(year=int(ev["year"]), month=int(ev["month"]), day=int(ev["day"]))
         except Exception:
             continue
+        if ex_dt > dates.max() or ex_dt <= dates.min():
+            continue
         fenhong = float(ev.get("fenhong") or 0.0)
         peigu = float(ev.get("peigu") or 0.0)
         peigujia = float(ev.get("peigujia") or 0.0)
         songzhuangu = float(ev.get("songzhuangu") or 0.0)
+        terms = (fenhong, peigu, peigujia, songzhuangu)
+        if not all(math.isfinite(x) and x >= 0 for x in terms):
+            raise ValueError("分红送配参数无效")
+        if ex_dt in events and events[ex_dt] != terms:
+            raise ValueError("同一除权日有冲突的分红送配记录")
+        events[ex_dt] = terms
+    out = out.astype({c: float for c in ("open", "high", "low", "close")})
+    for ex_dt, (fenhong, peigu, peigujia, songzhuangu) in sorted(events.items()):
         denom = 10.0 + songzhuangu + peigu
         if denom <= 0:
             continue
@@ -640,6 +654,8 @@ def _apply_tdx_qfq(df: pd.DataFrame, xdxr_list: list[dict[str, Any]]) -> pd.Data
             continue
         for col in ("open", "high", "low", "close"):
             out.loc[mask, col] = (out.loc[mask, col] * 10.0 - fenhong + peigu * peigujia) / denom
+    if (out[["open", "high", "low", "close"]] <= 0).any().any():
+        raise ValueError("前复权产生非正价格")
     return out
 
 
@@ -694,6 +710,7 @@ def _fetch_tdx_ohlcv(parsed: ParsedSymbol, lookback_days: int) -> pd.DataFrame:
         if provider_registry.is_in_cooldown("ohlcv", "tdx"):
             return pd.DataFrame()
         rows: list[dict[str, Any]] | None = None
+        xdxr_known = False
         xdxr: list[dict[str, Any]] = []
         candidates = _tdx_candidate_hosts()
         reachable = _probe_fast_tdx_host(candidates)
@@ -719,8 +736,11 @@ def _fetch_tdx_ohlcv(parsed: ParsedSymbol, lookback_days: int) -> pd.DataFrame:
                         rows = list(bars)
                         if not parsed.is_index:
                             try:
-                                xdxr = list(api.get_xdxr_info(market, parsed.code) or [])
+                                actions = api.get_xdxr_info(market, parsed.code)
+                                xdxr_known = actions is not None
+                                xdxr = list(actions or [])
                             except Exception:
+                                xdxr_known = False
                                 xdxr = []
                         _LAST_TDX_HOST = (ip, port)
                         api.disconnect()
@@ -757,7 +777,10 @@ def _fetch_tdx_ohlcv(parsed: ParsedSymbol, lookback_days: int) -> pd.DataFrame:
 
     if not parsed.is_index and xdxr:
         raw = _apply_tdx_qfq(raw, xdxr)
-    return _clean_ohlcv_df(raw)
+    out = _clean_ohlcv_df(raw)
+    if not parsed.is_index:
+        out.attrs["price_basis"] = "qfq" if xdxr_known else "raw"
+    return out
 
 
 def _fetch_tencent_ohlcv(parsed: ParsedSymbol, lookback_days: int, *, require_qfq: bool = False) -> pd.DataFrame:
@@ -784,7 +807,9 @@ def _fetch_tencent_ohlcv(parsed: ParsedSymbol, lookback_days: int, *, require_qf
 
     if not rows:
         return pd.DataFrame()
-    vol_mul = 100.0 if (not parsed.is_index and not parsed.is_etf) else 1.0
+    # Tencent fqkline already reports STAR equity volume in shares.
+    star = parsed.venue == "XSHG" and parsed.code.startswith(("688", "689"))
+    vol_mul = 1.0 if star or parsed.is_index or parsed.is_etf else 100.0
     records = []
     for row in rows:
         if len(row) < 6:
@@ -805,10 +830,9 @@ def _fetch_tencent_ohlcv(parsed: ParsedSymbol, lookback_days: int, *, require_qf
         return pd.DataFrame()
     raw = pd.DataFrame(records)
     if require_qfq:
-        prices = raw[["open", "close", "low", "high"]].apply(pd.to_numeric, errors="coerce")
-        if not ((prices > 0) & (prices < float("inf"))).all().all():
-            raise ValueError("前复权行情缺少有效价格")
+        validate_bars(raw)
     out = _clean_ohlcv_df(raw)
+    out.attrs["price_basis"] = "qfq" if node.get("qfqday") else "raw"
     if parsed.is_index and not out.empty:
         # Tencent index daily kline volume is in hands/shares and has no market RMB turnover; avoid close*vol trillions.
         out["amount"] = 0.0
@@ -1107,6 +1131,9 @@ def fetch_daily_ohlcv(
         candidates,
         key=lambda item: (pd.Timestamp(item[2]["date"].max()).normalize(), item[1]),
     )
+    basis = best_df.attrs.get("price_basis")
+    if not basis:
+        basis = ("auto_adjust" if "Yahoo" in best_src else "qfq" if "东方财富" in best_src else "raw")
     fallback_bar = best_src == "本地缓存(回退)"
     df, best_src = _patch_intraday_bar_if_needed(parsed, best_df.copy(), best_src)
     if "实时盘中" in best_src:
@@ -1132,6 +1159,11 @@ def fetch_daily_ohlcv(
 
     name = resolve_chinese_name(parsed, fallback_name)
     # Keep the origin on this exact frame, independent of concurrent requests for this symbol.
+    if parsed.is_index or parsed.is_etf:
+        basis = "index_or_fund"
+    elif "实时盘中" in best_src or "保留当日Bar" in best_src:
+        basis = "mixed"
+    df.attrs["price_basis"] = basis
     df.attrs["fallback_bar"] = fallback_bar
     _LAST_DATA_SOURCE[parsed.canonical_key] = best_src
     _OHLCV_CACHE[cache_key] = (time.time(), parsed, name, df.copy(), best_src)

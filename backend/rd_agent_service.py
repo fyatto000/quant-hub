@@ -240,6 +240,8 @@ def _eligible_for_promotion(gate, health):
 
 
 def _check_pool(frames, meta, errors, expected, requested):
+    from .market_quality import require_uncontested
+    require_uncontested(frames, expected)
     stale = [key for key, df in frames.items() if df.empty or df.attrs.get("fallback_bar")
              or meta.get(key, {}).get("source") == "cached_stale"
              or str(df["date"].iloc[-1])[:10] != expected]
@@ -629,7 +631,7 @@ async def stream_daily_evolve(
         result = {"pool_id": pool_id, "date": day, "promoted": 0}
         yield _sse({"type": "daily_started", "pool_id": pool_id, "pool_label": POOLS[pool_id]["label"]})
         yield _sse({"type": "rd_status", "message": "正在结算到期预测及五维权重"})
-        settled = await asyncio.to_thread(settle_due_predictions)
+        settled = await asyncio.to_thread(settle_due_predictions, refresh_rules=False)
         summary = await asyncio.to_thread(get_review_summary, limit=15)
         result["settled"] = settled.get("settled_count", 0)
         yield _sse({"type": "daily_settle", "settled_count": result["settled"],

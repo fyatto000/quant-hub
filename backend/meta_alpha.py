@@ -15,6 +15,7 @@ import httpx
 import numpy as np
 import pandas as pd
 
+from .bar_quality import settlement_prices
 from .trading_calendar import future_sessions
 from .config import DATA_DIR, DB_PATH
 from .kronos_service import kronos_service
@@ -151,6 +152,10 @@ def init_meta_db() -> None:
             """
         )
         cols = {r[1] for r in conn.execute("PRAGMA table_info(meta_forecasts)").fetchall()}
+        if "settlement_base" not in cols:
+            conn.execute("ALTER TABLE meta_forecasts ADD COLUMN settlement_base REAL")
+        if "settlement_basis" not in cols:
+            conn.execute("ALTER TABLE meta_forecasts ADD COLUMN settlement_basis TEXT")
         if "settlement_override" not in cols:
             conn.execute("ALTER TABLE meta_forecasts ADD COLUMN settlement_override INTEGER DEFAULT 0")
         if "lesson_note" not in cols:
@@ -544,6 +549,8 @@ def run_meta_predict(
     horizon = max(1, min(int(horizon_days), 20))
     if not math.isfinite(base_close) or base_close <= 0 or df.attrs.get("fallback_bar"):
         raise ValueError("基准收盘价无效或行情为降级数据")
+    from .market_quality import require_uncontested
+    require_uncontested(parsed.canonical_key, str(base_date))
     if required_base_date and (ov or base_date != required_base_date or
                                datetime.now(CST).date().isoformat() != required_base_date or
                                datetime.now(CST).strftime("%H:%M") < "15:10"):
@@ -748,6 +755,7 @@ def evolve_meta_weights(
         if sym in overrides:
             actual_date = today_str if is_forced else t_date
             actual_close = float(overrides[sym])
+            base_close, basis = float(row["base_close"]), "override"
         else:
             if sym not in price_cache:
                 try:
@@ -776,9 +784,12 @@ def evolve_meta_weights(
             if actual_date > today_str or (actual_date == today_str and hhmm < "15:10"):
                 skipped_count += 1
                 continue
-            actual_close = float(actual_row["close"])
+            try:
+                base_close, actual_close, basis = settlement_prices(row, df, actual_date)
+            except ValueError:
+                skipped_count += 1
+                continue
 
-        base_close = float(row["base_close"])
         if not all(math.isfinite(v) and v > 0 for v in (base_close, actual_close)):
             skipped_count += 1
             continue
@@ -842,7 +853,7 @@ def evolve_meta_weights(
             )
 
         updates.append((actual_date, actual_close, actual_ret_pct, residual_pct, hit, lesson_note,
-                        now_cst.isoformat(timespec="seconds"), int(is_forced or sym in overrides), fid))
+                        now_cst.isoformat(timespec="seconds"), int(is_forced or sym in overrides), base_close, basis, fid))
         settled_items.append(
             {
                 "id": fid,
@@ -862,7 +873,7 @@ def evolve_meta_weights(
             updated = conn.executemany("""
                 UPDATE meta_forecasts SET status='settled', actual_date=?, actual_close=?,
                     actual_return_pct=?, residual_pct=?, hit=?, lesson_note=?, evolved_at=?,
-                    settlement_override=?
+                    settlement_override=?, settlement_base=?, settlement_basis=?
                 WHERE id=? AND status='pending'
             """, updates)
             if updated.rowcount != len(updates):

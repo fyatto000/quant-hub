@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import math
 import sqlite3
+from contextlib import closing
 from typing import Any
 
 import numpy as np
@@ -810,17 +811,20 @@ def _read_cached_sentiment_cycle(latest_bar_date: pd.Timestamp) -> tuple[str | N
     if not DB_PATH.exists():
         return None, None
     try:
-        with sqlite3.connect(DB_PATH, timeout=5.0) as conn:
+        with closing(sqlite3.connect(DB_PATH, timeout=5.0)) as conn:
             row = conn.execute(
-                "SELECT trade_date, cycle_stage FROM market_sentiment_daily ORDER BY trade_date DESC LIMIT 1"
+                """SELECT trade_date, cycle_stage FROM market_sentiment_daily
+                   WHERE trade_date <= ? AND substr(fetched_at, 1, 10) <= ?
+                   ORDER BY trade_date DESC LIMIT 1""",
+                (str(latest_bar_date.date()), str(latest_bar_date.date())),
             ).fetchone()
         if not row:
             return None, None
         td_str, stage = str(row[0] or ""), str(row[1] or "")
         if not td_str or not stage:
             return None, None
-        delta_days = abs((latest_bar_date.normalize() - pd.Timestamp(td_str).normalize()).days)
-        if delta_days <= 4:
+        delta_days = (latest_bar_date.normalize() - pd.Timestamp(td_str).normalize()).days
+        if 0 <= delta_days <= 4:
             return stage, td_str
     except Exception:
         pass
@@ -941,6 +945,7 @@ def _build_icir_scores(
     *,
     use_factor_momentum: bool = True,
     adaptive: bool = True,
+    score_training: bool = True,
 ) -> tuple[pd.DataFrame, dict[str, float]]:
     dates = panel["dates"]
     symbols = panel["symbols"]
@@ -951,24 +956,15 @@ def _build_icir_scores(
     )
 
     out = np.full((len(dates), len(symbols)), np.nan, dtype="float64")
-    # At the first OOS close, labels through t-h-1 have matured at the open.
-    is_w = _compute_causal_icir_weights_arr(ic_arr[:max(0, split_idx - rebalance_days)],
-                                           use_factor_momentum=use_factor_momentum, adaptive=adaptive)
-    for t in range(split_idx):
-        out[t] = _combine_norm_mats_row(norm_arrs, t, is_w)
-
-    if not use_factor_momentum:
-        for t in range(split_idx, len(dates)):
-            out[t] = _combine_norm_mats_row(norm_arrs, t, is_w)
-        weights = {fn: float(w) for fn, w in zip(feat_names, is_w)}
-    else:
-        last_w = is_w
-        for t in range(split_idx, len(dates)):
+    # A signal at i exits at open i+1+h. Training-period scores must not
+    # borrow weights fitted at the split. Static OOS weights freeze at split.
+    for t in range(0 if score_training else split_idx, len(dates)):
+        if use_factor_momentum or t <= split_idx:
             cutoff = max(0, t - rebalance_days)
-            last_w = _compute_causal_icir_weights_arr(ic_arr[:cutoff], use_factor_momentum=True, adaptive=adaptive)
-            out[t] = _combine_norm_mats_row(norm_arrs, t, last_w)
-        weights = {fn: float(w) for fn, w in zip(feat_names, last_w)}
-
+            last_w = _compute_causal_icir_weights_arr(
+                ic_arr[:cutoff], use_factor_momentum=use_factor_momentum, adaptive=adaptive)
+        out[t] = _combine_norm_mats_row(norm_arrs, t, last_w)
+    weights = {fn: float(w) for fn, w in zip(feat_names, last_w)}
     return pd.DataFrame(out, index=dates, columns=symbols, dtype="float64"), weights
 
 
@@ -982,6 +978,7 @@ def _build_prism_moe_scores(
     use_factor_momentum: bool = True,
     live_cycle_stage: str | None = None,
     use_cached_sentiment: bool = True,
+    score_training: bool = True,
 ) -> tuple[pd.DataFrame, dict[str, float], pd.Series, dict[str, Any]]:
     """PRISM-VQ inspired regime-conditioned Mixture-of-Experts factor router (zero lookahead)."""
     dates = panel["dates"]
@@ -1019,13 +1016,6 @@ def _build_prism_moe_scores(
         return w_global, experts, counts
 
     out = np.full((len(dates), len(symbols)), np.nan, dtype="float64")
-    mature = max(0, split_idx - rebalance_days)
-    is_global, is_experts, _ = _fit_expert_table(ic_arr[:mature], reg_arr[:mature])
-    for t in range(split_idx):
-        r_t = str(reg_arr[t])
-        w_t = is_experts.get(r_t, is_global)
-        out[t] = _combine_norm_mats_row(norm_arrs, t, w_t)
-
     panel_latest_regime = str(reg_arr[-1])
     effective_live_regime = panel_latest_regime
     regime_source = "panel_causal"
@@ -1041,10 +1031,7 @@ def _build_prism_moe_scores(
             effective_live_regime = mapped
             regime_source = f"sentiment:{cached_stage}({cached_td})"
 
-    latest_global = is_global
-    latest_experts = is_experts
-    latest_counts: dict[str, int] = {r: 0 for r in regimes}
-    for t in range(split_idx, len(dates)):
+    for t in range(0 if score_training else split_idx, len(dates)):
         cutoff = max(0, t - rebalance_days)
         w_global, experts, counts = _fit_expert_table(ic_arr[:cutoff], reg_arr[:cutoff])
         r_t = effective_live_regime if t == len(dates) - 1 else str(reg_arr[t])
@@ -1115,7 +1102,8 @@ def _build_lgbm_walk_forward_scores(
 
     def _fit_and_predict(train_cutoff_dt: pd.Timestamp, pred_slice: pd.DatetimeIndex) -> tuple[pd.DataFrame, LGBMRegressor | None]:
         train_df = feat_df[(dt_vals <= train_cutoff_dt) & feat_df["target"].notna()]
-        min_samples = min(150, max(40, len(feat_df) // 4))
+        # Future missing rows must not decide whether an earlier fit was feasible.
+        min_samples = 150
         if len(train_df) < min_samples:
             return pd.DataFrame(index=pred_slice, columns=symbols, dtype="float64"), None
         X_tr = train_df[feat_names].fillna(0.0).to_numpy(dtype="float32")
@@ -1134,7 +1122,9 @@ def _build_lgbm_walk_forward_scores(
     step = 20
     last_model: LGBMRegressor | None = None
     for g in range(split_idx, len(dates), step):
-        cutoff_idx = max(0, g - rebalance_days - 1)
+        cutoff_idx = g - rebalance_days - 1
+        if cutoff_idx < 0:
+            continue
         cutoff_dt = dates[cutoff_idx]
         pred_slice = dates[g : min(g + step, len(dates))]
         block, m = _fit_and_predict(cutoff_dt, pred_slice)
@@ -1143,8 +1133,11 @@ def _build_lgbm_walk_forward_scores(
             last_model = m
 
     # Final refit up to all settled bars before latest date for live top picks
-    latest_cutoff_idx = max(0, len(dates) - rebalance_days - 2)
-    latest_block, latest_model = _fit_and_predict(dates[latest_cutoff_idx], dates[-1:])
+    latest_cutoff_idx = len(dates) - rebalance_days - 2
+    if latest_cutoff_idx < 0 or (len(dates) - 1 - split_idx) % step == 0:
+        latest_block, latest_model = pred_scores.iloc[-1:], last_model
+    else:
+        latest_block, latest_model = _fit_and_predict(dates[latest_cutoff_idx], dates[-1:])
     if not latest_block.empty and latest_block.loc[dates[-1]].notna().any():
         pred_scores.loc[dates[-1]] = latest_block.loc[dates[-1]]
     elif pred_scores.loc[dates[-1]].isna().all():

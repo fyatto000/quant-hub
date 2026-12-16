@@ -718,6 +718,9 @@ def place_paper_order(
     is_odd_lot = qty_int % 100 != 0
 
     today_str, now_iso = _today_cst()
+    if source in ("auto_quant", "auto_stop_loss"):
+        from .market_quality import require_uncontested
+        require_uncontested(parsed.canonical_key, today_str)
     decimals = 3 if parsed.is_etf else 2
     explicit_name = (name or "").strip()
     sym_name = (
@@ -926,6 +929,9 @@ def mark_to_market(
     init_paper_db()
     today_str, now_iso = _today_cst()
     overrides = price_overrides or {}
+    if auto_stop_loss and not expected_trade_date:
+        expected_trade_date = today_str
+    from .market_quality import require_uncontested
     risk_alerts: list[dict[str, Any]] = []
     auto_sold: list[dict[str, Any]] = []
 
@@ -940,27 +946,27 @@ def mark_to_market(
 
     # Fetch latest prices & peak highs since buy OUTSIDE any SQLite transaction so network latency never locks DB.
     fetched_prices: dict[str, tuple[float, float]] = {}
-    buy_date_by_sym = {p["canonical_key"]: str(p.get("last_buy_date") or "") for p in positions}
+    initial = {p["canonical_key"]: p for p in positions}
     symbols_to_fetch = [p["canonical_key"] for p in positions if p["canonical_key"] not in overrides]
     if symbols_to_fetch:
         def _fetch_px(sym: str) -> tuple[str, float | None, float | None]:
             try:
                 _, _, df = fetch_daily_ohlcv(sym, lookback_days=40, force_refresh=force_refresh)
                 if df is not None and not df.empty:
-                    if expected_trade_date and (
-                        df.attrs.get("fallback_bar") or str(df["date"].iloc[-1])[:10] != expected_trade_date
+                    bar_day = str(df["date"].iloc[-1])[:10]
+                    require_uncontested(sym, bar_day)
+                    if df.attrs.get("fallback_bar") or bar_day > today_str or (
+                        expected_trade_date and bar_day != expected_trade_date
                     ):
                         return sym, None, None
                     last_c = float(df["close"].iloc[-1])
                     if not math.isfinite(last_c) or last_c <= 0:
                         return sym, None, None
-                    bdt = buy_date_by_sym.get(sym) or ""
-                    sub = df
-                    if bdt and "date" in df.columns:
-                        d_str = df["date"].astype(str).str.slice(0, 10)
-                        filt = df[d_str >= bdt]
-                        if not filt.empty:
-                            sub = filt
+                    bdt = str(initial[sym].get("last_buy_date") or "")
+                    # A purchase-day high can precede our fill. Keep only observed
+                    # marks and daily highs strictly after the most recent buy.
+                    d_str = df["date"].astype(str).str.slice(0, 10)
+                    sub = df[(d_str > bdt) & (d_str <= bar_day)] if bdt else df.iloc[:0]
                     hi_col = "high" if "high" in sub.columns else "close"
                     peak_h = max(last_c, float(sub[hi_col].astype(float).max()))
                     return sym, last_c, peak_h if math.isfinite(peak_h) else last_c
@@ -974,9 +980,18 @@ def mark_to_market(
                     fetched_prices[sym] = (px, peak_h if peak_h is not None else px)
 
     with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         _roll_t1_unlock(conn, account_id, today_str)
-        for p in positions:
+        # A network refresh may overlap a buy or sell. Use post-unlock quantities
+        # and never apply a quote to a replacement position.
+        current = conn.execute("SELECT * FROM paper_positions WHERE account_id=?", (account_id,)).fetchall()
+        for row in current:
+            p = dict(row)
             sym = p["canonical_key"]
+            original = initial.get(sym)
+            if not original or any(original[k] != p[k] for k in ("id", "last_buy_date", "total_qty", "updated_at")):
+                fetched_prices.pop(sym, None)
+                continue
             latest_px = float(p["last_price"])
             bar_peak = latest_px
             if sym in overrides:
@@ -984,7 +999,7 @@ def mark_to_market(
                 bar_peak = latest_px
             elif sym in fetched_prices:
                 latest_px, bar_peak = fetched_prices[sym]
-            elif expected_trade_date:
+            else:
                 # Keep the old mark for display only. Never fabricate a fresh quote or stop.
                 continue
             new_peak = max(float(p.get("peak_price") or 0.0), float(p.get("avg_cost") or 0.0), latest_px, bar_peak)
@@ -1129,6 +1144,15 @@ def run_auto_quant_rebalance(
         sentiment_ok=sentiment_ok, sent_date=sent_date, stale_positions=stale_positions, meta=meta_gate,
     )
     held = {p["canonical_key"] for p in positions}
+    from .market_quality import require_uncontested
+    try:
+        require_uncontested(set(screener.get("all_ranks") or {}) |
+                            {p["canonical_key"] for p in top_picks if isinstance(p, dict) and "canonical_key" in p},
+                            expected_td)
+    except ValueError as exc:
+        gate["allow_buy"] = False
+        gate["freshness_issues"].append(str(exc))
+        gate["reasons"].append(str(exc))
     from .strategy_lab import entry_monitor
     monitored = screener.get("active_factors") or []
     if screener.get("rejected_factors"):

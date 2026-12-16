@@ -737,6 +737,40 @@ def quant_toggle_factor(factor_id: int):
         raise HTTPException(status_code=404 if "not found" in str(exc) else 409, detail=str(exc)) from exc
 
 
+def _quality_report(online: bool):
+    from .market_quality import inspect
+    try:
+        return inspect(online)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/quant/market-quality")
+def local_market_quality():
+    return _quality_report(False)
+
+
+@app.post("/api/quant/market-quality")
+def cross_check_market_quality():
+    return _quality_report(True)
+
+
+@app.get("/api/quant/shadow")
+def shadow_summary():
+    from .shadow_lab import overview
+    return overview()
+
+
+@app.post("/api/quant/shadow")
+def shadow_record():
+    from .shadow_lab import overview, run_shadow
+    try:
+        result = run_shadow()
+        return {**overview(), **result}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 class EnsembleRequest(BaseModel):
     pool: Literal["ashare_core", "ashare_peer"] = "ashare_peer"
     horizon: Literal[5, 10] = 5
@@ -1309,7 +1343,23 @@ def evolution_hub_toggle_rule(rule_id: int, req: EvolutionRuleToggleRequest):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@app.post("/api/system/research-session")
+def research_session_ping(request: Request, tab: str = Query(min_length=16, max_length=64, pattern="^[a-f0-9]+$"),
+                          close: bool = False):
+    from .research_session import present
+    if request.headers.get("sec-fetch-site", "same-origin") != "same-origin":
+        raise HTTPException(status_code=403, detail="仅限本机工作台页面")
+    return {"active": present(tab, close=close)}
+
+
+@app.get("/api/system/research-status")
+def research_status():
+    from .research_status import overview
+    return overview(get_scheduler_config())
+
+
 class SchedulerConfigRequest(BaseModel):
+    interface_only: bool | None = None
     enabled: bool = False
     run_time: str = "15:15"
     weekdays_only: bool = True
