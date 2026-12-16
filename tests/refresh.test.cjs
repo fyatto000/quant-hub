@@ -10,6 +10,7 @@ function loadPage() {
   const context = vm.createContext({
     window: { addEventListener() {} },
     document: {
+      addEventListener() {},
       body: {classList: {add(){}, remove(){}, toggle(){}}},
       querySelectorAll: () => [],
       getElementById(id) {
@@ -76,7 +77,13 @@ test("independent hub replies do not remount the current nebula chart", () => {
   context.document.getElementById("nebula-hub-col").children = Array.from({length:9}, () => ({
     classList: {toggle(){}}, setAttribute(){}, querySelector: () => ({}),
   }));
+  context.window.innerWidth=1536;
+  const vp=context.document.getElementById("nebula-viewport");
+  vp.clientWidth=1200;
+  vp.clientHeight=800;
   context.window.nebulaUI.init();
+  assert.equal(context.document.getElementById("nebula-zoom-label").textContent, "85%");
+  assert.equal(context.document.getElementById("nebula-stage").style.transform,"translate3d(90px, 60px, 0) scale(0.85)");
   for(let i=0; i<8; i++){
     state.sentimentData = {latest:{sentiment_score:i}};
     context.window.nebulaUI.refresh();
@@ -477,4 +484,49 @@ test("P15 tab lease closes on pagehide and reconnects after restoration", () => 
   assert.equal(urls[1],urls[0]+"&close=true");
   events.pageshow();
   assert.equal(urls[2],urls[0]);
+});
+
+test("restoring a window resizes only changed visible charts, once per burst", () => {
+  const {run,context,state}=loadPage();
+  let scheduled, calls=0;
+  context.clearTimeout=()=>{scheduled=null};
+  context.setTimeout=fn=>{scheduled=fn;return 1};
+  const box={clientWidth:660,clientHeight:250};
+  state.quantChart={getDom:()=>box,getWidth:()=>660,getHeight:()=>250,resize(){calls++}};
+  state.metaAccuracyChart={getDom:()=>({clientWidth:0,clientHeight:0}),resize(){assert.fail("hidden chart")}};
+  context.document.hidden=true;
+  run("queueChartLayout()");
+  assert.equal(scheduled,null);
+  context.document.hidden=false;
+  run("for(let i=0;i<6;i++) queueChartLayout()");
+  scheduled();
+  assert.equal(calls,0);
+  box.clientWidth=790;
+  run("for(let i=0;i<6;i++) queueChartLayout()");
+  scheduled();
+  assert.equal(calls,1);
+});
+
+test("reactivating the selected research tab does not start another fetch or redraw", () => {
+  const {run,context}=loadPage();
+  for(const id of ["quant","alpha"]){
+    context.document.getElementById("tab-"+id).classList.contains = key=>key==="active";
+    context.requestAnimationFrame=()=>assert.fail("duplicate redraw");
+    run('switchTab("'+id+'")');
+  }
+});
+
+test("repeated alpha responses preserve the drawings and the current controls", () => {
+  const {run,context}=loadPage();
+  let changes=0;
+  context.window.echarts={init:()=>({setOption(){changes++},getOption(){return {}},clear(){assert.fail("already empty")}})};
+  const response={latest:{sentiment_score:52},history:[{sentiment_score:52,trade_date:"2026-12-15"}]};
+  context.payload=response;
+  run("renderSentimentDashboard(payload)");
+  run("renderSentimentDashboard(JSON.parse(JSON.stringify(payload)))");
+  assert.equal(changes,1);
+  response.history[0].sentiment_score=55;
+  run("renderSentimentDashboard(payload)");
+  assert.equal(changes,2);
+  run("renderMetaOverview({});renderMetaOverview({})");
 });

@@ -132,7 +132,8 @@ button:enabled:active,.nebula-node-card[data-act]:active {scale:.956;translate:0
   .layout-horizontal .quote-row {border-radius:14px}
   .layout-horizontal .quote-row:not(.active)::before {display:none}
   .layout-horizontal .quote-row:hover {translate:0 -1px}
-  .nebula-viewport:not(.panning) .nebula-stage {transition:transform .32s var(--ease)}
+  .nebula-stage { transform:translate3d(7.5%,7.5%,0) scale(.85) }
+  .nebula-viewport.zoom-interactive:not(.panning) .nebula-stage {transition:transform .32s var(--ease)}
 }
 @media(max-width:1180px) {
   .nebula-hub-node {padding-inline:9px}
@@ -319,4 +320,26 @@ input[type=checkbox],input[type=range],input[type=radio] {accent-color:var(--gol
 @media (prefers-reduced-motion:no-preference) {
   .rs-pair { transition:border-color .2s, box-shadow .2s; }
   .rs-pair:hover { border-color:#ffd88780; box-shadow:inset 0 1px 16px #fbd28509; }
+}
+
+/* Keep the long research pages on a stable painting surface when the
+   desktop compositor restores the window. Preserve gold rims and highlights. */
+:is(#tab-quant,#tab-alpha) :is(.card,.panel) {
+  -webkit-backdrop-filter:none;
+  backdrop-filter:none;
+  background:linear-gradient(127deg,#ffffff0c,transparent 33%,#fff1c405),#121210ed;
+}
+:is(#tab-quant,#tab-alpha) :is(button,select,.kpi,.detail-kpi,.sector-pill,.ladder-row,.bento-check-pill):hover {
+  translate:none;
+  transform:none;
+  scale:none;
+}
+#market-time { font-variant-numeric:tabular-nums; }
+.quote-chart.pending-quote { display:grid;place-items:center;color:var(--muted);font-size:13px; }
+@media(min-width:901px) {
+  .layout-horizontal .quote-placeholder {height:calc(9 * var(--hub-height) + 8 * var(--gap));flex:none}
+  .layout-horizontal .quote-row .quote-name {flex:1}
+  .layout-horizontal .quote-row .quote-data {flex:0 0 57%;min-width:0}
+  .layout-horizontal .quote-data .micro {min-width:0}
+  .layout-horizontal .quote-data span {flex:none}
 }

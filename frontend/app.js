@@ -51,6 +51,7 @@ const state = {
   showBoll: false,
   isIndex: false,
   watchlistPreloaded: false,
+  watchlistLoaded: false,
   liveRefreshEnabled: localStorage.getItem("qh_live_refresh") !== "0",
   liveRefreshInFlight: false,
   liveRefreshTicks: 0,
@@ -394,10 +395,34 @@ async function loadGlobalMarkets(manual = false) {
 
 /* ---------- Charting ---------- */
 
+// Window restoration can send a burst of resize events, including 0 × 0 and
+// unchanged boxes. Resizing a hidden ECharts canvas discards its drawing.
+function fitChart(chart) {
+  if (!chart || document.hidden || chart.isDisposed?.()) return;
+  const box = chart.getDom();
+  if (!box?.clientWidth || !box.clientHeight) return;
+  if (chart.getWidth() !== box.clientWidth || chart.getHeight() !== box.clientHeight) {
+    chart.resize({silent:true, animation:{duration:0}});
+  }
+}
+
+let layoutTimer;
+function queueChartLayout() {
+  clearTimeout(layoutTimer);
+  if (document.hidden) return;
+  layoutTimer = setTimeout(() => {
+    if (document.hidden) return;
+    for (const key of ["chart", "taChart", "reviewTrendChart", "reviewPieChart", "reviewBarChart",
+                       "quantChart", "paperChart", "sentimentChart", "metaWeightsChart", "metaAccuracyChart"]) {
+      fitChart(state[key]);
+    }
+    Object.values(state.dashCharts || {}).forEach(fitChart);
+  }, 140);
+}
+
 function ensureChart() {
   if (!state.chart) {
     state.chart = window.echarts.init($("kline-chart"));
-    window.addEventListener("resize", () => state.chart?.resize());
   }
   return state.chart;
 }
@@ -1081,6 +1106,7 @@ async function loadWatchlist() {
     if (!res.ok) return;
     const data = await res.json();
     state.watchlist = data.items || [];
+    state.watchlistLoaded = true;
     renderWatchlist();
     updateWatchButton();
     window.nebulaUI?.refresh();
@@ -1090,7 +1116,12 @@ async function loadWatchlist() {
       preloadWatchlistHistory();
     }
   } catch {
-    // ignore transient load failure
+    // Show the empty state if no watchlist was available.
+  } finally {
+    if (!state.watchlistLoaded) {
+      state.watchlistLoaded = true;
+      window.nebulaUI?.refresh();
+    }
   }
 }
 
@@ -1165,6 +1196,8 @@ function applyLoadedSymbolData(data, { fromCache = false, silentLive = false } =
   const sameChart = silentLive && state.canonicalKey === data.canonical_key
     && JSON.stringify(state.histBars) === JSON.stringify(data.bars)
     && JSON.stringify(state.displayIndex) === JSON.stringify(data.display_index || null);
+  if (sameChart && !state.symbolLoading && state.name === data.name
+      && Boolean(state.isIndex) === Boolean(data.is_index)) return;
   state.symbol = data.symbol;
   state.canonicalKey = data.canonical_key;
   state.name = data.name;
@@ -1244,7 +1277,8 @@ async function refreshActiveSymbolLive({ manual = false } = {}) {
     state.historyCache.set(activeKey.toUpperCase(), entry);
     if (data.canonical_key) state.historyCache.set(data.canonical_key.toUpperCase(), entry);
     if (data.symbol) state.historyCache.set(data.symbol.toUpperCase(), entry);
-    if (seq === state.loadSeq && state.canonicalKey === activeKey) {
+    if (seq === state.loadSeq && state.canonicalKey === activeKey && !state.symbolLoading
+        && (manual || (!document.hidden && state.liveRefreshEnabled && $("tab-workbench")?.classList.contains("active")))) {
       applyLoadedSymbolData(data, { fromCache: false, silentLive: true });
     }
     if (manual || (++state.liveRefreshTicks % 2 === 0)) {
@@ -1618,7 +1652,6 @@ async function batchForecastWatchlist() {
 function ensureTaChart() {
   if (!state.taChart) {
     state.taChart = window.echarts.init($("ta-chart"));
-    window.addEventListener("resize", () => state.taChart?.resize());
   }
   return state.taChart;
 }
@@ -2357,7 +2390,6 @@ function ensureReviewChart(key, elId) {
   if (!el || !window.echarts) return null;
   if (!state[key]) {
     state[key] = window.echarts.init(el);
-    window.addEventListener("resize", () => state[key]?.resize());
   }
   return state[key];
 }
@@ -2867,7 +2899,6 @@ async function submitManualRecord() {
 function ensureQuantChart() {
   if (!state.quantChart) {
     state.quantChart = window.echarts.init($("quant-equity-chart"));
-    window.addEventListener("resize", () => state.quantChart?.resize());
   }
   return state.quantChart;
 }
@@ -3000,6 +3031,7 @@ function labDiagnostics(h) {
 }
 
 function renderLabHistory(h) {
+  if (unchangedResult($("lab-history"), h)) return;
   const summary = h.settled
     ? `跨版本合计结算 ${Number(h.settled)} 期 · 因子有差异 ${Number(h.changed)} 期 · 活跃 ICIR 对种子组累计净收益差 ${labNumber(h.factor_gap)} 个百分点`
     : "尚无已到期的前瞻对照";
@@ -3409,6 +3441,10 @@ async function updateShadow(record=false) {
     const res = await fetch("/api/quant/shadow", {method:record ? "POST" : "GET"});
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "无法读取账本");
+    if (unchangedResult($("shadow-results"), data)) {
+      status.textContent = data.action || "";
+      return;
+    }
     const allocation = allocationHtml(data.allocation);
     const risk = riskOverlayHtml(data.risk_overlay);
     const execution = executionHtml(data.execution);
@@ -3537,11 +3573,23 @@ async function runQuantScreen() {
   }
 }
 
+// Preserve expanded details, selection and chart interaction on identical replies.
+const displayedResults = new WeakMap();
+function unchangedResult(element, data) {
+  if (!element) return false;
+  const signature = JSON.stringify(data);
+  if (displayedResults.get(element) === signature) return true;
+  displayedResults.set(element, signature);
+  return false;
+}
+
 async function loadFactorLibrary() {
   try {
     const res = await fetch("/api/quant/factors");
     const data = await res.json();
+    if (!res.ok) return;
     const factors = data.factors || [];
+    if (unchangedResult($("factor-list"), factors)) return;
     state.factors = factors;
     $("factor-count").textContent = String(factors.length);
     const listEl = $("factor-list");
@@ -4215,7 +4263,6 @@ function ensurePaperChart() {
   if (!el) return null;
   if (!state.paperChart) {
     state.paperChart = window.echarts.init(el);
-    window.addEventListener("resize", () => state.paperChart?.resize());
   }
   return state.paperChart;
 }
@@ -5174,7 +5221,6 @@ function ensureSentimentChart() {
   if (!el) return null;
   if (!state.sentimentChart) {
     state.sentimentChart = window.echarts.init(el);
-    window.addEventListener("resize", () => state.sentimentChart?.resize());
   }
   return state.sentimentChart;
 }
@@ -5184,7 +5230,6 @@ function ensureMetaWeightsChart() {
   if (!el) return null;
   if (!state.metaWeightsChart) {
     state.metaWeightsChart = window.echarts.init(el);
-    window.addEventListener("resize", () => state.metaWeightsChart?.resize());
   }
   return state.metaWeightsChart;
 }
@@ -5194,13 +5239,13 @@ function ensureMetaAccuracyChart() {
   if (!el) return null;
   if (!state.metaAccuracyChart) {
     state.metaAccuracyChart = window.echarts.init(el);
-    window.addEventListener("resize", () => state.metaAccuracyChart?.resize());
   }
   return state.metaAccuracyChart;
 }
 
 function renderSentimentDashboard(data) {
   if (!data) return;
+  if (unchangedResult($("sent-cycle-badge"), data)) return;
   state.sentimentData = data;
   const lat = data.latest || {};
   const hist = data.history || [];
@@ -5329,6 +5374,7 @@ async function refreshSentiment() {
 
 function renderMetaOverview(data) {
   if (!data) return;
+  if (unchangedResult($("meta-dim-bars"), data)) return;
   state.metaOverview = data;
   const w = data.latest_weights || {};
   const latestFc = (data.forecasts || [])[0] || null;
@@ -5505,7 +5551,7 @@ function renderMetaOverview(data) {
         },
         true,
       );
-    } else {
+    } else if (accChart.getOption()?.series?.length) {
       accChart.clear();
     }
   }
@@ -5588,7 +5634,7 @@ async function loadMetaOverview() {
 }
 
 function renderEvolutionHub(hub) {
-  if (!hub) return;
+  if (!hub || unchangedResult($("ev-hub-card"), hub)) return;
   const cal = hub.kronos_calibrator || {};
   const attr = hub.paper_attribution || {};
   const gate = hub.meta_trade_gate || {};
@@ -5737,7 +5783,7 @@ function connectResearchSession() {
   const pulse = () => {
     if (!open) return;
     fetch(url, {method:"POST", mode:"same-origin"}).then(res => {
-      if (res.ok && open && $("research-status")?.getClientRects().length) loadResearchStatus();
+      if (res.ok && open && !document.hidden && $("research-status")?.getClientRects().length) loadResearchStatus();
     }).catch(() => {});
   };
   pulse();
@@ -6038,6 +6084,7 @@ async function autoFetchEvents() {
 /* ---------- Events & Tab Switching ---------- */
 
 function switchTab(tabId) {
+  if ($("tab-" + tabId)?.classList.contains("active")) return;
   document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === tabId));
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabId}`));
   if (tabId === "nebula") {
@@ -6058,13 +6105,13 @@ function switchTab(tabId) {
   if (tabId === "quant") {
     updateLab();
     updateShadow();
-    requestAnimationFrame(() => state.quantChart?.resize());
+    requestAnimationFrame(() => fitChart(state.quantChart));
     loadFactorLibrary();
     loadStorageStats();
-    if (!state.quantLoaded) {
+    if (!state.quantLoaded && !$("btn-quant-screen")?.disabled) {
       runQuantScreen();
     }
-    if (!state.condLoaded) {
+    if (!state.condLoaded && !$("btn-cond-run")?.disabled) {
       runConditionScreen();
     }
   }
@@ -6101,11 +6148,9 @@ function switchTab(tabId) {
       $("meta-symbol-badge").textContent = `当前联动：${state.name || state.canonicalKey} (${state.canonicalKey})`;
     }
     requestAnimationFrame(() => {
-      state.sentimentChart?.resize();
-      state.metaWeightsChart?.resize();
-      state.metaAccuracyChart?.resize();
-      if (state.sentimentData) renderSentimentDashboard(state.sentimentData);
-      if (state.metaOverview) renderMetaOverview(state.metaOverview);
+      fitChart(state.sentimentChart);
+      fitChart(state.metaWeightsChart);
+      fitChart(state.metaAccuracyChart);
     });
     loadSentimentLatest();
     loadMetaOverview();
@@ -6538,6 +6583,7 @@ function initEvents() {
   $("lab-track").addEventListener("click", () => updateLab("track"));
   for (const id of ["lab-pool", "lab-horizon"]) {
     $(id).addEventListener("change", () => {
+      displayedResults.delete($("lab-history"));
       $("lab-history").innerHTML = $("lab-results").innerHTML = $("lab-status").textContent = "";
       updateLab();
     });
@@ -7241,11 +7287,6 @@ async function refreshDashboardAll() {
 }
 
 function initDashboardEvents() {
-  window.addEventListener("resize", () => {
-    if ($("tab-dashboard")?.classList.contains("active") && state.dashCharts) {
-      Object.values(state.dashCharts).forEach((ch) => ch?.resize?.());
-    }
-  });
   $("meta-symbol")?.addEventListener("input", () => {
     const val = ($("meta-symbol")?.value || "").trim().toUpperCase();
     if ($("meta-symbol-badge")) {
@@ -7689,6 +7730,8 @@ window.quantHub = {
 };
 
 window.addEventListener("DOMContentLoaded", () => {
+  window.addEventListener("resize", queueChartLayout);
+  document.addEventListener("visibilitychange", queueChartLayout);
   connectResearchSession();
   initSearch();
   initEvents();
