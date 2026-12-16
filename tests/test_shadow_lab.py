@@ -179,3 +179,54 @@ class TestShadow(unittest.TestCase):
         events[0]["records"][key]["invested"] = True
         state["books"][key]["accounts"]["full"]["nav"] = 1.6
         self.assertEqual(sh._report(state, events)["status"], "observing")
+
+    def test_dynamic_ranking_frozen_at_maturity_even_when_exit_deferred(self):
+        def ranked(*args):
+            return dict(snapshot(*args), ranks={k: i for i, k in enumerate(SYMBOLS)}, pool_size=5)
+        self.signals.side_effect = ranked
+        sh.run_shadow()
+        for i, key in enumerate(SYMBOLS):
+            self.prices[key].at[6, "open"] = 9 + i*.3
+            self.prices[key].at[7, "open"] = 10.5 - i*.1
+        self.at(6)
+        sh.run_shadow()
+        d = sh.overview()
+        self.assertTrue(all(not r["samples"] for r in d["allocation"]["rows"]))
+        self.at(7)
+        sh.run_shadow()
+        d = sh.overview()
+        p = d["allocation"]
+        self.assertAlmostEqual(d["cash"], p["cash"], delta=.05)
+        self.assertEqual(p["dynamic"], d["equity"]["guard"])
+        self.assertEqual(p["reference"], p["dynamic"])
+        for row in p["rows"]:
+            if row["key"].endswith("-5"):
+                self.assertEqual(row["latest"]["ic"], 1.)
+                self.assertEqual(row["latest"]["exit"], "2026-12-09")
+                self.assertEqual(row["samples"], 1)
+            else:
+                self.assertEqual(row["samples"], 0)
+
+    def test_upgrade_mid_cycle_only_follows_new_freezes(self):
+        state = sh._new(FACTORS, dict.fromkeys(sh.POOLS, SYMBOLS))
+        sh._advance(state, self.market.return_value, "2026-12-01", FACTORS)
+        # Simulate the P9 state format, including already open positions.
+        self.at(1)
+        sh._advance(state, self.market.return_value, "2026-12-02", FACTORS)
+        state.pop("policy")
+        for b in state["books"].values():
+            b["cycle"].pop("entry_day")
+        self.assertIsNone(sh._report(state, [])["allocation"]["start"])
+        self.at(7)
+        events, frozen = sh._advance(state, self.market.return_value, "2026-12-10", FACTORS)
+        self.assertEqual(len(frozen), 2)
+        self.assertEqual(sum("allocation" in e for e in events), 1)
+        p = sh._report(state, events)["allocation"]
+        self.assertEqual(p["start"], "2026-12-10")
+        self.assertEqual(p["cash"], sh.CAPITAL)
+        self.assertTrue(all(not r["samples"] for r in p["rows"]))
+        self.at(8)
+        events, _ = sh._advance(state, self.market.return_value, "2026-12-11", FACTORS)
+        p = sh._report(state, events)["allocation"]
+        self.assertAlmostEqual(p["cash"], sh.CAPITAL/2)
+        self.assertEqual(p["reference"], p["dynamic"])

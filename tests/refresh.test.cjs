@@ -351,3 +351,18 @@ test("P9 only records on request and preserves the displayed ledger after a refu
   assert.match(run('$("shadow-status").textContent'),/15:10/);
   assert.equal(run('$("shadow-run").disabled'),false);
 });
+
+test("P10 shows budget gaps, rollback, ranking changes and escaped audit messages", () => {
+  const {run,context} = loadPage();
+  context.policy = {start:"2026-12-01",rollback:{day:"day",reason:"<bad>"},dynamic:900,
+    reference:1000,excess:-10,cash:100,reserve:40,rows:[{key:"ashare_peer-5",stage:"paused",
+    samples:12,metrics:{prior:.11,ic:-.02,net:-.02,half:-.01},latest:{ic:null,n:15},
+    value:200,weight:22.22,target:225,reason:"<bad>"}],log:[{day:"day",key:null,detail:"<unsafe>"}]};
+  const html = run("allocationHtml(policy)");
+  assert.match(html,/已触发回滚/);
+  assert.match(html,/0.110 → -0.020/);
+  assert.match(html,/等待已锁定资金/);
+  assert.match(html,/IC 无效/);
+  assert.doesNotMatch(html,/<bad>|<unsafe>|NaN|undefined/);
+  assert.equal(run("allocationHtml(null)"), "");
+});

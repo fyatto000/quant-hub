@@ -3237,6 +3237,45 @@ function shadowHtml(d) {
       <div class="lab-grid"><table><thead><tr><th>日期</th><th>权益（元）</th><th>执行情况</th></tr></thead><tbody>${rows}</tbody></table></div></details>` : ""}`;
 }
 
+function allocationHtml(p) {
+  if (!p) return "";
+  const money = x => Number(x).toLocaleString("zh-CN", {minimumFractionDigits:2, maximumFractionDigits:2});
+  const names = {collecting:"采集中",normal:"常规",watch:"减半观察",paused:"暂停",probe:"半额试运行",strong:"可增配"};
+  const label = k => k ? (k.startsWith("ashare_core-") ? "核心" : "同业")+" · "+Number(k.split("-").at(-1))+" 日" : "组合";
+  const status = p.rollback ? "已触发回滚" : p.activated ? "动态分配中" : p.start ? "跟踪原组合" : "待首次记账";
+  const stats = [["动态权益（元）",money(p.dynamic)],["同期对照（元）",money(p.reference)],
+    ["收益差（百分点）",labNumber(p.excess)],["现金合计（元）",money(p.cash)],["其中未分配（元）",money(p.reserve)]];
+  const rows = p.rows.map(r => {
+    const m = r.metrics;
+    const ic = m ? Number(m.prior).toFixed(3)+" → "+Number(m.ic).toFixed(3) : "—";
+    return `<tr><td>${label(r.key)}</td><td>${names[r.stage]}</td><td>${Number(r.samples)} / 12</td>
+      <td>${ic}</td><td>${m ? labNumber(100*m.net)+"% / "+labNumber(100*m.half)+"%" : "—"}</td>
+      <td>${money(r.value)} · ${Number(r.weight).toFixed(1)}%</td><td>${money(r.target)}</td></tr>`;
+  }).join("");
+  const reasons = p.rows.map(r=>`<div>${label(r.key)}　${escapeHtml(r.reason)}
+    ${r.latest ? " · 最近排名覆盖 "+Number(r.latest.n || 0)+" 只，IC "+(r.latest.ic == null ? "无效" : Number(r.latest.ic).toFixed(3)) : ""}</div>`).join("");
+  const log = p.log.map(e=>`<div>${escapeHtml(e.day)}　${label(e.key)}　${escapeHtml(e.detail)}
+    ${e.amount == null ? "" : (e.amount > 0 ? "+" : "")+money(e.amount)+" 元"}</div>`).join("");
+  const pending = p.rows.some(r=>Math.abs(r.target-r.value)>.01);
+  return `<section class="shadow-policy">
+    <div class="lab-summary"><strong>动态预算对照 · ${status}</strong>
+      <span>${escapeHtml(p.start || "尚未开始")} · 独立核算，不叠加到上方权益</span></div>
+    ${p.rollback ? `<p class="budget-warnings">${escapeHtml(p.rollback.day)} · ${escapeHtml(p.rollback.reason)}。
+      动态分配已停止，${pending ? "等待已锁定资金结算后逐步恢复对照权重" : "已恢复同期对照权重"}。评级仅供观察。</p>` : ""}
+    <div class="budget-stats">${stats.map(([k,v])=>`<div>${k}<b>${v}</b></div>`).join("")}</div>
+    <div class="lab-grid"><table><thead><tr><th>组合</th><th>评级</th><th>有效期数</th><th>排名 IC<small>前六期 → 近六期</small></th>
+      <th>近六期净收益<small>控仓 / 固定半仓</small></th><th>当前预算（元）</th><th>目标预算（元）</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <details class="lab-method"><summary>评级依据与最近调整（${p.log.length}）</summary>
+      ${reasons}<hr>${log || "尚无调整记录"}</details>
+    <details class="lab-method"><summary>分配、恢复与回滚规则</summary>
+      排名 IC 衡量冻结分数与随后收益的排序相关性。每组至少 12 期有成交且排名有效才评级。
+      暂停时保留原组合跟踪，恢复需先通过三期观察，再半额试运行三期。增配仅使用其他组释放的预算。
+      首次调配后，相对对照的权益比从高点回落 3%，或动态权益从高点回落 8%，即停止动态分配。
+      只在结算后调整未锁定资金，补算日不调仓，回滚保留历史盈亏。
+    </details>
+  </section>`;
+}
+
 async function updateShadow(record=false) {
   const button = $("shadow-run");
   if (button.disabled) return;
@@ -3247,7 +3286,9 @@ async function updateShadow(record=false) {
     const res = await fetch("/api/quant/shadow", {method:record ? "POST" : "GET"});
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "无法读取账本");
+    const allocation = allocationHtml(data.allocation);
     $("shadow-results").innerHTML = shadowHtml(data);
+    $("shadow-allocation").innerHTML = allocation;
     status.textContent = data.action || "";
   } catch (error) {
     status.textContent = "影子账户未更新 · "+error.message;

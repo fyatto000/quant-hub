@@ -288,3 +288,7 @@ input[type=checkbox],input[type=range],input[type=radio] {accent-color:var(--gol
 .shadow-groups b { font-size:17px; margin-bottom:5px; }
 .shadow-groups progress { width:100%; height:5px; accent-color:#eec878; vertical-align:middle; }
 #shadow-status:not(:empty) { margin-top:10px; }
+
+.shadow-policy { margin-top:16px; padding:12px 0 2px; border-top:1px solid #f1cb783d; }
+.shadow-policy .lab-summary strong { font-size:15px; }
+.shadow-policy .lab-method hr { border:0; border-top:1px solid #f1cb7824; }

@@ -10,6 +10,7 @@ import sqlite3
 import pandas as pd
 
 from . import ensemble_lab as fusion, exposure_lab as risk, strategy_lab as lab
+from . import shadow_policy as policy
 from .config import DB_PATH
 from .factor_engine import list_factors
 from .quant_universe import get_pool_symbols
@@ -69,7 +70,9 @@ def _signal(frames, horizon, factors, day):
     for name, data in frames.items():
         history.update(name.encode())
         history.update(pd.util.hash_pandas_object(data, index=False).values.tobytes())
-    return {"day": day, "picks": picks, "risk": signal, "regime": fusion.STATES[model.states[-1]],
+    ranks = {s: float(v) for s, v in model.blend.iloc[-1].items() if math.isfinite(v)}
+    return {"day": day, "ranks": ranks, "pool_size": len(frames), "picks": picks,
+            "risk": signal, "regime": fusion.STATES[model.states[-1]],
             "weights": dict(zip(fusion.EXPERTS, model.weights.tolist())), "similar": model.similar,
             "refit": model.refits[-1], "coverage": model.coverage, "input_hash": history.hexdigest(),
             "start": str(dates[0].date()), "bars": len(dates)}
@@ -113,6 +116,11 @@ def _mark(book, data, day):
     cycle["age"] += 1
     first = cycle["age"] == 1
     due = cycle["age"] > book["horizon"]
+    if first:
+        cycle["entry_day"] = day
+    if cycle["age"] == book["horizon"] + 1 and cycle.get("entry_day") and cycle["snapshot"].get("ranks"):
+        cycle["ranking"] = policy.score_ic(cycle["snapshot"], data, pd.Timestamp(cycle["entry_day"]),
+                                           pd.Timestamp(day))
     quotes = {p["symbol"]: _quote(data[p["symbol"]], day) for p in picks}
     event = {"day": day, "signal": cycle["snapshot"]["day"], "quotes": quotes,
              "blocked": [], "deferred": [], "exits": {}, "stops": []}
@@ -148,6 +156,7 @@ def _mark(book, data, day):
             event["stops"].append(mode)
         book["accounts"][mode] = asdict(acc)
     if due and not any(p["positions"] for p in cycle["plans"].values()):
+        event["ranking"] = cycle.get("ranking", {})
         event["invested"] = cycle["plans"]["guard"]["invested"]
         event["returns"] = {m: book["accounts"][m]["nav"] / p["initial"] - 1
                             for m, p in cycle["plans"].items()}
@@ -166,6 +175,9 @@ def _advance(state, frames, day, factors):
     if any(s not in frames or frames[s].empty or frames[s].attrs.get("fallback_bar")
            or pd.Timestamp(frames[s].date.iloc[-1]) != today for s in symbols):
         raise ValueError("全池收盘数据未齐，暂不入账")
+    if "policy" not in state:
+        state["policy"] = policy.new(SLEEVES, CAPITAL, day)
+    allocation = state["policy"]
     events = []
     if previous:
         data = {s: frames[s].set_index("date") for s in symbols}
@@ -188,6 +200,8 @@ def _advance(state, frames, day, factors):
                     records[key] = _mark(book, data, dt.strftime("%Y-%m-%d"))
             events.append({"day": str(dt.date()), "records": records,
                            "equity": _equity(state), "catchup": dt < today})
+            if events[-1]["day"] >= allocation["start"]:
+                policy.update(allocation, state["books"], events[-1])
     frozen = []
     for key, book in state["books"].items():
         if book["cycle"]:
@@ -195,6 +209,7 @@ def _advance(state, frames, day, factors):
         selected = {s: frames[s] for s in state["spec"]["universe"][book["pool"]]}
         snapshot = _signal(selected, book["horizon"], factors, day)
         _freeze(book, snapshot)
+        allocation["rows"][key]["nav"] = book["accounts"]["guard"]["nav"]
         frozen.append(key)
     state.setdefault("inception", day)
     state["asof"] = day
@@ -257,7 +272,9 @@ def _report(state, events):
         ("双倍成本后盈利", returns["stress"] > 0),
         ("按交易日三等分，至少两段盈利", len(windows) == 3 and sum(w > 0 for w in windows) >= 2),
     )]
-    return {"version": VERSION, "initial": CAPITAL, "asof": state.get("asof"), "sleeves": items,
+    allocation = state.get("policy") or policy.new(SLEEVES, CAPITAL, None)
+    return {"allocation": policy.report(allocation, state["books"]),
+            "version": VERSION, "initial": CAPITAL, "asof": state.get("asof"), "sleeves": items,
             "holdings": sorted(positions.values(), key=lambda row: -row["value"]),
             "cash": round(sum(i["cash"] for i in items), 2), "equity": totals, "returns": returns,
             "drawdown": risk._pct(worst), "days": len(events), "windows": windows, "checks": checks,
