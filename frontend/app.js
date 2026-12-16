@@ -3029,6 +3029,73 @@ function renderLab(data) {
     <div class="muted">最新行业分组可覆盖 ${Number(c.eligible)}/${Number(data.size)} 只 · ${Number(c.groups)} 组 · 有行业快照 ${Number(c.industry_days)} 日。${data.same_factors ? "当前活跃因子与种子因子相同，暂不能衡量因子进化的增益。" : ""}</div>`;
 }
 
+function exposureCurve(section) {
+  const pts = section.ledger;
+  if (!pts.length) return "";
+  const lines = [["full","原融合","#a5b0c6"],["half","固定半仓","#63cbb6"],["guard","择时与回撤控制","#f3ca78"]];
+  const values = pts.flatMap(p=>lines.map(([k])=>Number(p.curve[k])));
+  const low = Math.min(-1,...values), high = Math.max(1,...values);
+  const y = v => 12 + (high-v)/(high-low)*132;
+  const x = i => 64+610*i/pts.length;
+  const grid = [high,0,low].map((v,i)=>`<path d="M64 ${y(v)} H674" stroke="#ffffff28" stroke-dasharray="${i===1?"5 3":"0"}"/>
+    <text x="55" y="${[16,80,147][i]}" fill="#bcb4a5" text-anchor="end">${i===1?"":v.toFixed(1)+"%"}</text>`).join("");
+  const paths = lines.map(([k,label,color])=>{
+    const points = [0,...pts.map(p=>Number(p.curve[k]))];
+    return `<polyline fill="none" stroke="${color}" stroke-width="${k==="guard"?2.6:1.6}" stroke-linejoin="round"
+      points="${points.map((v,i)=>x(i)+","+y(v)).join(" ")}"/>
+      ${pts.map((p,i)=>`<circle cx="${x(i+1)}" cy="${y(points[i+1])}" r="2.4" fill="${color}"><title>${escapeHtml(p.end)} · ${label} ${labNumber(points[i+1])}%</title></circle>`).join("")}`;
+  }).join("");
+  return `<div class="exposure-chart"><div class="lab-summary"><b>留出期累计净收益</b>
+    ${lines.map(([,label,color])=>`<span style="color:${color}">● ${label}</span>`).join("")}</div>
+    <svg viewBox="0 0 690 174" role="img" aria-label="留出期三种仓位策略的期末累计净收益对比">
+      ${grid}${paths}<text x="64" y="166">${escapeHtml(pts[0].signal)}</text>
+      <text x="674" y="166" text-anchor="end">${escapeHtml(pts.at(-1).end)}</text>
+    </svg></div>`;
+}
+
+function exposureHtml(e) {
+  if (!e) return "";
+  if (!e.holdout || !e.oos) return '<p class="budget-warnings">控仓验证样本不足</p>';
+  const pct = v => v == null ? "—" : Number(v).toFixed(2)+"%";
+  const hold = e.holdout;
+  const risk = hold.stats.guard;
+  const shift = e.sensitivity;
+  const phases = shift?.n ? `<details><summary>错开调仓日 · ${Number(shift.positive)} / ${Number(shift.n)} 组盈利 · 收益中位数 ${pct(shift.median)}</summary>
+    <div class="muted">仅改变留出期第一个信号日，${Number(shift.better)} 组跑赢同期原融合。各组使用重叠行情，不能当作独立验证。未择优切换。</div>
+    <div class="lab-grid"><table><thead><tr><th>推迟交易日</th><th>配对期数</th><th>共同排除</th><th>原融合</th><th>控仓收益</th><th>控仓回撤</th></tr></thead>
+    <tbody>${shift.rows.map(r=>`<tr><td>${Number(r.offset)}</td><td>${Number(r.n)}</td><td>${Number(r.gaps)}</td><td>${pct(r.full)}</td><td>${pct(r.net)}</td><td>${pct(r.drawdown)}</td></tr>`).join("")}</tbody></table></div>
+    </details>` : "";
+  const names = {full:"原融合",half:"固定半仓",market:"仅市场择时",guard:"择时与回撤控制",stress:"控仓 · 双倍成本"};
+  const rows = Object.entries(names).map(([mode,name])=>{
+    const h=hold.stats[mode], o=e.oos.stats[mode];
+    return `<tr class="${mode==="guard"?"ensemble-row":""}"><td>${name}</td><td>${pct(o.net)}</td><td>${pct(o.drawdown)}</td>
+      <td class="lab-final">${pct(h.net)}</td><td>${pct(h.drawdown)}</td><td>${pct(h.exposure)}</td><td>${Number(h.flat)} / ${hold.n}</td>
+      <td>${Number(h.triggers)}</td></tr>`;
+  }).join("");
+  const history = (label,section) => `<details><summary>${label}逐期记录 · ${Number(section.n)} 期</summary>
+    <div class="lab-grid"><table><thead><tr><th>信号日</th><th>广度 / 波动</th><th>目标 / 成交仓位</th><th>期内均仓</th><th>本期净收益</th><th>仓位依据</th><th>触发 / 最后卖出</th></tr></thead>
+      <tbody>${section.ledger.map(r=>`<tr><td>${escapeHtml(r.signal)}</td><td>${pct(r.breadth)} / ${pct(r.volatility)}</td>
+        <td>${pct(r.target)} / ${pct(r.filled)}</td><td>${pct(r.exposure)}</td><td>${pct(r.net)}</td><td>${escapeHtml(r.reason)}</td>
+        <td>${escapeHtml(r.stop || "—")} / ${escapeHtml(r.last_sale || "—")}</td></tr>`).join("")}</tbody></table></div></details>`;
+  return `<section class="portfolio-budget exposure-report">
+    <div class="budget-head"><strong>控仓与盈利验证 · 状态融合</strong>
+      <span>${e.passed ? "达到研究条件" : "未通过全部研究条件"} · 仅回放</span></div>
+    <div class="budget-stats">
+      <div>留出控仓净收益<b>${pct(risk.net)}</b></div><div>相对原融合<b>${labNumber(hold.return_delta)} 个百分点</b></div>
+      <div>最大回撤改善<b>${labNumber(hold.dd_delta)} 个百分点</b></div><div>留出平均现金<b>${pct(100-risk.exposure)}</b></div>
+    </div>
+    <div class="exposure-split">${exposureCurve(hold)}<div class="exposure-checks">
+      ${e.checks.map(c=>`<div class="${c.ok?"passed":"pending"}">${c.ok?"✓":"×"}　${escapeHtml(c.label)}</div>`).join("")}
+      <div class="muted">留出三段收益　${risk.windows.map(pct).join(" / ")}</div></div></div>
+    <div class="lab-grid"><table><thead><tr><th>方案</th><th>样本外收益</th><th>样本外回撤</th><th>留出收益</th><th>留出回撤</th><th>留出均仓</th><th>留出空仓期</th><th>留出触发数</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <div class="muted">回撤按每日收盘和期末卖出后净值计算。达到 10% 是退出信号，跳空或无法成交可能使实际回撤更大。现金收益按零计。最新市场仓位上限 ${pct(e.latest.market_cap)}（${escapeHtml(e.latest.reason)}），未计账户风控。</div>
+    <div class="muted">留出控仓路径 · 延迟退出 ${Number(risk.deferred)} 次 · 缺价沿用前值 ${Number(risk.stale)} 次</div>
+    <div class="muted">本次复用 P7 已查看过的历史留出期，六项检查只用于筛选研究方案。尚无独立前瞻验证。</div>
+    ${phases}${history("留出",hold)}${history("样本外",e.oos)}
+    <details><summary>空仓与恢复规则</summary>高波动回落，或站上 20 日均线的比例不超过 35% 且 20 日平均收益为负时空仓。按状态和 18% 年化波动预算控制仓位。回撤达到 5% 后下期预算减半，达到 10% 后尝试次日开盘退出，空仓一期。连续两日上行且广度恢复后最多用 25% 仓位试仓，试仓再亏 3% 则重新暂停。两段独立起算，固定规则只用于历史实验。</details>
+  </section>`;
+}
+
 function renderEnsemble(data) {
   const n = v => v == null ? "—" : Number(v).toFixed(3);
   const change = (v,unit="%") => v == null ? "—" :
@@ -3065,6 +3132,7 @@ function renderEnsemble(data) {
     <div class="muted">各期选前五只，按同一组非重叠日期扣费复利，回撤按期末净值计算。评级另用 P6 连续调仓验证，DSR 按 ${Number(data.trials)} 次试验校正，评级不代表绝对收益为正。</div>
     ${data.gaps.length ? `<details class="budget-warnings"><summary>共同排除 ${data.gaps.length} 期 · 结果可能有偏差</summary>
       ${data.gaps.map(g=>escapeHtml(g.day+" · "+g.reason)).join("<br>")}</details>` : ""}
+    ${exposureHtml(data.exposure)}
     <div class="ensemble-panels"><section><strong>最新融合权重</strong>${weights}
       <div class="muted">近 120 个成熟截面中同状态 ${Number(data.similar)} 个。少于 20 个时仅用整体表现。</div></section>
       <section><strong>各状态相对等权的平均差 · 全部配对期</strong>${regimes}</section></div>
@@ -3088,7 +3156,7 @@ async function updateLab(mode="history") {
   if (run) {
     labBusy = true;
     controls.forEach(id => $(id).disabled = true);
-    status.textContent = extended ? "正在核验长样本并逐窗训练六组模型，首次同步需稍候…" : "正在验证四组模型，期间不会下单或切换模型…";
+    status.textContent = extended ? "正在核验长样本、逐窗训练模型并回放五组仓位方案，首次同步需稍候…" : "正在验证四组模型，期间不会下单或切换模型…";
     $("lab-results").innerHTML = "";
   }
   try {

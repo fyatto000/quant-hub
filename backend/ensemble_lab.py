@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 
 from . import backtest_engine as bt, strategy_lab as lab
+from .exposure_lab import evaluate_exposure, start_sensitivity
 from .factor_engine import list_factors
 from .research_history import load_history
 from .validation_gate import compute_fast_rank_ic
@@ -153,23 +154,33 @@ def _blend(scores, panel, states, start, horizon):
             pd.DataFrame(ranks.mean(axis=2), index=dates, columns=panel["symbols"]), weights, similar)
 
 
-def _matched(panel, scores, states, horizon):
+def _paired_periods(panel, scores, states, horizon, *, holdout_offset=None):
     """Disjoint periods with a common execution rule. Never replace a failed pick."""
     dates = panel["dates"]
     split, holdout = int(.55*len(dates)), int(.80*len(dates))
     periods = []
     gaps = []
-    for segment, first, end in (("oos", split, holdout), ("holdout", holdout, len(dates))):
+    ranges = [("oos", split, holdout), ("holdout", holdout, len(dates))]
+    if holdout_offset is not None:
+        ranges = [("holdout", holdout + holdout_offset, len(dates))]
+    for segment, first, end in ranges:
         for g in range(first, end - horizon - 1, horizon + 1):
             try:
                 baskets = lab._basket(scores, panel, g)
                 returns = lab._returns(panel, baskets, dates[g], dates[g+1], dates[g+1+horizon])
             except ValueError as exc:
-                gaps.append({"day": str(dates[g].date()), "reason": str(exc)})
+                gaps.append({"day": str(dates[g].date()), "reason": str(exc), "segment": segment})
                 continue
-            periods.append({"segment": segment, "state": states[g], "returns": returns})
-    if not periods:
+            periods.append({"segment": segment, "state": states[g], "returns": returns,
+                            "index": g, "picks": baskets["ensemble"]})
+    if not periods and holdout_offset is None:
         raise ValueError("没有可共同结算的回放期次")
+
+    return periods, gaps
+
+
+def _matched(panel, scores, states, horizon, *, paired=None):
+    periods, gaps = paired if paired is not None else _paired_periods(panel, scores, states, horizon)
 
     def summary(rows, model):
         if not rows:
@@ -193,7 +204,11 @@ def _matched(panel, scores, states, horizon):
 
 
 def _evaluate(panel, scores, states, horizon):
-    paired, counts, gaps, by_state = _matched(panel, scores, states, horizon)
+    periods, gaps = _paired_periods(panel, scores, states, horizon)
+    paired, counts, gaps, by_state = _matched(panel, scores, states, horizon, paired=(periods, gaps))
+    exposure = evaluate_exposure(panel, states, periods, horizon, gaps)
+    shifts = [_paired_periods(panel, scores, states, horizon, holdout_offset=d) for d in range(horizon + 1)]
+    exposure["sensitivity"] = start_sensitivity(panel, states, shifts, horizon)
     rows = []
     trials = max(len(scores), len(list_factors()))
     for key, score in scores.items():
@@ -218,7 +233,7 @@ def _evaluate(panel, scores, states, horizon):
         delta[segment] = (round(paired["ensemble"][segment]-paired["equal"][segment], 3)
                           if counts[segment] else None)
     return {"rows": rows, "counts": counts, "gaps": gaps, "by_state": by_state,
-            "delta": delta, "trials": trials}
+            "delta": delta, "trials": trials, "exposure": exposure}
 
 
 def run_experiment(pool="ashare_peer", horizon=5):

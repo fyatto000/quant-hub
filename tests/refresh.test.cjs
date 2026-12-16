@@ -299,3 +299,27 @@ test("long-window experiment stays independent from frozen strategies and flags 
   assert.match(html,/3.12 个百分点/);
   assert.doesNotMatch(html,/<bad>|<x>|<why>|<gap>|NaN/);
 });
+
+test("P8 shows matched baselines, a non-passing split and escaped period details", () => {
+  const {run} = loadPage();
+  const html = run(`(()=>{
+    const row = {net:16.05,drawdown:-9.06,flat:8,triggers:0,exposure:33.52,
+      deferred:0,stale:0,windows:[23.02,-4.13,-1.6]};
+    const section = {n:26,return_delta:19.64,dd_delta:15.36,
+      stats:{guard:row,market:row,stress:row,half:row,full:row},
+      ledger:[{signal:"2026-08-01",end:"2026-08-10",curve:{guard:16.05,full:-3.59,half:-1.27},
+        reason:"<bad>",net:16,exposure:33,target:35,filled:35}]};
+    return exposureHtml({holdout:section,oos:section,passed:false,
+      sensitivity:{n:6,positive:3,better:4,median:.8,rows:[{offset:0,n:26,gaps:0,net:16.05,full:-3.59,drawdown:-9.06}]},
+      checks:[{label:"分段收益不足",ok:false}],latest:{market_cap:35,reason:"<x>"}});
+  })()`);
+  assert.match(html,/固定半仓/);
+  assert.match(html,/错开调仓日 · 3 \/ 6 组盈利/);
+  assert.match(html,/双倍成本/);
+  assert.match(html,/分段收益不足/);
+  assert.match(html,/未通过全部研究条件/);
+  assert.match(html,/66.48%/);
+  assert.match(html,/polyline/);
+  assert.doesNotMatch(html,/<bad>|<x>|NaN|undefined/);
+  assert.equal(run('exposureHtml(undefined)'),"");
+});

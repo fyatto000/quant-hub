@@ -269,3 +269,15 @@ input[type=checkbox],input[type=range],input[type=radio] {accent-color:var(--gol
 .ensemble-state { display:grid; grid-template-columns:1fr 1fr 1fr; margin-top:7px; text-align:right; }
 .ensemble-state span:first-child {text-align:left;}
 @media (max-width:700px) { #lab-track {grid-column:1/-1;} }
+
+.exposure-report { min-width:0; margin-top:18px; }
+.exposure-split { display:grid; grid-template-columns:minmax(0,2fr) minmax(230px,1fr); gap:16px; align-items:center; }
+.exposure-chart,.exposure-checks { background:#0808084f; border:1px solid #dec38421; border-radius:12px; padding:12px; }
+.exposure-chart svg { display:block; width:100%; margin-top:6px; fill:#c9c1b4; font-size:12px; font-variant-numeric:tabular-nums; }
+.exposure-chart circle { transition:r .15s ease; }
+.exposure-chart circle:hover { r:5px; }
+.exposure-checks .passed {color:#70dcc1;}
+.exposure-checks .pending {color:#ffbe92;}
+.exposure-checks .muted {margin-top:6px;}
+@media(max-width:900px) { .exposure-split {grid-template-columns:minmax(0,1fr);} }
+@media(max-width:540px) { .exposure-chart {overflow-x:auto;} .exposure-chart svg {min-width:480px;} }
