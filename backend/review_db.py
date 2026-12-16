@@ -281,7 +281,7 @@ def _evaluate_hit(direction: str, actual_return_pct: float) -> tuple[int, str | 
     return hit, note
 
 
-def settle_due_predictions(horizon_days: int | None = None) -> dict[str, Any]:
+def settle_due_predictions(horizon_days: int | None = None, *, refresh_rules: bool = True) -> dict[str, Any]:
     init_db()
     now_cst = datetime.now(CST)
     today_str = now_cst.strftime("%Y-%m-%d")
@@ -388,7 +388,7 @@ def settle_due_predictions(horizon_days: int | None = None) -> dict[str, Any]:
     pending_total = int(pending_meta["cnt"]) if pending_meta else 0
     settled_today_count = int(settled_today_row["cnt"]) if settled_today_row else 0
 
-    if settled_items:
+    if settled_items and refresh_rules:
         try:
             from .evolution_hub import refresh_statistical_rules
 

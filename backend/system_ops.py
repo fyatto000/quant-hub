@@ -7,12 +7,14 @@ import os
 import re
 import sqlite3
 import threading
+from time import perf_counter
 import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .trading_calendar import is_session
+from . import pipeline_audit as audit
+from .trading_calendar import is_session, latest_session
 from .config import DATA_DIR, DB_PATH
 from .meta_alpha import evolve_meta_weights
 from .monitor_service import scan_monitor_rules
@@ -70,6 +72,7 @@ DEFAULT_SCHEDULER_CFG: dict[str, Any] = {
     "last_run_at": None,
     "last_trigger": None,
     "last_result": None,
+    "scheduled_progress": None,
 }
 
 _pipeline_lock = threading.Lock()
@@ -335,7 +338,7 @@ def save_llm_config(payload: dict[str, Any]) -> dict[str, Any]:
 def get_scheduler_config() -> dict[str, Any]:
     stored = _read_meta_json("scheduler_config", DEFAULT_SCHEDULER_CFG)
     merged = copy.deepcopy(DEFAULT_SCHEDULER_CFG)
-    for key in ("enabled", "run_time", "weekdays_only", "last_run_date", "last_run_at", "last_trigger", "last_result"):
+    for key in ("enabled", "run_time", "weekdays_only", "last_run_date", "last_run_at", "last_trigger", "last_result", "scheduled_progress"):
         if key in stored:
             merged[key] = stored[key]
     stored_tasks = stored.get("tasks")
@@ -370,11 +373,14 @@ def save_scheduler_config(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _run_paper_mtm_all() -> dict[str, Any]:
     accounts = list_paper_accounts()
-    alert_count = 0
+    alert_count = stale_count = 0
+    expected = latest_session(datetime.now(CST)).isoformat()
     for acc in accounts:
-        snap = mark_to_market(int(acc["id"]), auto_stop_loss=False)
+        snap = mark_to_market(int(acc["id"]), auto_stop_loss=False, expected_trade_date=expected)
         alert_count += len(snap.get("risk_alerts") or [])
-    return {"accounts": len(accounts), "risk_alerts": alert_count}
+        held = {p["canonical_key"] for p in snap["snapshot"]["positions"]}
+        stale_count += len(held.difference(snap["refreshed_symbols"]))
+    return {"accounts": len(accounts), "risk_alerts": alert_count, "stale_count": stale_count}
 
 
 def run_after_close_pipeline(
@@ -394,28 +400,48 @@ def run_after_close_pipeline(
 
         now_cst = datetime.now(CST)
         started_at = now_cst.isoformat(timespec="seconds")
-        steps: dict[str, dict[str, Any]] = {}
+        selected, included = audit.plan(selected)
+        scheduled = trigger == "scheduled" and task_filter is None
+        if scheduled and not audit.due(cfg, now_cst):
+            return {"result": cfg["last_result"], "scheduler": cfg}
+        progress = audit.previous(cfg, now_cst) if scheduled else {}
+        attempt = progress.get("attempt", 0) + 1
+        prior = progress.get("steps", {})
+        steps = {}
+        started = perf_counter()
 
         def _exec(step_name: str, fn) -> None:
+            tick = perf_counter()
             try:
                 res = fn()
-                steps[step_name] = {"ok": True, "summary": res}
+                problem = audit.incomplete(step_name, res)
+                steps[step_name] = {"ok": not problem, "summary": res}
+                if problem:
+                    steps[step_name]["error"] = problem
             except Exception as exc:
                 steps[step_name] = {"ok": False, "error": str(exc)}
-
-        if "daily_evolution" in selected:
-            selected = [k for k in selected if k not in {"sentiment", "settle_review", "meta_evolve"}]
+            steps[step_name]["elapsed_ms"] = round(1000*(perf_counter()-tick))
+            steps[step_name]["attempt"] = attempt
 
         for step_name in selected:
+            if step_name in prior and (prior[step_name]["ok"] or step_name in audit.NO_RETRY):
+                steps[step_name] = {**prior[step_name], "reused": True}
+                continue
+            failed = [k for k in audit.DEPENDENCIES.get(step_name, ()) if k in steps and not steps[k]["ok"]]
+            if failed:
+                steps[step_name] = {"ok": False, "blocked_by": failed, "error": "前置任务未通过，未执行",
+                                    "elapsed_ms": 0, "attempt": attempt}
+                continue
             if step_name == "market_quality":
-                from .market_quality import scheduled
-                _exec(step_name, scheduled)
+                from .market_quality import scheduled as run_quality
+                _exec(step_name, run_quality)
             elif step_name == "sentiment":
                 _exec(
                     "sentiment",
                     lambda: (
                         lambda d: {
                             "trade_date": d.get("trade_date"),
+                            "limits_reconciled": bool(d.get("limits_reconciled")),
                             "cycle_stage": d.get("cycle_stage"),
                             "sentiment_score": d.get("sentiment_score"),
                         }
@@ -427,6 +453,7 @@ def run_after_close_pipeline(
                     lambda: (
                         lambda d: {
                             "settled_count": d.get("settled_count", 0),
+                            "skipped_count": d.get("skipped_count", 0),
                             "pending_count": d.get("pending_count", 0),
                             "next_due_date": d.get("next_due_date"),
                         }
@@ -438,6 +465,7 @@ def run_after_close_pipeline(
                     lambda: (
                         lambda d: {
                             "evolved_count": d.get("evolved_count", 0),
+                            "unresolved_count": d.get("unresolved_count", 0),
                             "weights": {
                                 k: v
                                 for k, v in (d.get("current_weights") or {}).items()
@@ -479,7 +507,8 @@ def run_after_close_pipeline(
                     )(create_db_backup(tag=bak_tag)),
                 )
 
-        finished_at = datetime.now(CST).isoformat(timespec="seconds")
+        finished = datetime.now(CST)
+        finished_at = finished.isoformat(timespec="seconds")
         ok_count = sum(1 for v in steps.values() if v.get("ok"))
         fail_count = len(steps) - ok_count
         summary = {
@@ -488,12 +517,21 @@ def run_after_close_pipeline(
             "trigger": trigger,
             "ok_count": ok_count,
             "fail_count": fail_count,
-            "steps": steps,
+            "steps": steps, "included": included, "attempt": attempt,
+            "elapsed_ms": round(1000*(perf_counter()-started)),
+            "blocked_count": sum(bool(s.get("blocked_by")) for s in steps.values()),
+            "reused_count": sum(bool(s.get("reused")) for s in steps.values()),
         }
 
         cfg = get_scheduler_config()
-        if trigger == "scheduled" or (task_filter is None and not fail_count):
-            cfg["last_run_date"] = now_cst.strftime("%Y-%m-%d")
+        day = now_cst.date().isoformat()
+        if scheduled:
+            checkpoint = audit.checkpoint(day, finished, attempt, steps)
+            cfg["scheduled_progress"] = checkpoint
+            summary["retry_at"] = checkpoint["retry_at"]
+        if task_filter is None and not fail_count and now_cst.strftime("%H:%M") >= cfg["run_time"]:
+            cfg["last_run_date"] = day
+            cfg["scheduled_progress"] = None
         cfg["last_run_at"] = finished_at
         cfg["last_trigger"] = trigger
         cfg["last_result"] = summary
@@ -515,10 +553,7 @@ async def scheduler_loop() -> None:
             now_cst = datetime.now(CST)
             if cfg.get("weekdays_only", True) and not is_session(now_cst.date()):
                 continue
-            today_str = now_cst.strftime("%Y-%m-%d")
-            if cfg.get("last_run_date") == today_str:
-                continue
-            if now_cst.strftime("%H:%M") < str(cfg.get("run_time") or "15:15"):
+            if not audit.due(cfg, now_cst):
                 continue
             try:
                 await asyncio.to_thread(run_after_close_pipeline, None, "scheduled")

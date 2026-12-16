@@ -72,14 +72,14 @@ def _scores(panel, horizon, start):
     weights = {}
     for model, subset in (("seed", seeds), ("icir", current)):
         scores[model], weights[model] = bt._build_icir_scores(
-            subset, ics, panel, start, horizon, adaptive=model != "seed")
+            subset, ics, panel, start, horizon, score_training=False, adaptive=model != "seed")
     # Freeze an auxiliary basket, never eligible for model selection.
     if list(current) == list(seeds):
         control, weights["control"] = scores["seed"], weights["seed"]
     else:
-        control, weights["control"] = bt._build_icir_scores(current, ics, panel, start, horizon, adaptive=False)
+        control, weights["control"] = bt._build_icir_scores(current, ics, panel, start, horizon, score_training=False, adaptive=False)
     scores["prism_moe"], weights["prism_moe"], _, _ = bt._build_prism_moe_scores(
-        current, ics, panel, start, horizon, use_cached_sentiment=False)
+        current, ics, panel, start, horizon, use_cached_sentiment=False, score_training=False)
     scores["lgbm"], weights["lgbm"] = bt._build_lgbm_walk_forward_scores(current, panel, start, horizon)
     versions = {"seed": list(seeds), "active": list(current), "weights": weights,
                 "factor_ids": [f["id"] for f in active], "protocol": PROTOCOL}
@@ -360,11 +360,18 @@ def scheduled_comparison():
     now = datetime.now(CST)
     if not is_session(now.date()) or now.strftime("%H:%M") < "15:10":
         raise ValueError("策略对照需在交易日北京时间 15:10 之后运行")
-    loaded = load_pool_frames("ashare_peer", lookback_days=480, force_refresh=True)
+    loaded = None
     actions = []
     for horizon in (5, 10):
-        result = run_comparison(horizon=horizon, track=True, _loaded=loaded)
-        history = result["history"]
+        history = get_history("ashare_peer", horizon)
+        day = now.date().isoformat()
+        if (history["signal"] and history["signal"] >= day) or (history["due"] and history["due"] > day):
+            history["action"] = "保留已冻结对照，未到期免重训"
+        else:
+            if loaded is None:
+                loaded = load_pool_frames("ashare_peer", lookback_days=480, force_refresh=True)
+            result = run_comparison(horizon=horizon, track=True, _loaded=loaded)
+            history = result["history"]
         alerts = [MODELS[m] for m, item in history.get("health", {}).items()
                   if item["status"] == "alert" or (history.get("protocol") == PROTOCOL
                                                   and horizon == 5 and item.get("paused"))]

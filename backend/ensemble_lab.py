@@ -279,10 +279,10 @@ def run_experiment(pool="ashare_peer", horizon=5):
         (start, active, seeds, current, ics, coverage, states, refits,
          blend, equal, weights, similar) = _fusion(panel, horizon)
         scores = {}
-        scores["seed"], _ = bt._build_icir_scores(seeds, ics, panel, start, horizon, adaptive=False)
-        scores["icir"], _ = bt._build_icir_scores(current, ics, panel, start, horizon)
+        scores["seed"], _ = bt._build_icir_scores(seeds, ics, panel, start, horizon, score_training=False, adaptive=False)
+        scores["icir"], _ = bt._build_icir_scores(current, ics, panel, start, horizon, score_training=False)
         scores["prism_moe"], *_ = bt._build_prism_moe_scores(
-            current, ics, panel, start, horizon, use_cached_sentiment=False)
+            current, ics, panel, start, horizon, use_cached_sentiment=False, score_training=False)
         scores["lgbm"], _ = bt._build_lgbm_walk_forward_scores(current, panel, start, horizon, n_jobs=2)
         scores.update(equal=equal, ensemble=blend)
         result = _evaluate(panel, scores, states, horizon)

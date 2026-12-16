@@ -429,3 +429,19 @@ test("P13 local and remote quality checks are distinct and errors preserve the l
   assert.match(run('settlementBasisHtml({base_close:10,settlement_base:9})'),/9.0000/);
   assert.equal(run('settlementBasisHtml({base_close:10})'),"");
 });
+
+test("P14 audit explains dependencies, retry time, reused work and sanitized failures", () => {
+  const {run,context}=loadPage();
+  context.audit = {elapsed_ms:1590,attempt:2,fail_count:2,retry_at:"2026-12-15T16:20:00+08:00",
+    included:["settle_review"],steps:{
+      market_quality:{ok:false,error:"<bad>",elapsed_ms:1000},
+      daily_evolution:{ok:false,blocked_by:["market_quality"]},
+      monitor_scan:{ok:true,reused:true}}};
+  const html = run("pipelineAuditHtml(audit)");
+  assert.match(html,/等待 行情核验/);
+  assert.match(html,/16:20:00/);
+  assert.match(html,/1.59 秒/);
+  assert.match(html,/成功 · 沿用/);
+  assert.doesNotMatch(html,/<bad>|NaN|undefined/);
+  assert.equal(run("pipelineAuditHtml({steps:{}})"),"");
+});

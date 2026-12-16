@@ -7300,15 +7300,41 @@ function renderBackupList(backups, backupDir) {
     .join("");
 }
 
+function pipelineAuditHtml(result) {
+  if (!result?.steps || result.elapsed_ms == null) return "";
+  const labels = {market_quality:"行情核验",sentiment:"收盘情绪",settle_review:"复盘结算",meta_evolve:"五维进化",
+    daily_evolution:"每日研究",strategy_comparison:"策略对照",shadow_forward:"影子记账",
+    paper_mtm:"持仓估值",monitor_scan:"监控扫描",auto_backup:"数据备份"};
+  const name = key => escapeHtml(labels[key] || key);
+  const seconds = ms => (Number(ms || 0)/1000).toFixed(2)+" 秒";
+  const rows = Object.entries(result.steps).map(([key,s])=>{
+    const status = s.blocked_by ? "受阻" : s.ok ? "成功" : "失败";
+    const detail = s.blocked_by ? "等待 "+s.blocked_by.map(name).join("、")
+      : escapeHtml(s.error || s.summary?.action || (key==="market_quality" ? "双源通过 "+Number(s.summary?.confirmed || 0)+"，单源 "+Number(s.summary?.single || 0) : "已完成"));
+    return `<tr><td>${name(key)}</td><td>${status}${s.reused ? " · 沿用" : ""}</td>
+      <td>${s.reused || s.blocked_by ? "—" : seconds(s.elapsed_ms)}</td><td>${detail}</td></tr>`;
+  }).join("");
+  const timing = result.retry_at ? "下次补跑 "+escapeHtml(result.retry_at.slice(11,19))+"（北京时间）"
+    : result.fail_count ? "本次没有后续自动补跑" : "本轮完成";
+  return `<details class="lab-method" ${result.fail_count ? "open" : ""}>
+    <summary>闭环执行明细 · 第 ${Number(result.attempt || 1)} 次 · ${seconds(result.elapsed_ms)} · ${timing}</summary>
+    ${result.included?.length ? "每日研究已包含 "+result.included.map(name).join("、")+"，不重复执行。" : ""}
+    <div class="lab-grid"><table><thead><tr><th>任务</th><th>状态</th><th>本次耗时</th><th>结果</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>
+    定时失败最多补跑两次，仅在当日执行。已完成的步骤、监控扫描和备份不会自动重跑。手动执行会重新运行当前勾选的任务。
+  </details>`;
+}
+
 function renderSchedulerSummary(sched) {
   const el = $("sched-last-summary");
   if (!el || !sched) return;
+  if ($("pipeline-audit")) $("pipeline-audit").innerHTML = pipelineAuditHtml(sched.last_result);
   if (!sched.last_run_at) {
     el.textContent = sched.enabled ? `已启用：每日 ${sched.run_time} 自动运行（尚无历史记录）` : "当前未启用自动定时调度（可随时手动一键执行）";
     return;
   }
   const r = sched.last_result || {};
-  el.textContent = `最近执行：${String(sched.last_run_at).slice(0, 19).replace("T", " ")} (${sched.last_trigger === "scheduled" ? "定时" : "手动"}) · 成功 ${r.ok_count ?? 0} / 失败 ${r.fail_count ?? 0}`;
+  el.textContent = `最近执行：${String(sched.last_run_at).slice(0, 19).replace("T", " ")} (${sched.last_trigger === "scheduled" ? "定时" : "手动"}) · 成功 ${r.ok_count ?? 0} / 失败 ${(r.fail_count ?? 0) - (r.blocked_count ?? 0)} / 受阻 ${r.blocked_count ?? 0}`;
   const step = r.steps?.daily_evolution;
   if (step?.ok) {
     const d = step.summary;
