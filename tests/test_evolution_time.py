@@ -157,3 +157,26 @@ class CalibrationTests(unittest.TestCase):
             pred = hub.calibrate_kronos_prediction(symbol="XSHG:600519",horizon_days=h,
                                                    raw_expected_return_pct=-1.,raw_up_probability=.2)
             self.assertEqual(pred["active"],h==1)
+
+    def test_consolidate_llm_rules_and_stale_stat_sync(self):
+        hub._upsert_rule(
+            rule_key="auto_kronos_systematic_bias", source="auto_stats", category="kronos_bias",
+            condition_text="旧统计", rule_text="旧偏差", evidence={}, confidence=0.8, reactivate=True,
+        )
+        hub._upsert_rule(
+            rule_key="llm_chip_cap_old", source="llm_reflexion", category="paper_loss",
+            condition_text="半导体芯片持仓超过2只", rule_text="控制半导体芯片单主题仓位上限25%",
+            evidence={}, confidence=0.75, reactivate=True,
+        )
+        hub._upsert_rule(
+            rule_key="llm_chip_cap_new", source="llm_reflexion", category="paper_loss",
+            condition_text="半导体芯片持仓超过2只或权重超25%", rule_text="严格控制半导体芯片单主题仓位上限25%",
+            evidence={}, confidence=0.85, reactivate=True,
+        )
+        with patch.object(hub, "analyze_paper_trade_attribution", return_value={"available": False, "worst_losses": []}), \
+             patch.object(hub, "get_meta_alpha_trade_gate", return_value={"active": False, "weights": {}}):
+            hub.refresh_statistical_rules(cal={"active": False, "samples": 5})
+        by_key = {r["rule_key"]: r for r in hub.list_evolution_rules()}
+        self.assertFalse(by_key["auto_kronos_systematic_bias"]["active"])
+        self.assertTrue(by_key["llm_chip_cap_new"]["active"])
+        self.assertFalse(by_key["llm_chip_cap_old"]["active"])

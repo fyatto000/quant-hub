@@ -168,6 +168,170 @@ async def stream_trading_agent(
                 proc.kill()
 
 
+def _parse_float_loose(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return f if pd.notna(f) else None
+    s = str(val).strip().replace(",", "")
+    if not s:
+        return None
+    m = re.search(r"[+-]?\d+(?:\.\d+)?", s)
+    if not m:
+        return None
+    try:
+        f = float(m.group(0))
+        return f if pd.notna(f) else None
+    except ValueError:
+        return None
+
+
+def _clip_report_for_extract(report_text: str, max_chars: int = 9000) -> str:
+    txt = str(report_text or "").strip()
+    if len(txt) <= max_chars:
+        return txt
+    head = max_chars // 2
+    tail = max_chars - head
+    return f"{txt[:head]}\n\n[...报告中段略，以下保留末尾标准预测复盘卡...]\n\n{txt[-tail:]}"
+
+
+def _extract_report_card_fallback(
+    report_text: str,
+    last_close: float,
+    decimals: int,
+) -> dict[str, Any]:
+    """Deterministically parse direction, expected return & key price levels from Markdown report card."""
+    txt = str(report_text or "")
+    out: dict[str, Any] = {
+        "direction": None,
+        "expected_return_pct": None,
+        "support_price": None,
+        "resistance_price": None,
+        "stop_loss_price": None,
+    }
+    lo_b, hi_b = last_close * 0.5, last_close * 1.8
+
+    def _valid_px(v: float | None) -> float | None:
+        if v is None or v <= 0 or v < lo_b or v > hi_b:
+            return None
+        return round(v, decimals)
+
+    # Direction
+    m_dir = re.search(r"(?:方向判断|综合方向|方向)[^\n]{0,40}\b(bullish|bearish|neutral)\b", txt, re.I)
+    if m_dir:
+        out["direction"] = m_dir.group(1).lower()
+    else:
+        m_cn = re.search(r"(?:方向判断|方向)[^\n]{0,25}(看多|偏多|看空|偏空|震荡)", txt)
+        if m_cn:
+            tok = m_cn.group(1)
+            out["direction"] = "bullish" if "多" in tok else ("bearish" if "空" in tok else "neutral")
+
+    # Expected return %
+    for pat in (
+        r"(?:方向判断|预期涨跌|中位预期|预期幅度|预期)[^\n]{0,40}?([+-]?\d+(?:\.\d+)?)\s*%",
+        r"\bbearish\b[^\n]{0,30}?([+-]?\d+(?:\.\d+)?)\s*%",
+        r"\bbullish\b[^\n]{0,30}?([+-]?\d+(?:\.\d+)?)\s*%",
+    ):
+        m_ret = re.search(pat, txt, re.I)
+        if m_ret:
+            val = _parse_float_loose(m_ret.group(1))
+            if val is not None and -40.0 <= val <= 40.0:
+                if out["direction"] == "bearish" and val > 0 and "-" in m_ret.group(0):
+                    val = -val
+                out["expected_return_pct"] = round(val, 2)
+                break
+
+    # Key price levels: support, resistance, stop-loss
+    for key, pat in (
+        ("support_price", r"(?:关键支撑|支撑位|支撑)\s*[:：]?\s*([0-9]+(?:\.[0-9]+)?)"),
+        ("resistance_price", r"(?:关键阻力|关键压力|压力位|阻力位|压力|阻力)\s*[:：]?\s*([0-9]+(?:\.[0-9]+)?)"),
+        ("stop_loss_price", r"(?:失效止损|硬止损|止损位|止损)\s*[:：]?\s*([0-9]+(?:\.[0-9]+)?)"),
+    ):
+        for m in re.finditer(pat, txt):
+            px = _valid_px(_parse_float_loose(m.group(1)))
+            if px is not None:
+                out[key] = px
+                break
+
+    return out
+
+
+def _lookup_locked_ta_prediction(canonical_key: str, last_date: str, pred_len: int) -> dict[str, Any]:
+    """Read matching same-day TradingAgents locked prediction from DB as an authoritative fallback."""
+    try:
+        from .review_db import _connect
+
+        with _connect() as conn:
+            row = conn.execute(
+                """
+                SELECT direction, expected_return_pct, support_price, resistance_price, stop_loss_price
+                FROM predictions
+                WHERE symbol = ? AND base_date = ? AND source_engine LIKE '%TradingAgents%'
+                ORDER BY CASE WHEN horizon_days = ? THEN 0 ELSE 1 END, id DESC
+                LIMIT 1
+                """,
+                (canonical_key, last_date, int(pred_len)),
+            ).fetchone()
+        return dict(row) if row else {}
+    except Exception:
+        return {}
+
+
+def _synthesize_bars_from_return(
+    *,
+    future_dates: list[str],
+    last_close: float,
+    expected_return_pct: float,
+    decimals: int,
+    support_price: float | None = None,
+    resistance_price: float | None = None,
+) -> list[dict[str, Any]]:
+    """Build a realistic non-flat OHLC path anchored to expected_return_pct when LLM bars are missing/flat."""
+    n = len(future_dates)
+    if n <= 0 or last_close <= 0:
+        return []
+    target_close = last_close * (1.0 + expected_return_pct / 100.0)
+    lo_b, hi_b = last_close * 0.6, last_close * 1.5
+    target_close = min(max(target_close, lo_b), hi_b)
+    step_vol = max(abs(expected_return_pct) / 100.0 * 0.28, 0.006)
+
+    bars: list[dict[str, Any]] = []
+    prev_c = float(last_close)
+    for i, dt in enumerate(future_dates):
+        frac = (i + 1) / n
+        # Smooth ease path with a subtle mid-path wave so candles aren't a robotic straight line
+        wave = 0.0
+        if n >= 3 and i < n - 1:
+            sign = -1.0 if expected_return_pct < 0 else 1.0
+            wave = sign * (-0.15 if i == 0 else 0.08) * abs(target_close - last_close)
+        c = last_close + (target_close - last_close) * frac + wave
+        if i == n - 1:
+            c = target_close
+        c = min(max(c, lo_b), hi_b)
+        o = prev_c
+        pad = last_close * min(step_vol, 0.025)
+        hi = max(o, c) + pad * 0.55
+        lo = min(o, c) - pad * 0.55
+        if resistance_price is not None and expected_return_pct <= 0:
+            hi = min(hi, max(o, c, resistance_price))
+        if support_price is not None and expected_return_pct >= 0:
+            lo = max(lo, min(o, c, support_price))
+        hi = max(hi, o, c)
+        lo = min(lo, o, c)
+        bars.append(
+            {
+                "date": dt,
+                "open": round(o, decimals),
+                "high": round(hi, decimals),
+                "low": round(lo, decimals),
+                "close": round(c, decimals),
+            }
+        )
+        prev_c = c
+    return bars
+
+
 def _sanitize_bar(
     raw: dict[str, Any],
     date_str: str,
@@ -179,11 +343,8 @@ def _sanitize_bar(
     hi_bound = last_close * 1.5
 
     def _num(val: Any, fallback: float) -> float:
-        try:
-            f = float(val)
-        except (TypeError, ValueError):
-            return fallback
-        if not pd.notna(f) or f <= 0:
+        f = _parse_float_loose(val)
+        if f is None or f <= 0:
             return fallback
         return min(max(f, lo_bound), hi_bound)
 
@@ -222,20 +383,21 @@ async def extract_ta_forecast(
         for d in future_sessions(last_date, pred_len)
     ]
 
+    clipped_report = _clip_report_for_extract(report_text, max_chars=9000)
     prompt = (
         f"请阅读下面对 {name}({parsed.canonical_key}) 的投研分析报告，"
         f"截至日期 {last_date}，基准收盘价 {last_close}。\n"
-        f"请严格输出一个 JSON 对象，用于前端绘图与大白话解读，字段必须包含：\n"
+        f"请严格输出一个 JSON 对象，用于前端绘图与大白话解读，字段必须包含（所有数值字段必须为纯数字，不要带%或单位）：\n"
         f'- "direction": "bullish" | "bearish" | "neutral"\n'
         f'- "next_day_bias": 用1句通俗大白话说明下一个交易日({future_dates[0]})的大概率走势与注意价位（不超过45字）\n'
         f'- "plain_summary": 字符串数组（3到4条），用没有任何专业黑话的大白话概括结论、该不该买、在哪买/止损\n'
-        f'- "expected_return_pct": 未来{pred_len}日预期涨跌幅数字（如 1.5 或 -2.0）\n'
-        f'- "support_price": 关键支撑位数字（或 null）\n'
-        f'- "resistance_price": 关键压力位数字（或 null）\n'
-        f'- "stop_loss_price": 硬止损位数字（或 null）\n'
-        f'- "predicted_bars": 长度为 {pred_len} 的数组，对应日期 {future_dates}，每项含 open, high, low, close 四个数字，'
-        f"走势形态与终点涨跌幅须严格忠实于报告推演（例如报告说先回踩支撑再修复，则前1-2根先小幅下探再回升至目标位）。\n\n"
-        f"【研判报告原文】\n{report_text[:6500]}"
+        f'- "expected_return_pct": 未来{pred_len}日预期涨跌幅纯数字（如 1.5 或 -2.0，严格对齐报告中的标准预测复盘卡）\n'
+        f'- "support_price": 第一关键支撑位纯数字（或 null）\n'
+        f'- "resistance_price": 第一关键压力/阻力位纯数字（或 null）\n'
+        f'- "stop_loss_price": 硬止损/失效止损位纯数字（或 null）\n'
+        f'- "predicted_bars": 长度为 {pred_len} 的数组，对应日期 {future_dates}，每项含 open, high, low, close 四个纯数字，'
+        f"终点收盘价必须与 expected_return_pct 一致（不能全部填成基准价 {last_close} 的水平直线）。\n\n"
+        f"【研判报告原文】\n{clipped_report}"
     )
 
     async with httpx.AsyncClient(timeout=60.0) as client:
@@ -263,6 +425,31 @@ async def extract_ta_forecast(
     if not isinstance(raw_bars, list):
         raw_bars = []
 
+    fb_card = _extract_report_card_fallback(report_text, float(last_close), decimals)
+    fb_db = _lookup_locked_ta_prediction(parsed.canonical_key, last_date, pred_len)
+
+    def _opt_price(val: Any) -> float | None:
+        f = _parse_float_loose(val)
+        if f is None or f <= 0 or f < last_close * 0.5 or f > last_close * 1.8:
+            return None
+        return round(f, decimals)
+
+    support_price = (
+        _opt_price(raw_obj.get("support_price"))
+        or _opt_price(fb_card.get("support_price"))
+        or _opt_price(fb_db.get("support_price"))
+    )
+    resistance_price = (
+        _opt_price(raw_obj.get("resistance_price"))
+        or _opt_price(fb_card.get("resistance_price"))
+        or _opt_price(fb_db.get("resistance_price"))
+    )
+    stop_loss_price = (
+        _opt_price(raw_obj.get("stop_loss_price"))
+        or _opt_price(fb_card.get("stop_loss_price"))
+        or _opt_price(fb_db.get("stop_loss_price"))
+    )
+
     clean_bars: list[dict[str, Any]] = []
     prev_c = float(last_close)
     for i, dt in enumerate(future_dates):
@@ -271,30 +458,41 @@ async def extract_ta_forecast(
         clean_bars.append(bar)
         prev_c = float(bar["close"])
 
-    def _opt_price(val: Any) -> float | None:
-        if val is None:
-            return None
-        try:
-            f = float(val)
-        except (TypeError, ValueError):
-            return None
-        if not pd.notna(f) or f <= 0 or f < last_close * 0.5 or f > last_close * 1.8:
-            return None
-        return round(f, decimals)
-
     summary_list = raw_obj.get("plain_summary")
     if not isinstance(summary_list, list):
         summary_list = []
     plain_summary = [str(x).strip() for x in summary_list if str(x).strip()][:5]
 
-    direction = str(raw_obj.get("direction") or "neutral").lower()
+    direction = str(raw_obj.get("direction") or fb_card.get("direction") or fb_db.get("direction") or "neutral").lower()
     if direction not in ("bullish", "bearish", "neutral"):
         direction = "neutral"
 
-    try:
-        exp_ret = round(float(raw_obj.get("expected_return_pct")), 2)
-    except (TypeError, ValueError):
-        exp_ret = round((clean_bars[-1]["close"] / last_close - 1.0) * 100.0, 2)
+    parsed_exp = _parse_float_loose(raw_obj.get("expected_return_pct"))
+    fb_exp = _parse_float_loose(fb_card.get("expected_return_pct"))
+    if fb_exp is None:
+        fb_exp = _parse_float_loose(fb_db.get("expected_return_pct"))
+
+    bars_end_ret = round((clean_bars[-1]["close"] / last_close - 1.0) * 100.0, 2) if clean_bars and last_close > 0 else 0.0
+    closes_all = [b["close"] for b in clean_bars]
+    bars_are_flat = (not closes_all) or (max(closes_all) - min(closes_all) < last_close * 0.001 and abs(bars_end_ret) < 0.05)
+
+    if parsed_exp is not None and not (parsed_exp == 0.0 and fb_exp is not None and abs(fb_exp) >= 0.25):
+        exp_ret = round(parsed_exp, 2)
+    elif fb_exp is not None:
+        exp_ret = round(fb_exp, 2)
+    else:
+        exp_ret = bars_end_ret
+
+    # Guard against flat horizontal dummy bars when the report has a non-zero directional forecast
+    if bars_are_flat and abs(exp_ret) >= 0.2:
+        clean_bars = _synthesize_bars_from_return(
+            future_dates=future_dates,
+            last_close=float(last_close),
+            expected_return_pct=exp_ret,
+            decimals=decimals,
+            support_price=support_price,
+            resistance_price=resistance_price,
+        )
 
     return {
         "symbol": parsed.code,
@@ -307,9 +505,9 @@ async def extract_ta_forecast(
         "next_day_bias": str(raw_obj.get("next_day_bias") or "").strip(),
         "plain_summary": plain_summary,
         "expected_return_pct": exp_ret,
-        "support_price": _opt_price(raw_obj.get("support_price")),
-        "resistance_price": _opt_price(raw_obj.get("resistance_price")),
-        "stop_loss_price": _opt_price(raw_obj.get("stop_loss_price")),
+        "support_price": support_price,
+        "resistance_price": resistance_price,
+        "stop_loss_price": stop_loss_price,
         "predicted_bars": clean_bars,
     }
 
