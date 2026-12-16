@@ -7,13 +7,14 @@ import os
 import re
 import sqlite3
 import threading
+from contextlib import closing, contextmanager
 from time import perf_counter
 import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import pipeline_audit as audit
+from . import pipeline_audit as audit, research_session
 from .trading_calendar import is_session, latest_session
 from .config import DATA_DIR, DB_PATH
 from .meta_alpha import evolve_meta_weights
@@ -54,6 +55,7 @@ TASK_KEYS: tuple[str, ...] = (
 
 DEFAULT_SCHEDULER_CFG: dict[str, Any] = {
     "enabled": False,
+    "interface_only": False,
     "run_time": "15:15",
     "weekdays_only": True,
     "tasks": {
@@ -73,6 +75,7 @@ DEFAULT_SCHEDULER_CFG: dict[str, Any] = {
     "last_trigger": None,
     "last_result": None,
     "scheduled_progress": None,
+    "run_history": [],
 }
 
 _pipeline_lock = threading.Lock()
@@ -338,7 +341,7 @@ def save_llm_config(payload: dict[str, Any]) -> dict[str, Any]:
 def get_scheduler_config() -> dict[str, Any]:
     stored = _read_meta_json("scheduler_config", DEFAULT_SCHEDULER_CFG)
     merged = copy.deepcopy(DEFAULT_SCHEDULER_CFG)
-    for key in ("enabled", "run_time", "weekdays_only", "last_run_date", "last_run_at", "last_trigger", "last_result", "scheduled_progress"):
+    for key in ("enabled", "interface_only", "run_time", "weekdays_only", "last_run_date", "last_run_at", "last_trigger", "last_result", "scheduled_progress", "run_history"):
         if key in stored:
             merged[key] = stored[key]
     stored_tasks = stored.get("tasks")
@@ -349,10 +352,38 @@ def get_scheduler_config() -> dict[str, Any]:
     return merged
 
 
+@contextmanager
+def _exclusive_pipeline():
+    # Separate backend processes must not both execute the same schedule.
+    # A dedicated SQLite transaction is released by the OS on process exit.
+    if not _pipeline_lock.acquire(blocking=False):
+        raise RuntimeError("盘后任务正在运行，请稍后重试")
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(DATA_DIR / "pipeline.lock", timeout=0)) as lease:
+            try:
+                lease.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                raise RuntimeError("其他进程正在处理盘后任务") from exc
+            yield
+    finally:
+        _pipeline_lock.release()
+
+
 def save_scheduler_config(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        with _exclusive_pipeline():
+            return _save_schedule(payload)
+    except RuntimeError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _save_schedule(payload):
     cfg = get_scheduler_config()
     if "enabled" in payload:
         cfg["enabled"] = bool(payload["enabled"])
+    if payload.get("interface_only") is not None:
+        cfg["interface_only"] = bool(payload["interface_only"])
     if "weekdays_only" in payload:
         cfg["weekdays_only"] = bool(payload["weekdays_only"])
     if "run_time" in payload and payload["run_time"] is not None:
@@ -388,10 +419,7 @@ def run_after_close_pipeline(
     trigger: str = "manual",
 ) -> dict[str, Any]:
     """Execute enabled after-close closed-loop steps sequentially with per-step fault isolation."""
-    if not _pipeline_lock.acquire(blocking=False):
-        raise RuntimeError("盘后闭环任务正在执行中，请稍候")
-
-    try:
+    with _exclusive_pipeline():
         cfg = get_scheduler_config()
         if task_filter is not None:
             selected = [k for k in TASK_KEYS if k in set(task_filter)]
@@ -402,17 +430,43 @@ def run_after_close_pipeline(
         started_at = now_cst.isoformat(timespec="seconds")
         selected, included = audit.plan(selected)
         scheduled = trigger == "scheduled" and task_filter is None
-        if scheduled and not audit.due(cfg, now_cst):
+        if scheduled and cfg["interface_only"] and not research_session.present():
+            return {"result": cfg["last_result"], "scheduler": cfg}
+        if scheduled and (not cfg["enabled"] or (cfg["weekdays_only"] and not is_session(now_cst.date()))
+                          or not audit.due(cfg, now_cst)):
             return {"result": cfg["last_result"], "scheduler": cfg}
         progress = audit.previous(cfg, now_cst) if scheduled else {}
-        attempt = progress.get("attempt", 0) + 1
+        resumed = bool(progress.get("running"))
+        attempt = progress["attempt"] if resumed else progress.get("attempt", 0) + 1
         prior = progress.get("steps", {})
+        interruptions = dict(progress.get("interruptions", {}))
+        if resumed and progress.get("current"):
+            key = progress["current"]
+            interruptions[key] = interruptions.get(key, 0) + 1
         steps = {}
+        day = now_cst.date().isoformat()
         started = perf_counter()
 
+        def persist(current=None):
+            if not scheduled:
+                return
+            # Preserve cached successes even if a second crash occurs before
+            # reaching them during recovery. Never resend an uncertain alert.
+            saved = {**prior, **steps}
+            if current:
+                saved[current] = {"ok": False, "interrupted": True, "attempt": attempt,
+                                  "error": "执行中断，结果未确认", "elapsed_ms": 0}
+            cfg["scheduled_progress"] = dict(day=day, started_at=started_at, running=True,
+                                              current=current, retry_at=None, attempt=attempt, steps=saved,
+                                              interruptions=interruptions)
+            _write_meta_json("scheduler_config", cfg)
+
         def _exec(step_name: str, fn) -> None:
+            persist(step_name)
             tick = perf_counter()
             try:
+                if scheduled:
+                    research_session.check_memory(step_name)
                 res = fn()
                 problem = audit.incomplete(step_name, res)
                 steps[step_name] = {"ok": not problem, "summary": res}
@@ -422,10 +476,25 @@ def run_after_close_pipeline(
                 steps[step_name] = {"ok": False, "error": str(exc)}
             steps[step_name]["elapsed_ms"] = round(1000*(perf_counter()-tick))
             steps[step_name]["attempt"] = attempt
+            persist()
 
         for step_name in selected:
-            if step_name in prior and (prior[step_name]["ok"] or step_name in audit.NO_RETRY):
-                steps[step_name] = {**prior[step_name], "reused": True}
+            if scheduled and cfg["interface_only"] and not research_session.present():
+                # Pause between transactions. Do not interrupt an in-flight write.
+                persist()
+                return {"result": cfg["last_result"], "scheduler": cfg}
+            if scheduled and datetime.now(CST).date() != now_cst.date():
+                steps[step_name] = {"ok": False, "error": "已跨日，跳过旧信号", "elapsed_ms": 0}
+                continue
+            if interruptions.get(step_name, 0) >= 3:
+                steps[step_name] = {"ok": False, "error": "进程连续中断三次，需手动检查",
+                                    "elapsed_ms": 0, "exhausted": True}
+                continue
+            previous = prior.get(step_name)
+            completed_here = (resumed and previous and previous.get("attempt") == attempt
+                              and not previous.get("interrupted") and not previous.get("blocked_by"))
+            if previous and (previous["ok"] or step_name in audit.NO_RETRY or completed_here):
+                steps[step_name] = {**previous, "reused": True}
                 continue
             failed = [k for k in audit.DEPENDENCIES.get(step_name, ()) if k in steps and not steps[k]["ok"]]
             if failed:
@@ -514,7 +583,7 @@ def run_after_close_pipeline(
         summary = {
             "started_at": started_at,
             "finished_at": finished_at,
-            "trigger": trigger,
+            "trigger": trigger, "resumed": resumed,
             "ok_count": ok_count,
             "fail_count": fail_count,
             "steps": steps, "included": included, "attempt": attempt,
@@ -524,9 +593,11 @@ def run_after_close_pipeline(
         }
 
         cfg = get_scheduler_config()
-        day = now_cst.date().isoformat()
         if scheduled:
+            run = audit.history_entry(day, summary)
+            cfg["run_history"] = (cfg["run_history"] + [run])[-90:]
             checkpoint = audit.checkpoint(day, finished, attempt, steps)
+            checkpoint["interruptions"] = interruptions
             cfg["scheduled_progress"] = checkpoint
             summary["retry_at"] = checkpoint["retry_at"]
         if task_filter is None and not fail_count and now_cst.strftime("%H:%M") >= cfg["run_time"]:
@@ -538,8 +609,6 @@ def run_after_close_pipeline(
         _write_meta_json("scheduler_config", cfg)
 
         return {"result": summary, "scheduler": cfg}
-    finally:
-        _pipeline_lock.release()
 
 
 async def scheduler_loop() -> None:
@@ -547,8 +616,8 @@ async def scheduler_loop() -> None:
     while True:
         try:
             await asyncio.sleep(30)
-            cfg = get_scheduler_config()
-            if not cfg.get("enabled"):
+            cfg = await asyncio.to_thread(get_scheduler_config)
+            if not cfg.get("enabled") or (cfg["interface_only"] and not research_session.present()):
                 continue
             now_cst = datetime.now(CST)
             if cfg.get("weekdays_only", True) and not is_session(now_cst.date()):

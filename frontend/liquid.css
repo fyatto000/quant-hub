@@ -298,3 +298,25 @@ input[type=checkbox],input[type=range],input[type=radio] {accent-color:var(--gol
 .shadow-pressure meter { display:block; width:100%; height:10px; margin:6px 0; }
 .shadow-pressure meter::-webkit-meter-bar { background:#ffffff10; border:none; }
 .shadow-pressure meter::-webkit-meter-optimum-value { background:linear-gradient(90deg,#ac8847,#f3d497); }
+
+/* In-app research status */
+#research-status { margin:14px 0; font-size:12px; line-height:1.65; color:#c7bfad; overflow-wrap:anywhere; }
+.rs-head,.rs-pair header { display:flex; align-items:baseline; justify-content:space-between; gap:6px; flex-wrap:wrap; }
+.rs-head b,.rs-pair b { color:#f3d494; font-size:14px; }
+.rs-caption { margin:3px 0 10px; }
+.rs-pairs { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr)); gap:10px; }
+.rs-pair { min-width:0; padding:13px; border:1px solid #eac47c36; border-radius:14px;
+  background:linear-gradient(120deg,#ffd4810f,#16151055); backdrop-filter:blur(14px); }
+.rs-pair strong { display:block; font-size:18px; color:#f9edd0; margin:6px 0 2px; }
+.rs-pair small { display:block; font-size:12px; }
+.rs-scroll { overflow:auto; margin-top:8px; }
+.rs-pair table { width:100%; white-space:nowrap; font-variant-numeric:tabular-nums; }
+.rs-pair td,.rs-pair th { text-align:right; padding:4px; font-size:12px; }
+.rs-pair td:first-child,.rs-pair th:first-child { text-align:left; }
+.rs-warn,#research-error { color:#e9b876; margin-top:8px; }
+#research-status ol { padding:0; list-style:none; max-height:240px; overflow:auto; }
+#research-status li { padding:6px 0; border-top:1px solid #eac47c24; }
+@media (prefers-reduced-motion:no-preference) {
+  .rs-pair { transition:border-color .2s, box-shadow .2s; }
+  .rs-pair:hover { border-color:#ffd88780; box-shadow:inset 0 1px 16px #fbd28509; }
+}

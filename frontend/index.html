@@ -7,7 +7,7 @@
   <link rel="icon" href="/static/mark.svg?v=stable2" />
   <link rel="stylesheet" href="/static/style.css?v=stable2" />
   <link rel="stylesheet" href="/static/terminal.css?v=stable2" />
-  <link rel="stylesheet" href="/static/liquid.css?v=p14-audit" />
+  <link rel="stylesheet" href="/static/liquid.css?v=p15-research" />
   <script src="/static/motion.js?v=stable2" defer></script>
   <script src="/static/atlas.js?v=stable2" defer></script>
   <script src="/static/vendor/echarts.min.js"></script>
@@ -1178,6 +1178,8 @@
             </div>
           </div>
 
+          <div id="research-error" role="status"></div>
+          <div id="research-status" aria-label="自动研究与前瞻验证"></div>
           <div class="kpi-row" style="margin-top:12px;">
             <div class="kpi">
               <div class="kpi-label">Kronos 外挂残差校准</div>
@@ -1402,8 +1404,9 @@
         </div>
         <div class="sched-controls-row">
           <label class="bento-check-pill"><input id="sched-enabled" type="checkbox" /> 开启每日定时自动闭环</label>
+          <label class="bento-check-pill"><input id="sched-interface" type="checkbox" /> 仅工作台页面打开时运行</label>
           <label class="sched-inline-field">执行时间 (北京时间) <input id="sched-time" type="time" value="15:15" /></label>
-          <label class="bento-check-pill"><input id="sched-weekdays" type="checkbox" checked /> 仅工作日 (周一至周五)</label>
+          <label class="bento-check-pill"><input id="sched-weekdays" type="checkbox" checked /> 仅交易日</label>
         </div>
         <div class="sched-tasks-grid">
           <label class="bento-check-pill"><input id="st-sentiment" type="checkbox" checked /> 1. 盘后情绪梯队采集</label>
@@ -1549,7 +1552,7 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=p14-audit"></script>
+  <script src="/static/app.js?v=p15-research"></script>
   <script src="/static/nebula_ui.js?v=stable2"></script>
 </body>
 </html>

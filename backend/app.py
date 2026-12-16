@@ -1343,7 +1343,23 @@ def evolution_hub_toggle_rule(rule_id: int, req: EvolutionRuleToggleRequest):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@app.post("/api/system/research-session")
+def research_session_ping(request: Request, tab: str = Query(min_length=16, max_length=64, pattern="^[a-f0-9]+$"),
+                          close: bool = False):
+    from .research_session import present
+    if request.headers.get("sec-fetch-site", "same-origin") != "same-origin":
+        raise HTTPException(status_code=403, detail="仅限本机工作台页面")
+    return {"active": present(tab, close=close)}
+
+
+@app.get("/api/system/research-status")
+def research_status():
+    from .research_status import overview
+    return overview(get_scheduler_config())
+
+
 class SchedulerConfigRequest(BaseModel):
+    interface_only: bool | None = None
     enabled: bool = False
     run_time: str = "15:15"
     weekdays_only: bool = True

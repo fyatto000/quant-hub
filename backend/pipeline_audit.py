@@ -48,7 +48,7 @@ def due(cfg, now):
     if now.strftime("%H:%M") < cfg["run_time"]:
         return False
     progress = previous(cfg, now)
-    if not progress:
+    if not progress or progress.get("running"):
         return True
     retry = progress.get("retry_at")
     return bool(retry and now >= datetime.fromisoformat(retry))
@@ -56,8 +56,23 @@ def due(cfg, now):
 
 def checkpoint(day, finished, attempt, steps):
     retry_at = None
-    if attempt <= len(DELAYS) and any(not r["ok"] and k not in NO_RETRY for k, r in steps.items()):
+    if attempt <= len(DELAYS) and any(
+        not r["ok"] and k not in NO_RETRY and not r.get("exhausted") and not r.get("blocked_by")
+        for k, r in steps.items()
+    ):
         retry = finished + timedelta(minutes=DELAYS[attempt-1])
         if retry.date().isoformat() == day:
             retry_at = retry.isoformat(timespec="seconds")
     return dict(day=day, attempt=attempt, retry_at=retry_at, steps=steps)
+
+
+def history_entry(day, summary):
+    steps = summary["steps"]
+    daily = steps.get("daily_evolution", {}).get("summary", {})
+    return dict(day=day, attempt=summary["attempt"], finished_at=summary["finished_at"],
+                elapsed_ms=summary["elapsed_ms"], resumed=summary["resumed"],
+                failed=[k for k, v in steps.items() if not v["ok"] and not v.get("blocked_by")],
+                blocked=[k for k, v in steps.items() if v.get("blocked_by")],
+                reasons={k: v["error"][:240] for k, v in steps.items() if not v["ok"] and not v.get("blocked_by")},
+                decision=daily.get("decision"), created=daily.get("created"), hibernated=daily.get("hibernated"),
+                quality=steps.get("market_quality", {}).get("summary"))

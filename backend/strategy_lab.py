@@ -80,7 +80,7 @@ def _scores(panel, horizon, start):
         control, weights["control"] = bt._build_icir_scores(current, ics, panel, start, horizon, score_training=False, adaptive=False)
     scores["prism_moe"], weights["prism_moe"], _, _ = bt._build_prism_moe_scores(
         current, ics, panel, start, horizon, use_cached_sentiment=False, score_training=False)
-    scores["lgbm"], weights["lgbm"] = bt._build_lgbm_walk_forward_scores(current, panel, start, horizon)
+    scores["lgbm"], weights["lgbm"] = bt._build_lgbm_walk_forward_scores(current, panel, start, horizon, n_jobs=2)
     versions = {"seed": list(seeds), "active": list(current), "weights": weights,
                 "factor_ids": [f["id"] for f in active], "protocol": PROTOCOL}
     return scores, versions, coverage, control
@@ -209,6 +209,10 @@ def _health(gaps):
             "since_pause": len(gaps) - paused_at if paused_at is not None else None}
 
 
+def _version_key(version):
+    return (version.get("protocol", "paired-v1"), sorted(version["seed"]), sorted(version["active"]))
+
+
 def _diagnostics(rows):
     # Only the uninterrupted run of the latest frozen protocol and factor set.
     # A new pending version resets monitoring, and never contributes a return.
@@ -217,7 +221,7 @@ def _diagnostics(rows):
     latest = None
     for row in reversed(rows):
         version = json.loads(row["snapshot"])["versions"]
-        key = (version.get("protocol", "paired-v1"), sorted(version["seed"]), sorted(version["active"]))
+        key = _version_key(version)
         if latest is None:
             latest = key
         if key != latest:
@@ -307,6 +311,11 @@ def _track(pool, horizon, panel, snapshot, now):
             return {**history, "action": "保留原对照，未重复记录"}
         if future[-1].year not in CLOSURES:
             return {**history, "action": "日历超出已核对年度，暂停新增对照"}
+        # Decide using only outcomes available at this close. Preserve both
+        # original baskets so recovery can still be evaluated after rollback.
+        same = history["last_version"] and _version_key(history["last_version"]) == _version_key(snapshot["versions"])
+        paused = same and history["health"]["icir"]["paused"]
+        snapshot = {**snapshot, "guarded_icir": "seed" if paused else "icir"}
         conn.execute("""INSERT INTO strategy_pairs
             (pool,horizon,signal,entry,exit_day,created_at,snapshot) VALUES (?,?,?,?,?,?,?)""",
             (pool, horizon, str(day.date()), str(future[0].date()), str(future[-1].date()), now.isoformat(),

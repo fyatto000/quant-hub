@@ -1,4 +1,5 @@
 import copy
+from contextlib import closing
 from datetime import datetime, timedelta
 import sqlite3
 import tempfile
@@ -16,6 +17,9 @@ from backend.trading_calendar import CST
 class PipelineTests(unittest.TestCase):
     def setUp(self):
         self.now = datetime(2026, 12, 15, 16, tzinfo=CST)
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(ops, "DATA_DIR", Path(tmp)))
+        self.enterContext(patch.object(ops.research_session, "available_mb", return_value=4096))
         self.clock = self.enterContext(patch.object(ops, "datetime"))
         self.clock.now.return_value = self.now
         self.cfg = copy.deepcopy(ops.DEFAULT_SCHEDULER_CFG)
@@ -95,6 +99,70 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(report["fail_count"], 1)
         self.assertIsNone(self.cfg["scheduled_progress"])
         self.assertTrue(audit.due(self.cfg, self.now))
+
+    def test_interface_pause_resume_and_history(self):
+        self.cfg["interface_only"] = True
+        self.quality.return_value = {"blocked": 0, "day": "2026-12-15"}
+        with patch.object(ops.research_session, "present", return_value=False) as online:
+            self.assertIsNone(self.run_at(0))
+            self.quality.assert_not_called()
+            online.return_value = True
+            def leave():
+                online.return_value = False
+                return {"blocked": 0}
+            self.quality.side_effect = leave
+            self.assertIsNone(self.run_at(1))
+            self.research.assert_not_called()
+            self.assertTrue(self.cfg["scheduled_progress"]["steps"]["market_quality"]["ok"])
+            online.return_value = True
+            report = self.run_at(3)
+            self.assertTrue(report["resumed"])
+            self.assertEqual(report["fail_count"], 0)
+            self.assertEqual(len(self.cfg["run_history"]), 1)
+            self.assertTrue(self.cfg["run_history"][0]["resumed"])
+            self.assertEqual(self.cfg["last_run_date"], "2026-12-15")
+            self.quality.assert_called_once()
+            self.research.assert_called_once()
+
+    def test_hard_exit_preserves_success_and_limits_crash_loop(self):
+        self.quality.return_value = {"blocked": 0}
+        self.compare.side_effect = SystemExit()
+        for i in range(3):
+            with self.assertRaises(SystemExit):
+                self.run_at(i)
+            self.assertEqual(self.cfg["scheduled_progress"]["current"], "strategy_comparison")
+        report = self.run_at(4)
+        self.assertIsNone(report["retry_at"])
+        self.assertTrue(report["steps"]["strategy_comparison"]["exhausted"])
+        self.assertFalse(audit.due(self.cfg, self.now + timedelta(hours=1)))
+        self.research.assert_called_once()
+        self.assertEqual(self.compare.call_count, 3)
+
+    def test_hard_exit_does_not_resend_notifications(self):
+        self.quality.return_value = {"blocked": 0}
+        self.scan.side_effect = SystemExit()
+        with self.assertRaises(SystemExit):
+            self.run_at(0)
+        report = self.run_at(1)
+        self.assertEqual(report["fail_count"], 1)
+        self.assertIsNone(report["retry_at"])
+        self.assertTrue(report["steps"]["monitor_scan"]["interrupted"])
+        self.scan.assert_called_once()
+        self.backup.assert_called_once()
+
+    def test_memory_backoff_and_process_exclusion(self):
+        with closing(sqlite3.connect(ops.DATA_DIR / "pipeline.lock")) as other:
+            other.execute("BEGIN IMMEDIATE")
+            with self.assertRaises(RuntimeError):
+                self.run_at(0)
+        self.quality.return_value = {"blocked": 0}
+        with patch.object(ops.research_session, "available_mb", return_value=750):
+            report = self.run_at(0)
+        self.research.assert_not_called()
+        self.assertEqual(report["blocked_count"], 2)
+        self.assertIn("内存", self.cfg["run_history"][-1]["reasons"]["daily_evolution"])
+        self.assertEqual(self.run_at(5)["fail_count"], 0)
+        self.assertEqual(len(self.cfg["run_history"]), 2)
 
     def test_cross_midnight_retry_is_cancelled(self):
         self.assertIsNone(audit.checkpoint("2026-12-15", self.now.replace(hour=23, minute=58),

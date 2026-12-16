@@ -5728,7 +5728,98 @@ function renderEvolutionHub(hub) {
   }
 }
 
+// A tab lease never starts work directly. Only the scheduler may claim a run.
+function connectResearchSession() {
+  if (!window.crypto?.getRandomValues) return;
+  const tab = Array.from(window.crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
+  const url = "/api/system/research-session?tab=" + tab;
+  let open = true;
+  const pulse = () => {
+    if (!open) return;
+    fetch(url, {method:"POST", mode:"same-origin"}).then(res => {
+      if (res.ok && open && $("research-status")?.getClientRects().length) loadResearchStatus();
+    }).catch(() => {});
+  };
+  pulse();
+  setInterval(pulse, 45000);
+  window.addEventListener("pagehide", () => {
+    open = false;
+    navigator.sendBeacon(url + "&close=true");
+  });
+  window.addEventListener("pageshow", () => {
+    if (!open) { open = true; pulse(); }
+  });
+}
+
+const researchTasks = {market_quality:"行情核验",sentiment:"收盘情绪",settle_review:"复盘结算",meta_evolve:"五维进化",
+  daily_evolution:"每日研究",strategy_comparison:"策略对照",shadow_forward:"影子记账",
+  paper_mtm:"持仓估值",monitor_scan:"监控扫描",auto_backup:"数据备份"};
+
+function researchStatusHtml(d) {
+  const esc = v => escapeHtml(String(v ?? "—"));
+  const label = k => esc(researchTasks[k] || k);
+  const states = {disabled:"未启用", offline:"等待页面连接", holiday:"休市", done:"今日完成",
+    running:"正在执行", resuming:"等待接续", retry:"等待补跑", failed:"需检查", due:"即将执行", waiting:"等待收盘"};
+  const next = d.state === "offline" ? "页面未连接" : d.retry_at ? "补跑 " + d.retry_at.slice(11,16) :
+    d.current ? (researchTasks[d.current] || d.current) : d.next_day ? d.next_day + " " + d.time : "请在设置中开启";
+  const rows = d.pairs.map(p => {
+    const line = (title,m) => m ? `<tr><td>${title}</td><td>${esc(m.n)}</td><td>${esc(m.net)}%</td><td>${esc(m.drawdown)}%</td><td>${esc(m.win)}%</td></tr>` : "";
+    const route = p.route === "seed" ? "已回退至种子" : p.route === "icir" ? "跟踪进化组" : "未冻结保护组";
+    return `<section class="rs-pair">
+      <header><b>${Number(p.horizon)} 日对照</b><span>${esc(p.n)} 期 · ${p.n < 6 ? "样本不足" : "同版本跟踪"}</span></header>
+      <strong>${p.gap == null ? "等待结算" : (p.gap>0?"+":"")+esc(p.gap)+" 个百分点"}</strong>
+      <small>${p.n ? "进化组累计收益差 · 跑赢 "+esc(p.wins)+" 期" : "进化组与种子组暂无配对收益"}</small>
+      <small>${p.due ? "到期 "+esc(p.due) : "等待新信号"} · ${route}</small>
+      ${p.n ? `<div class="rs-scroll"><table><thead><tr><th>组合</th><th>期数</th><th>净收益</th><th>回撤</th><th>胜率</th></tr></thead>
+        <tbody>${line("种子",p.seed)}${line("进化",p.icir)}${line("保护",p.guard)}</tbody></table></div>` : ""}
+    </section>`;
+  }).join("");
+  const shadow = d.shadow;
+  const logs = d.recent.map(r => {
+    const error = r.failed.map(k => label(k)+" · "+esc(r.reasons[k])).join(" / ");
+    const note = r.decision ? " · "+esc(({active:"晋升",candidate:"候选",rejected:"淘汰",skipped:"复用",exhausted:"模板用完"})[r.decision] || r.decision)
+      +" · 新增预测 "+esc(r.created)+" · 休眠 "+esc(r.hibernated) : "";
+    return `<li><b>${esc(r.day)} · 第 ${esc(r.attempt)} 次${r.resumed?" · 接续":""}</b> · ${(r.elapsed_ms/1000).toFixed(1)} 秒${note}
+      <div>${error || "成功"}${r.blocked.length ? " · 受阻 "+r.blocked.map(label).join("、") : ""}</div></li>`;
+  }).join("");
+  return `<div class="rs-head"><b>自动研究 · ${esc(states[d.state])}</b><span>${esc(next)}（北京时间）</span></div>
+    <div class="rs-caption">${d.interface_only?"仅工作台打开时":"后端运行时"} · 最近完整执行 ${esc(d.last_success || "暂无")} · 影子账本 ${esc(shadow.day || "待建立")}
+    ${shadow.rollback ? " · 已回滚 "+esc(shadow.rollback.reason) : shadow.day ? " · 暂停 "+Number(shadow.paused)+" 组" : ""}</div>
+    <div class="rs-pairs">${rows}</div>
+    ${d.issues.length ? `<div class="rs-warn">${d.issues.map(esc).join("　·　")}</div>` : ""}
+    <details class="lab-method"><summary>运行记录与统计口径 · ${d.recent.length} 次</summary>
+      <ol>${logs || "<li>尚无定时执行记录</li>"}</ol>
+      同业池最新连续版本，使用已结算的扣费收益。胜率按正收益期数计算，回撤按结算点计算。保护组只统计事先冻结选择的期数。对照不足 6 期时仅展示样本。仅作研究，不下单。
+    </details>`;
+}
+
+let researchRequest = 0;
+async function loadResearchStatus() {
+  const el = $("research-status");
+  if (!el) return;
+  const seq = ++researchRequest;
+  try {
+    const res = await fetch("/api/system/research-status");
+    if (!res.ok) throw new Error();
+    const data = await res.json();
+    if (seq !== researchRequest) return;
+    const html = researchStatusHtml(data);
+    if (el.dataset.rendered !== html) {
+      const open = el.querySelector("details")?.open;
+      const scroll = el.querySelector("ol")?.scrollTop;
+      el.innerHTML = html;
+      el.dataset.rendered = html;
+      if (open) el.querySelector("details").open = true;
+      if (scroll) el.querySelector("ol").scrollTop = scroll;
+    }
+    $("research-error").textContent = "";
+  } catch {
+    if (seq === researchRequest) $("research-error").textContent = "状态读取失败，保留上次结果，请刷新诊断。";
+  }
+}
+
 async function loadEvolutionHub(refresh = false) {
+  loadResearchStatus();
   const btn = $("btn-ev-hub-refresh");
   if (refresh && btn) {
     btn.disabled = true;
@@ -7302,9 +7393,7 @@ function renderBackupList(backups, backupDir) {
 
 function pipelineAuditHtml(result) {
   if (!result?.steps || result.elapsed_ms == null) return "";
-  const labels = {market_quality:"行情核验",sentiment:"收盘情绪",settle_review:"复盘结算",meta_evolve:"五维进化",
-    daily_evolution:"每日研究",strategy_comparison:"策略对照",shadow_forward:"影子记账",
-    paper_mtm:"持仓估值",monitor_scan:"监控扫描",auto_backup:"数据备份"};
+  const labels = researchTasks;
   const name = key => escapeHtml(labels[key] || key);
   const seconds = ms => (Number(ms || 0)/1000).toFixed(2)+" 秒";
   const rows = Object.entries(result.steps).map(([key,s])=>{
@@ -7357,6 +7446,7 @@ async function loadSystemOverview() {
     const data = await res.json();
 
     const sched = data.scheduler || {};
+    if ($("sched-interface")) $("sched-interface").checked = Boolean(sched.interface_only);
     if ($("sched-enabled")) $("sched-enabled").checked = Boolean(sched.enabled);
     if ($("sched-time") && sched.run_time) $("sched-time").value = sched.run_time;
     if ($("sched-weekdays")) $("sched-weekdays").checked = sched.weekdays_only !== false;
@@ -7422,6 +7512,7 @@ async function saveSchedulerSettings() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         enabled: Boolean($("sched-enabled")?.checked),
+        interface_only: Boolean($("sched-interface")?.checked),
         run_time: $("sched-time")?.value || "15:15",
         weekdays_only: Boolean($("sched-weekdays")?.checked),
         tasks: {
@@ -7441,6 +7532,7 @@ async function saveSchedulerSettings() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "保存失败");
     renderSchedulerSummary(data.scheduler);
+    loadResearchStatus();
   } catch (err) {
     if ($("sched-last-summary")) $("sched-last-summary").textContent = `保存失败: ${err.message}`;
   } finally {
@@ -7461,6 +7553,7 @@ async function runSchedulerNow() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "执行失败");
     renderSchedulerSummary(data.scheduler);
+    loadResearchStatus();
     await Promise.allSettled([loadSystemOverview(), refreshDashboardAll()]);
   } catch (err) {
     if ($("sched-last-summary")) $("sched-last-summary").textContent = `执行失败: ${err.message}`;
@@ -7596,6 +7689,7 @@ window.quantHub = {
 };
 
 window.addEventListener("DOMContentLoaded", () => {
+  connectResearchSession();
   initSearch();
   initEvents();
   updateLiveToggleUI();

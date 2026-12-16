@@ -445,3 +445,36 @@ test("P14 audit explains dependencies, retry time, reused work and sanitized fai
   assert.doesNotMatch(html,/<bad>|NaN|undefined/);
   assert.equal(run("pipelineAuditHtml({steps:{}})"),"");
 });
+
+test("P15 reports pending samples, protects logs and compares matched outcomes", () => {
+  const {run,context} = loadPage();
+  context.report = {state:"retry", retry_at:"2026-12-15T16:05:00+08:00", interface_only:true,
+    shadow:{rollback:{reason:"<warning>"}}, issues:["<invalid>"], recent:[{day:"2026-12-15",attempt:1,
+      elapsed_ms:1500,failed:["market_quality"],reasons:{market_quality:"<bad>"},blocked:["daily_evolution"]}],
+    pairs:[{horizon:5,n:0},{horizon:10,n:7,seed:{n:7,win:52,drawdown:-4,net:6},
+      icir:{n:7,win:41,drawdown:-5,net:2},gap:-4,route:"seed",wins:2}]};
+  const html = run("researchStatusHtml(report)");
+  assert.match(html,/等待结算/);
+  assert.match(html,/回退至种子/);
+  assert.match(html,/-4 个百分点/);
+  assert.match(html,/16:05/);
+  assert.match(html,/仅工作台打开时/);
+  assert.doesNotMatch(html,/<warning>|<invalid>|<bad>|NaN|undefined/);
+});
+
+test("P15 tab lease closes on pagehide and reconnects after restoration", () => {
+  const {run,context} = loadPage();
+  const events = {}, urls = [];
+  context.window.crypto = {getRandomValues: a => a.fill(1)};
+  context.window.addEventListener = (key, fn) => { events[key] = fn; };
+  context.fetch = url => { urls.push(url); return Promise.resolve({ok:false}); };
+  context.navigator = {sendBeacon: url => urls.push(url)};
+  context.setInterval = fn => { events.tick = fn; };
+  run("connectResearchSession()");
+  events.pagehide();
+  events.tick();
+  assert.equal(urls.length,2);
+  assert.equal(urls[1],urls[0]+"&close=true");
+  events.pageshow();
+  assert.equal(urls[2],urls[0]);
+});
