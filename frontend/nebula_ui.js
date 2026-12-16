@@ -98,8 +98,20 @@
   function initStardust() {
     const sky = el('bg-stardust');
     sky.hidden = !uiState.prefs.stardust;
-    Atlas.stars(sky);
-    window.addEventListener('resize', () => Atlas.stars(sky));
+    // Restoring a window can fire resize without a size change. Assigning
+    // canvas.width even to itself clears the full-page background.
+    let timer;
+    function paintSky() {
+      if (document.hidden || !window.innerWidth || !window.innerHeight) return;
+      if (sky.width !== window.innerWidth || sky.height !== window.innerHeight) Atlas.stars(sky);
+    }
+    function queueSky() {
+      clearTimeout(timer);
+      if (!document.hidden) timer = setTimeout(paintSky, 140);
+    }
+    paintSky();
+    window.addEventListener("resize", queueSky);
+    document.addEventListener("visibilitychange", queueSky);
   }
 
   function initNebulaCore() {
@@ -115,7 +127,8 @@
           : `translate3d(${uiState.tx}px, ${uiState.ty}px, 0) scale(${uiState.zoom})`;
     }
     const lbl = el("nebula-zoom-label");
-    if (lbl) lbl.textContent = `${Math.round(uiState.zoom * 100)}%`;
+    const percent = `${Math.round(uiState.zoom * 100)}%`;
+    if (lbl && lbl.textContent !== percent) lbl.textContent = percent;
   }
 
   function getDefaultZoom() {
@@ -137,6 +150,7 @@
   }
 
   function setZoomCentered(nextZoom) {
+    el("nebula-viewport").classList.add("zoom-interactive");
     const vp = el("nebula-viewport");
     const oldZ = uiState.zoom || 1;
     const clamped = Math.min(1.45, Math.max(0.65, Number(nextZoom.toFixed(2))));
@@ -171,7 +185,7 @@
     if (!stage || !node) return null;
     const sRect = stage.getBoundingClientRect();
     const nRect = node.getBoundingClientRect();
-    const z = uiState.zoom || 1;
+    const z = sRect.width / stage.offsetWidth || uiState.zoom || 1;
     let fy = 0;
     const rawTr = getComputedStyle(node).translate;
     if (rawTr && rawTr !== "none") {
@@ -448,6 +462,7 @@
     el("nebula-stage")?.style.setProperty("--hub-accent", accent);
     el("nebula-layout")?.style.setProperty("--hub-accent", accent);
     const s = q.state;
+    const oldCol = uiState.col2Sig;
     const esc = q.escapeHtml;
 
     if (uiState.activeHub === "watchlist") {
@@ -455,7 +470,8 @@
       const key = s.symbolLoading ? s.loadingKey : s.canonicalKey;
       const picked = list.find(w=>w.canonical_key===key || w.code===key);
       const curSel = picked?.canonical_key || key;
-      const watchSig = 'watch:' + JSON.stringify(list.map(w=>[w.canonical_key,w.name]));
+      const waiting = !s.watchlistLoaded && !list.length;
+      const watchSig = waiting ? 'watch:loading' : 'watch:' + JSON.stringify(list.map(w=>[w.canonical_key,w.name]));
       const built = setCol2IfChanged(col2, watchSig, () => list.length
         ? list.map(w=>`
           <div class="nebula-node-card quote-row ${w.canonical_key===curSel?'active':''}"
@@ -467,6 +483,7 @@
               <button data-act="del-watch" data-key="${esc(w.canonical_key)}" title="从自选移除" aria-label="移除${esc(w.name)}">${Atlas.icon('close')}</button>
             </div>
           </div>`).join('')
+        : waiting ? '<div class="quote-placeholder" aria-label="正在读取自选"></div>'
         : '<div class="nebula-node-card">自选列表为空，请先搜索标的并加入自选。</div>',
         card => card.dataset.key === curSel);
       if (built) updateQuote();
@@ -487,31 +504,31 @@
       const dir = ratio===null || !diff ? '' : diff>0 ? 'up' : 'down';
       const dec = quoteDigits(key);
       const format = v => Number.isFinite(v) ? v.toFixed(dec) : '—';
-      const cardName = picked?.name || (s.symbolLoading ? '正在加载' : s.name) || '行情概览';
+      const cardName = s.symbolLoading ? '正在加载' : (picked?.name || s.name || '行情概览');
       const f = s.forecast;
-      const code = String(curSel || '').replace(/^XSHG:/,'沪市 · ').replace(/^XSHE:/,'深市 · ');
+      const code = String((s.symbolLoading ? key : curSel) || '').replace(/^XSHG:/,'沪市 · ').replace(/^XSHE:/,'深市 · ');
       const stat = (label,value)=>`<div><small>${label}</small><b>${value}</b></div>`;
       detailHTML = `<article class="nebula-detail-card quote-detail">
         <div class="node-head">
           <div class="quote-identity"><strong>${esc(cardName)}</strong><span>${esc(code)}</span></div>
           <span class="drag-grip" title="拖动详情卡">⠿</span>
         </div>
-        ${last ? `<div class="last-price">
-          <strong>${format(last.close)}</strong>
+        <div class="last-price">
+          <strong>${format(last?.close)}</strong>
           <span class="${dir}">${diff>0?'+':''}${format(diff)}　${ratio===null?'':q.fmtPct(ratio)}</span>
         </div>
-        <div class="quote-stamp">${esc(last.date)}　·　${s.isIndex?'指数日线':'前复权日线'}</div>
+        <div class="quote-stamp">${last ? esc(last.date) + "　·　" + (s.isIndex ? "指数日线" : "前复权日线") : "—"}</div>
         <div class="range">
           ${[20,60,120,180].map(d=>`<button data-days="${d}">${d}日</button>`).join('')}
           <span></span>
           <button title="走势" aria-label="走势" data-mode="line">${Atlas.icon('line')}</button>
           <button title="K 线" aria-label="K 线" data-mode="candle">${Atlas.icon('candle')}</button>
         </div>
-        <div class="quote-chart" aria-label="行情走势及成交量"></div>
+        <div class="quote-chart${last ? "" : " pending-quote"}" aria-label="行情走势及成交量">${last ? "" : (s.symbolLoading ? "正在加载行情…" : esc(el("active-meta")?.textContent || "暂无行情"))}</div>
         <div class="quote-stats">
-          ${stat('开盘',format(last.open))}${stat('最高',format(last.high))}${stat('最低',format(last.low))}
-          ${stat('成交额',last.amount>0?(last.amount/1e8).toFixed(2)+'亿':'—')}
-        </div>` : `<div class="empty-price">${s.symbolLoading?'正在加载行情…':esc(el('active-meta')?.textContent || '暂无行情')}</div>`}
+          ${stat('开盘',format(last?.open))}${stat('最高',format(last?.high))}${stat('最低',format(last?.low))}
+          ${stat('成交额',last?.amount>0?(last.amount/1e8).toFixed(2)+'亿':'—')}
+        </div>
         ${f ? `<div class="prediction">Kronos 上涨概率 ${(f.up_probability*100).toFixed(1)}% · 预期收益 ${q.fmtPct(f.expected_return_pct)}</div>`:''}
         <div class="quote-actions">
           <button class="btn btn-primary" data-act="go-kronos" ${!last?'disabled':''}>${Atlas.icon('spark')}Kronos 预测</button>
@@ -936,7 +953,8 @@
     }
 
     const detailKey = JSON.stringify([uiState.activeHub, detailHTML, chartData]);
-    if (detailKey !== previousDetail) {
+    const changed = detailKey !== previousDetail;
+    if (changed) {
       Atlas.closeChart();
       col3.innerHTML = detailHTML;
       if (chartData) Atlas.mountChart(col3, chartData.bars, chartData.dec);
@@ -944,11 +962,12 @@
     } else if (chartData) {
       Atlas.resizeChart();
     }
-    scheduleDraw();
+    if (changed || oldCol !== uiState.col2Sig) scheduleDraw();
   }
 
   function refresh() {
     if (!uiState.inited || !el("tab-nebula")?.classList.contains("active")) return;
+    if (!uiState.userTransformed) applyDefaultViewport();
     renderHubColumn();
     renderBranchColumns();
   }
@@ -1148,10 +1167,22 @@
     ["nebula-hub-col", "nebula-col-2", "nebula-col-3"].forEach((colId) => {
       el(colId)?.addEventListener("scroll", scheduleDraw, { passive: true });
     });
-    window.addEventListener("resize", () => {
-      if (window.innerWidth <= 900) resetViewport();
-      else scheduleDraw();
-    });
+    let narrow = window.innerWidth <= 900;
+    let width = window.innerWidth, height = window.innerHeight;
+    function fitViewport() {
+      if (!window.innerWidth || !window.innerHeight || document.hidden) return;
+      if (width === window.innerWidth && height === window.innerHeight) return;
+      width = window.innerWidth;
+      height = window.innerHeight;
+      vp.classList.remove("zoom-interactive");
+      if (narrow !== (width <= 900)) {
+        narrow = width <= 900;
+        resetViewport();
+      } else if (!uiState.userTransformed) applyDefaultViewport();
+      scheduleDraw();
+    }
+    window.addEventListener("resize", fitViewport);
+    document.addEventListener("visibilitychange", fitViewport);
   }
 
   function openDataModal() {
@@ -1280,16 +1311,8 @@
     });
     bindNebulaCanvasInteractions();
     bindOverlays();
-    applyDefaultViewport();
-    window.addEventListener("resize", () => {
-      if (!uiState.userTransformed) applyDefaultViewport();
-    });
     refresh();
-    requestAnimationFrame(() => {
-      if (!uiState.userTransformed) applyDefaultViewport();
-      scheduleDraw();
-      animateFlowDots();
-    });
+    requestAnimationFrame(animateFlowDots);
   }
 
   window.nebulaUI = { init, refresh, scheduleDraw, updateQuote };
