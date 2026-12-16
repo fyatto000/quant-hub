@@ -128,6 +128,8 @@ def _next_business_date(base_date: str, horizon_days: int) -> str:
 
 def _engine_family(source_engine: str | None) -> str:
     s = str(source_engine or "").strip().lower()
+    if s == "p16-deepseek":
+        return "p16"
     if "tradingagents" in s or "trading_agents" in s:
         return "trading_agents"
     if "kronos" in s:
@@ -136,7 +138,7 @@ def _engine_family(source_engine: str | None) -> str:
 
 
 def _engine_label(family: str) -> str:
-    return {"kronos": "Kronos", "trading_agents": "AI研判", "manual": "手动"}.get(family, family)
+    return {"kronos": "Kronos", "trading_agents": "AI研判", "p16": "综合研判", "manual": "手动"}.get(family, family)
 
 
 def known_sentiment(conn: sqlite3.Connection, base_date: str, as_of: datetime) -> float | None:
@@ -441,7 +443,7 @@ def get_review_summary(
     sym_where = "WHERE symbol = ?" if canonical else ""
     sym_params: tuple[Any, ...] = (canonical,) if canonical else ()
     safe_limit = max(1, min(int(limit), 500))
-    engine_filter = engine if engine in ("kronos", "trading_agents", "manual") else None
+    engine_filter = engine if engine in ("kronos", "trading_agents", "p16", "manual") else None
 
     with _connect() as conn:
         all_sym_rows = [
@@ -457,7 +459,7 @@ def get_review_summary(
             [r for r in all_sym_rows if r["engine_family"] == fam],
             _engine_label(fam),
         )
-        for fam in ("trading_agents", "kronos", "manual")
+        for fam in ("trading_agents", "kronos", "p16", "manual")
     }
 
     scoped_rows = (

@@ -609,6 +609,7 @@ async def stream_daily_evolve(
     llm_model: str = "deepseek-flash",
     rebalance_days: int = 5,
     use_ai: bool = False,
+    _research_only: bool = False,
 ) -> AsyncIterator[str]:
     from .evolution_hub import audit_active_factors_rolling_ic, refresh_statistical_rules
     from .meta_alpha import evolve_meta_weights, run_meta_predict_watchlist
@@ -630,30 +631,31 @@ async def stream_daily_evolve(
         day = now.date().isoformat()
         result = {"pool_id": pool_id, "date": day, "promoted": 0}
         yield _sse({"type": "daily_started", "pool_id": pool_id, "pool_label": POOLS[pool_id]["label"]})
-        yield _sse({"type": "rd_status", "message": "正在结算到期预测及五维权重"})
-        settled = await asyncio.to_thread(settle_due_predictions, refresh_rules=False)
-        summary = await asyncio.to_thread(get_review_summary, limit=15)
-        result["settled"] = settled.get("settled_count", 0)
-        yield _sse({"type": "daily_settle", "settled_count": result["settled"],
-                    "skipped_count": settled.get("skipped_count", 0), "win_rate_pct": summary.get("win_rate_pct"),
-                    "pending_count": summary.get("pending_count", 0), "mistakes_count": len(summary.get("mistakes") or [])})
-        if settled.get("skipped_count"):
-            raise ValueError(f"复盘有 {settled['skipped_count']} 笔到期未确认，请核对日线后重试")
-        learned = await asyncio.to_thread(evolve_meta_weights, auto_prereq=False)
-        result["evolved"] = learned["evolved_count"]
-        if learned["unresolved_count"]:
-            raise ValueError(f"五维预测还有 {learned['unresolved_count']} 笔到期行情未确认，补齐后重试")
+        if not _research_only:
+            yield _sse({"type": "rd_status", "message": "正在结算到期预测及五维权重"})
+            settled = await asyncio.to_thread(settle_due_predictions, refresh_rules=False)
+            summary = await asyncio.to_thread(get_review_summary, limit=15)
+            result["settled"] = settled.get("settled_count", 0)
+            yield _sse({"type": "daily_settle", "settled_count": result["settled"],
+                        "skipped_count": settled.get("skipped_count", 0), "win_rate_pct": summary.get("win_rate_pct"),
+                        "pending_count": summary.get("pending_count", 0), "mistakes_count": len(summary.get("mistakes") or [])})
+            if settled.get("skipped_count"):
+                raise ValueError(f"复盘有 {settled['skipped_count']} 笔到期未确认，请核对日线后重试")
+            learned = await asyncio.to_thread(evolve_meta_weights, auto_prereq=False)
+            result["evolved"] = learned["evolved_count"]
+            if learned["unresolved_count"]:
+                raise ValueError(f"五维预测还有 {learned['unresolved_count']} 笔到期行情未确认，补齐后重试")
 
-        yield _sse({"type": "rd_status", "message": "核验收盘情绪，生成自选股下一交易日五维预测"})
-        sentiment, _, msg = await asyncio.to_thread(ensure_fresh_sentiment)
-        if not sentiment_is_fresh(sentiment, day):
-            raise ValueError(f"情绪对账失败，暂停生成预测。{msg}")
-        batch = await asyncio.to_thread(run_meta_predict_watchlist, auto_prereq=False, required_base_date=day)
-        result.update(created=batch["created_count"], frozen=batch["skipped_count"])
-        yield _sse({"type": "rd_status", "message": f"五维结算 {result['evolved']} 笔，新增 {result['created']} 笔，保留已冻结 {result['frozen']} 笔"})
-        if batch["failed_count"]:
-            first = batch["failed"][0]
-            raise ValueError(f"五维预测 {batch['failed_count']} 笔失败，{first['symbol']} {first['error']}，重试仅补缺")
+            yield _sse({"type": "rd_status", "message": "核验收盘情绪，生成自选股下一交易日五维预测"})
+            sentiment, _, msg = await asyncio.to_thread(ensure_fresh_sentiment)
+            if not sentiment_is_fresh(sentiment, day):
+                raise ValueError(f"情绪对账失败，暂停生成预测。{msg}")
+            batch = await asyncio.to_thread(run_meta_predict_watchlist, auto_prereq=False, required_base_date=day)
+            result.update(created=batch["created_count"], frozen=batch["skipped_count"])
+            yield _sse({"type": "rd_status", "message": f"五维结算 {result['evolved']} 笔，新增 {result['created']} 笔，保留已冻结 {result['frozen']} 笔"})
+            if batch["failed_count"]:
+                first = batch["failed"][0]
+                raise ValueError(f"五维预测 {batch['failed_count']} 笔失败，{first['symbol']} {first['error']}，重试仅补缺")
         yield _sse({"type": "rd_status", "message": "正在同步收盘日线并检查行情完整性"})
         loaded = await asyncio.to_thread(load_pool_frames, pool_id=pool_id, lookback_days=480, force_refresh=True)
         frames, meta, errors = loaded
@@ -696,10 +698,10 @@ async def stream_daily_evolve(
         _EVOLVE_LOCK.release()
 
 
-async def run_daily_research() -> dict:
+async def run_daily_research(*, research_only=False, use_ai=False) -> dict:
     """Consume the same workflow as the manual SSE endpoint, without a paid LLM."""
     result = None
-    async for chunk in stream_daily_evolve():
+    async for chunk in stream_daily_evolve(_research_only=research_only, use_ai=use_ai):
         event = json.loads(chunk.removeprefix("data: "))
         if event["type"] == "rd_error":
             raise RuntimeError(event["message"])

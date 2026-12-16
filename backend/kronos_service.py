@@ -359,6 +359,7 @@ class KronosService:
         overwrite: bool = False,
         sample_count: int = 12,
         symbols: list[str] | None = None,
+        required_base_date: str | None = None,
     ) -> dict[str, Any]:
         """Batch-forecast all watchlist (or specified) symbols across multiple horizons and optionally auto-lock."""
         from .review_db import DuplicatePredictionError, list_watchlist, record_prediction
@@ -400,6 +401,8 @@ class KronosService:
                 horizon_statuses: list[dict[str, Any]] = []
                 if auto_lock and res["fallback_bar"]:
                     raise ValueError("仅取得回退行情，跳过锁定预测")
+                if required_base_date and res["base_date"] != required_base_date:
+                    raise ValueError(f"行情日期 {res['base_date']} 未对齐 {required_base_date}，禁止入库")
                 batch_key = uuid.uuid4().hex
                 for h_item in res["horizons"]:
                     rec_status = "preview"

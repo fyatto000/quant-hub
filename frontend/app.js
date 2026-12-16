@@ -2396,6 +2396,9 @@ async function runTradingAgent() {
 function engineBadgeHtml(sourceEngine, engineFamily) {
   const fam = engineFamily || (/trading/i.test(sourceEngine || "") ? "trading_agents" : /kronos/i.test(sourceEngine || "") ? "kronos" : "manual");
   const titleAttr = escapeHtml(sourceEngine || fam);
+  if (fam === "p16" || sourceEngine === "P16-DeepSeek") {
+    return `<span title="${titleAttr}" style="color:#ffcd91">综合研判</span>`;
+  }
   if (fam === "trading_agents") {
     return `<span title="${titleAttr}" style="display:inline-block;padding:1px 6px;border-radius:999px;font-size:11px;background:rgba(216,179,106,0.18);color:#f2d594;border:1px solid rgba(216,179,106,0.45);">AI研判</span>`;
   }
@@ -2621,6 +2624,7 @@ function renderReviewAnalytics(data) {
     const items = [];
     for (const [fam, lbl, col] of [
       ["trading_agents", "AI研判", "#f5c542"],
+      ["p16", "综合研判", "#ffcd91"],
       ["kronos", "Kronos", "#38bdf8"],
       ["manual", "手动", "#94a3b8"],
     ]) {
@@ -2775,13 +2779,15 @@ async function loadReviewDashboard() {
         const cls = Number(diff) >= 0 ? "up" : "down";
         diffTxt = ` · AI 相对超额：<b class="${cls}">${Number(diff) >= 0 ? "+" : ""}${diff}%</b>`;
       }
+      const fullStats = data.engine_stats.p16 || {};
+      const fullTxt = fullStats.total ? ` · 综合研判 ${fmtWr(fullStats)} · 待结 ${fullStats.pending || 0}` : "";
       const mnTxt = mn.total ? ` &nbsp;|&nbsp; 手动：${fmtWr(mn)} · 待结 ${mn.pending || 0}` : "";
       eBar.innerHTML =
         `<b>分引擎胜率对比（跨引擎已支持同标的同日共存入库）：</b>` +
         `<span style="color:#f2d594;">AI研判</span> 胜率 ${fmtWr(ta)} · 待结 ${ta.pending || 0}` +
         ` &nbsp;|&nbsp; <span style="color:#93c5fd;">Kronos</span> 胜率 ${fmtWr(kr)} · 待结 ${kr.pending || 0}` +
         diffTxt +
-        mnTxt;
+        mnTxt + fullTxt;
     }
 
     const mBox = $("mistakes-list");
@@ -5817,7 +5823,9 @@ function connectResearchSession() {
   });
 }
 
-const researchTasks = {market_quality:"行情核验",sentiment:"收盘情绪",settle_review:"复盘结算",meta_evolve:"五维进化",
+const researchTasks = {events:"政策与传闻",global:"全球市场",attribution:"归因与校准",reflection:"AI 错题反思",
+  screen:"量化选股与回测",conditions:"多条件选股",kronos:"Kronos 多周期入库",meta_predict:"五维预测入库",
+  analysis:"AI 综合研判",preview:"调仓预览",paper_execute:"模拟买卖",market_quality:"行情核验",sentiment:"收盘情绪",settle_review:"复盘结算",meta_evolve:"五维进化",
   daily_evolution:"每日研究",strategy_comparison:"策略对照",shadow_forward:"影子记账",
   paper_mtm:"持仓估值",monitor_scan:"监控扫描",auto_backup:"数据备份"};
 
@@ -7471,7 +7479,7 @@ function pipelineAuditHtml(result) {
     ${result.included?.length ? "每日研究已包含 "+result.included.map(name).join("、")+"，不重复执行。" : ""}
     <div class="lab-grid"><table><thead><tr><th>任务</th><th>状态</th><th>本次耗时</th><th>结果</th></tr></thead>
       <tbody>${rows}</tbody></table></div>
-    定时失败最多补跑两次，仅在当日执行。已完成的步骤、监控扫描和备份不会自动重跑。手动执行会重新运行当前勾选的任务。
+    ${result.full ? "按交易日保存进度，已完成步骤不重复运行。付费任务和模拟委托如有异常请核对报告。" : "自定义流程定时失败最多补跑两次。手动执行会重新运行已保存的任务。"}
   </details>`;
 }
 
@@ -7487,7 +7495,8 @@ function renderSchedulerSummary(sched) {
   el.textContent = `最近执行：${String(sched.last_run_at).slice(0, 19).replace("T", " ")} (${sched.last_trigger === "scheduled" ? "定时" : "手动"}) · 成功 ${r.ok_count ?? 0} / 失败 ${(r.fail_count ?? 0) - (r.blocked_count ?? 0)} / 受阻 ${r.blocked_count ?? 0}`;
   const step = r.steps?.daily_evolution;
   if (step?.ok) {
-    const d = step.summary;
+    const d = r.full ? {...step.summary, evolved:r.steps?.meta_evolve?.summary?.evolved_count ?? "—",
+      created:r.steps?.meta_predict?.summary?.created ?? "—", frozen:r.steps?.meta_predict?.summary?.frozen ?? "—"} : step.summary;
     const status = { skipped: "已有研究", exhausted: "模板用完", active: "晋升", candidate: "候选", rejected: "淘汰" };
     el.textContent += ` · 五维结算 ${d.evolved}，新增 ${d.created}，保留 ${d.frozen} · 休眠 ${d.hibernated} · ${status[d.decision] || "已验证"}`;
   }
@@ -7522,6 +7531,7 @@ async function loadSystemOverview() {
     if ($("st-mtm")) $("st-mtm").checked = tasks.paper_mtm !== false;
     if ($("st-monitor")) $("st-monitor").checked = tasks.monitor_scan !== false;
     if ($("st-backup")) $("st-backup").checked = tasks.auto_backup !== false;
+    window.evolutionView?.configure(sched);
     renderSchedulerSummary(sched);
 
     renderBackupList(data.backups || [], data.backup_dir || "");
@@ -7565,6 +7575,8 @@ async function loadSystemOverview() {
 }
 
 async function saveSchedulerSettings() {
+  const extra = window.evolutionView?.settings();
+  if (!extra) return;
   const btn = $("btn-sched-save");
   btn.disabled = true;
   try {
@@ -7572,6 +7584,7 @@ async function saveSchedulerSettings() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
+        ...extra,
         enabled: Boolean($("sched-enabled")?.checked),
         interface_only: Boolean($("sched-interface")?.checked),
         run_time: $("sched-time")?.value || "15:15",
@@ -7592,6 +7605,7 @@ async function saveSchedulerSettings() {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "保存失败");
+    window.evolutionView?.configure(data.scheduler);
     renderSchedulerSummary(data.scheduler);
     loadResearchStatus();
   } catch (err) {
@@ -7602,6 +7616,7 @@ async function saveSchedulerSettings() {
 }
 
 async function runSchedulerNow() {
+  if (window.evolutionView?.usesFull()) return window.evolutionView.start();
   const btn = $("btn-sched-run");
   btn.disabled = true;
   btn.textContent = "⏳ 闭环执行中...";

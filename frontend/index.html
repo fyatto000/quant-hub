@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/static/terminal.css?v=stable2" />
   <link rel="stylesheet" href="/static/liquid.css?v=boards-1" />
   <link rel="stylesheet" href="/static/boards.css?v=boards-1" />
+  <link rel="stylesheet" href="/static/evolution.css?v=p16" />
   <script src="/static/motion.js?v=stable2" defer></script>
   <script src="/static/atlas.js?v=stable2" defer></script>
   <script src="/static/vendor/echarts.min.js"></script>
@@ -74,6 +75,10 @@
     <button id="btn-refresh-global" type="button" title="刷新全球市场" data-glyph="globe">全球市场</button>
     <div id="global-tickers" class="strip-items" tabindex="0">加载全球市场中...</div>
     <button id="ticker-next" title="查看更多行情" aria-label="查看更多行情" data-glyph="next"></button>
+    <div class="evo-launch">
+      <button id="evo-start" type="button" aria-haspopup="dialog"><span aria-hidden="true">✦</span>全系统一键进化</button>
+      <button id="evo-history" type="button" aria-haspopup="dialog" title="查看进化报告">报告</button>
+    </div>
   </section>
 
   <main class="main">
@@ -795,6 +800,7 @@
               <select id="review-engine-filter" title="按预测来源筛选">
                 <option value="all" selected>全部来源</option>
                 <option value="trading_agents">仅 AI 研判</option>
+                <option value="p16">仅 P16 综合研判</option>
                 <option value="kronos">仅 Kronos</option>
                 <option value="manual">仅手动</option>
               </select>
@@ -1408,20 +1414,32 @@
           <label class="bento-check-pill"><input id="sched-enabled" type="checkbox" /> 开启每日定时自动闭环</label>
           <label class="bento-check-pill"><input id="sched-interface" type="checkbox" /> 仅工作台页面打开时运行</label>
           <label class="sched-inline-field">执行时间 (北京时间) <input id="sched-time" type="time" value="15:15" /></label>
+          <label class="bento-check-pill"><input id="st-monitor" type="checkbox" /> 监控规则预警与推送</label>
           <label class="bento-check-pill"><input id="sched-weekdays" type="checkbox" checked /> 仅交易日</label>
         </div>
-        <div class="sched-tasks-grid">
+        <div id="evo-options">
+          <label><input id="evo-full" type="checkbox">使用全系统进化流程</label>
+          <p id="evo-description">在工作台打开的交易日执行。包含资讯、行情核验、复盘学习、选股、预测、模拟盘估值与调仓预览、对照验证和热备份。</p>
+          <div class="evo-opt-grid">
+            <label><input id="evo-ai-events" type="checkbox">AI 筛选政策与传闻</label>
+            <label><input id="evo-reflection" type="checkbox">AI 错题反思</label>
+            <label><input id="evo-analysis" type="checkbox">AI 研判前 5 名并入库</label>
+            <label><input id="evo-execute" type="checkbox">允许每日自动模拟买卖</label>
+            <select id="evo-account" aria-label="进化使用的模拟账户"><option value="">首个账户 · 仅预览</option></select>
+          </div>
+          <p>以上可选项同时适用于顶部一键进化与全系统定时任务。AI 会将对应研究数据发送至 DeepSeek 并消耗额度。模拟买卖只适用于所选模拟账户，每个交易日最多执行一次。保存后生效。</p>
+        </div>
+        <div id="evo-custom" class="sched-tasks-grid">
           <label class="bento-check-pill"><input id="st-sentiment" type="checkbox" checked /> 1. 盘后情绪梯队采集</label>
           <label class="bento-check-pill"><input id="st-settle" type="checkbox" checked /> 2. 复盘到期自动结算</label>
           <label class="bento-check-pill"><input id="st-meta" type="checkbox" checked /> 3. 5维自进化权重更新</label>
           <label class="bento-check-pill"><input id="st-mtm" type="checkbox" checked /> 4. 模拟盘估值止损扫描</label>
-          <label class="bento-check-pill"><input id="st-monitor" type="checkbox" checked /> 5. 监控规则预警与推送</label>
-          <label class="bento-check-pill"><input id="st-backup" type="checkbox" checked /> 6. SQLite 自动热备份</label>
-          <label class="bento-check-pill"><input id="st-daily" type="checkbox" /> 7. 收盘研究与进化</label>
-          <label class="bento-check-pill"><input id="st-comparison" type="checkbox" /> 8. 策略前瞻对照（同业 60 只 · 5 日和 10 日）</label>
-          <label class="bento-check-pill"><input id="st-shadow" type="checkbox" /> 9. 影子记账与前瞻验证（15:10 后）</label>
-          <label class="bento-check-pill"><input id="st-quality" type="checkbox" /> 10. 行情双源核验（15:10 后优先执行）</label>
-          <span class="muted">第 7 项包含前 3 项，交易日北京时间 15:10 后运行。冻结自选股预测，在 A 股核心池验证本地因子，不调用付费大模型、不下单。第 8 项记录策略对照，第 9 项使用独立影子账本。两项均不下单。</span>
+          <label class="bento-check-pill"><input id="st-backup" type="checkbox" checked /> 5. SQLite 自动热备份</label>
+          <label class="bento-check-pill"><input id="st-daily" type="checkbox" /> 6. 收盘研究与进化</label>
+          <label class="bento-check-pill"><input id="st-comparison" type="checkbox" /> 7. 策略前瞻对照（同业 60 只 · 5 日和 10 日）</label>
+          <label class="bento-check-pill"><input id="st-shadow" type="checkbox" /> 8. 影子记账与前瞻验证（15:10 后）</label>
+          <label class="bento-check-pill"><input id="st-quality" type="checkbox" /> 9. 行情双源核验（15:10 后优先执行）</label>
+          <span class="muted">第 6 项包含前 3 项，交易日北京时间 15:10 后运行。冻结自选股预测，在 A 股核心池验证本地因子，不调用付费大模型、不下单。第 7 项记录策略对照，第 8 项使用独立影子账本。两项均不下单。</span>
         </div>
         <div class="sched-actions-row">
           <button id="btn-sched-save" class="btn btn-primary btn-xs" type="button">💾 保存定时设置</button>
@@ -1554,6 +1572,24 @@
     </div>
   </div>
 
+  <dialog id="evo-dialog" aria-labelledby="evo-title">
+    <div class="evo-head">
+      <div><small>盘后研究 · 北京时间</small><h2 id="evo-title">全系统进化</h2></div>
+      <input type="date" id="evo-date" aria-label="报告日期">
+      <button id="evo-close" type="button" aria-label="关闭进化报告">✕</button>
+    </div>
+    <div class="evo-overview">
+      <div><b id="evo-state" role="status">正在读取今日任务…</b><span id="evo-number"></span></div>
+      <progress id="evo-bar" max="1" value="0" aria-label="进化完成进度"></progress>
+      <div id="evo-note"></div>
+    </div>
+    <div id="evo-list"></div>
+    <div class="evo-foot">
+      <span id="evo-mode"></span>
+      <button type="button" class="btn btn-secondary" id="evo-settings">设置</button>
+      <button type="button" class="btn btn-amber" id="evo-run">执行今日进化</button>
+    </div>
+  </dialog>
   <dialog id="board-view" aria-labelledby="board-heading">
     <header class="bv-header">
       <h2 id="board-heading">板块行情</h2>
@@ -1590,8 +1626,9 @@
       </main>
     </div>
   </dialog>
-  <script src="/static/app.js?v=boards-1"></script>
+  <script src="/static/app.js?v=p16"></script>
   <script src="/static/boards.js?v=boards-1"></script>
+  <script src="/static/evolution.js?v=p16"></script>
   <script src="/static/nebula_ui.js?v=boards-1"></script>
 </body>
 </html>

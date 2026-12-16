@@ -524,7 +524,7 @@ def review_predictions(
     symbol: str | None = Query(default=None),
     limit: int = Query(100, ge=1, le=500),
     status: Literal["all", "settled", "pending"] = Query(default="all"),
-    engine: Literal["all", "kronos", "trading_agents", "manual"] = Query(default="all"),
+    engine: Literal["all", "kronos", "trading_agents", "p16", "manual"] = Query(default="all"),
 ):
     try:
         return get_review_summary(
@@ -1376,7 +1376,17 @@ def research_status():
     return overview(get_scheduler_config())
 
 
+class EvolutionOptions(BaseModel):
+    ai_events: bool = False
+    reflection: bool = False
+    analysis: bool = False
+    paper_execute: bool = False
+    account_id: int | None = Field(None, ge=1)
+
+
 class SchedulerConfigRequest(BaseModel):
+    full_evolution: bool | None = None
+    evolution_options: EvolutionOptions | None = None
     interface_only: bool | None = None
     enabled: bool = False
     run_time: str = "15:15"
@@ -1385,6 +1395,7 @@ class SchedulerConfigRequest(BaseModel):
 
 
 class SchedulerRunNowRequest(BaseModel):
+    full: bool = False
     task_filter: list[str] | None = None
 
 
@@ -1408,8 +1419,31 @@ def system_overview():
     }
 
 
+def _workbench_only(request: Request):
+    origin = request.headers.get("origin")
+    if (request.headers.get("sec-fetch-site", "same-origin") != "same-origin"
+            or (origin and origin != str(request.base_url).rstrip("/"))):
+        raise HTTPException(status_code=403, detail="请从本机工作台操作")
+
+
+@app.get("/api/system/evolution-report")
+def system_evolution_report(request: Request, day: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$")):
+    from datetime import datetime
+    from . import full_evolution, system_ops
+    from .trading_calendar import CST
+    _workbench_only(request)
+    today = str(datetime.now(CST).date())
+    cfg = get_scheduler_config()
+    report = full_evolution.report(day or today)
+    return {"today": today, "plan": full_evolution.plan(cfg), "options": cfg["evolution_options"],
+            "scheduled": cfg["enabled"] and cfg["full_evolution"], "time": cfg["run_time"],
+            "active": system_ops._pipeline_lock.locked(),
+            "report": {k:v for k,v in report.items() if k not in ("watch","ledger")}}
+
+
 @app.post("/api/system/scheduler")
-def system_save_scheduler(req: SchedulerConfigRequest):
+def system_save_scheduler(req: SchedulerConfigRequest, request: Request):
+    _workbench_only(request)
     try:
         cfg = save_scheduler_config(req.model_dump())
         return {"scheduler": cfg}
@@ -1418,10 +1452,13 @@ def system_save_scheduler(req: SchedulerConfigRequest):
 
 
 @app.post("/api/system/scheduler/run-now")
-async def system_run_scheduler_now(req: SchedulerRunNowRequest | None = None):
+async def system_run_scheduler_now(request: Request, req: SchedulerRunNowRequest | None = None):
+    _workbench_only(request)
     payload = req or SchedulerRunNowRequest()
     try:
-        return await asyncio.to_thread(run_after_close_pipeline, payload.task_filter, "manual")
+        return await asyncio.to_thread(run_after_close_pipeline, payload.task_filter, "manual", full=payload.full)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 

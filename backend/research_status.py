@@ -108,7 +108,7 @@ def overview(cfg, now=None):
     shadow = {}
     if expected.year not in CLOSURES:
         issues.append("交易日历超出已核验年份")
-    if not all(cfg["tasks"].get(k) for k in ("market_quality", "daily_evolution", "strategy_comparison", "shadow_forward")):
+    if not cfg.get("full_evolution") and not all(cfg["tasks"].get(k) for k in ("market_quality", "daily_evolution", "strategy_comparison", "shadow_forward")):
         issues.append("未启用全部研究步骤")
     try:
         pairs = _pairs()

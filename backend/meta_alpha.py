@@ -1110,6 +1110,7 @@ def run_meta_predict_watchlist(
     use_kronos: bool = True,
     auto_prereq: bool = True,
     required_base_date: str | None = None,
+    macro_snapshot=None,
 ) -> dict[str, Any]:
     from .review_db import list_watchlist
 
@@ -1143,7 +1144,6 @@ def run_meta_predict_watchlist(
     created: list[dict[str, Any]] = []
     skipped = 0
     failed: list[dict[str, str]] = []
-    macro_snapshot = None
     for w in items:
         sym = w["canonical_key"]
         if sym in pending_syms:
@@ -1450,7 +1450,7 @@ def _fetch_yahoo_news_headlines(yahoo_symbol: str | None) -> list[str]:
         return []
 
 
-def auto_fetch_meta_events(symbol: str | None = None, custom_query: str = "") -> dict[str, Any]:
+def auto_fetch_meta_events(symbol: str | None = None, custom_query: str = "", *, use_ai: bool = True) -> dict[str, Any]:
     init_meta_db()
     parsed = None
     sym_name = ""
@@ -1464,6 +1464,8 @@ def auto_fetch_meta_events(symbol: str | None = None, custom_query: str = "") ->
     queries = [custom_query.strip() or "A股 政策 OR 会议 OR 利好 OR 证监会 OR 央行"]
     if sym_name:
         queries.append(f"{sym_name} A股 OR 公告 OR 利好 OR 传闻")
+    elif not custom_query.strip():
+        queries.append("A股 市场传闻 OR 小作文 OR 公司澄清")
 
     pool = ThreadPoolExecutor(max_workers=4)
     futs = [pool.submit(_fetch_domestic_flash_headlines, sym_name)]
@@ -1515,41 +1517,51 @@ def auto_fetch_meta_events(symbol: str | None = None, custom_query: str = "") ->
 
     # Stage 3: DeepSeek materiality & novelty scoring gate
     extracted_items: list[dict[str, Any]] = []
-    try:
-        api_key = _read_deepseek_key()
-        joined = "\n".join(f"{i+1}. {h}" for i, h in enumerate(filtered_headlines))
-        scope_hint = parsed.canonical_key if parsed else "MARKET"
-        prompt = (
-            f"请作为专业量化事件筛选器，从以下已去重快讯中筛选 2~5 条对 A 股/当前关注标的({sym_name or '大盘'})"
-            f"真正具备短期定价权与实质催化的高信号事件（自动剔除无实质影响的常规播报）。\n"
-            f"新闻列表：\n{joined}\n\n"
-            f"仅返回严格 JSON 对象：\n"
-            f'{{"events": [{{"title": "10~22字精炼中文标题", "event_type": "macro_policy|industry_catalyst|rumor_xiaozuowen", '
-            f'"symbol_scope": "MARKET 或 {scope_hint}", "materiality": 0.8, "novelty": 0.85, '
-            f'"score": 0.45, "confidence": 0.75, "half_life_days": 4.0, "reasoning": "一句核心交易逻辑"}}]}}'
-        )
-        with httpx.Client(trust_env=False, timeout=20.0) as client:
-            resp = client.post(
-                DEEPSEEK_API_URL,
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json={
-                    "model": "deepseek-chat",
-                    "messages": [{"role": "user", "content": prompt}],
-                    "response_format": {"type": "json_object"},
-                    "temperature": 0.2,
-                },
+    ai_used = False
+    if use_ai:
+        try:
+            api_key = _read_deepseek_key()
+            joined = "\n".join(f"{i+1}. {h}" for i, h in enumerate(filtered_headlines))
+            scope_hint = parsed.canonical_key if parsed else "MARKET"
+            prompt = (
+                f"请作为专业量化事件筛选器，从以下已去重快讯中筛选 2~5 条对 A 股/当前关注标的({sym_name or '大盘'})"
+                f"真正具备短期定价权与实质催化的高信号事件（自动剔除无实质影响的常规播报）。\n"
+                f"新闻列表：\n{joined}\n\n"
+                f"仅返回严格 JSON 对象：\n"
+                f'{{"events": [{{"title": "10~22字精炼中文标题", "event_type": "macro_policy|industry_catalyst|rumor_xiaozuowen", '
+                f'"symbol_scope": "MARKET 或 {scope_hint}", "materiality": 0.8, "novelty": 0.85, '
+                f'"score": 0.45, "confidence": 0.75, "half_life_days": 4.0, "reasoning": "一句核心交易逻辑"}}]}}'
             )
-            resp.raise_for_status()
-            parsed_json = _extract_json_obj(resp.json()["choices"][0]["message"]["content"])
-            extracted_items = list(parsed_json.get("events") or [])
-    except Exception:
+            with httpx.Client(trust_env=False, timeout=20.0) as client:
+                resp = client.post(
+                    DEEPSEEK_API_URL,
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                    json={
+                        "model": "deepseek-chat",
+                        "messages": [{"role": "user", "content": prompt}],
+                        "response_format": {"type": "json_object"},
+                        "temperature": 0.2,
+                    },
+                )
+                resp.raise_for_status()
+                parsed_json = _extract_json_obj(resp.json()["choices"][0]["message"]["content"])
+                extracted_items = list(parsed_json.get("events") or [])
+            ai_used = True
+        except Exception:
+            pass
+    if not ai_used:
         for h in filtered_headlines[:4]:
-            s_val, c_val, hl_val, reason, h_title = _heuristic_event_score("", h, "industry_catalyst")
+            kind = "industry_catalyst"
+            if any(token in h for token in ("传闻", "小作文", "网传", "据传", "传言", "澄清", "辟谣")):
+                kind = "rumor_xiaozuowen"
+            elif any(token in h for token in ("国常会", "央行", "证监会", "国务院", "政策", "财政部")):
+                kind = "macro_policy"
+            s_val, c_val, hl_val, reason, h_title = _heuristic_event_score("", h, kind)
             extracted_items.append(
                 {
                     "title": h_title,
                     "raw_text": h,
-                    "event_type": "industry_catalyst",
+                    "event_type": kind,
                     "symbol_scope": parsed.canonical_key if parsed else "MARKET",
                     "materiality": 0.7,
                     "novelty": 0.7,
@@ -1593,9 +1605,10 @@ def auto_fetch_meta_events(symbol: str | None = None, custom_query: str = "") ->
         "filtered_headlines": len(filtered_headlines),
         "added_count": len(added),
         "events": added,
+        "ai_used": ai_used,
         "message": (
-            f"AI 搜集与量化筛选完成：抓取 {len(headlines)} 条 → 去重降噪初筛 {len(filtered_headlines)} 条 → "
-            f"AI 精选入库 {len(added)} 条高信号事件。"
+            f"资讯筛选完成，抓取 {len(headlines)} 条 → 去重降噪初筛 {len(filtered_headlines)} 条 → "
+            f"筛选入库 {len(added)} 条高信号事件。"
         ),
         "overview": get_meta_overview(),
     }

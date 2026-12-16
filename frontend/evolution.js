@@ -1,0 +1,172 @@
+(() => {
+  const by = id => document.getElementById(id);
+  const dialog = by("evo-dialog"), date = by("evo-date"), run = by("evo-run");
+  const optIds = {ai_events:"evo-ai-events", reflection:"evo-reflection", analysis:"evo-analysis", paper_execute:"evo-execute"};
+  const label = key => researchTasks[key] || key;
+  const esc = value => escapeHtml(String(value ?? ""));
+  let timer, version=0, busy=false, saved, message="", loading=0;
+
+  function toggle() {
+    const full = by("evo-full").checked;
+    by("evo-custom").hidden=full;
+    for (const key of ["sched-interface","sched-weekdays"]) {
+      const box=by(key);
+      box.disabled=full;
+      if (full) box.checked=true;
+    }
+    by("evo-description").hidden=!full;
+  }
+
+  async function configure(cfg) {
+    const seq=++loading;
+    saved=cfg;
+    const options=cfg.evolution_options || {};
+    by("evo-full").checked=!!cfg.full_evolution;
+    for (const [k,id] of Object.entries(optIds)) by(id).checked=!!options[k];
+    toggle();
+    const select=by("evo-account");
+    select.replaceChildren(new Option("首个账户 · 仅预览",""));
+    if (options.account_id) select.add(new Option("模拟账户 #"+options.account_id, options.account_id));
+    select.value=options.account_id || "";
+    try {
+      const {accounts}=await request("/api/paper/accounts");
+      if (seq!==loading || !accounts) return;
+      const was=select.value;
+      select.replaceChildren(new Option("首个账户 · 仅预览",""));
+      for (const a of accounts) select.add(new Option(a.name+" #"+a.id,a.id));
+      select.value=was;
+    } catch { /* Keep the saved account ID if the list is unavailable. */ }
+  }
+
+  function settings() {
+    if (!saved) { alert("定时设置尚未加载，请重新打开设置。"); return null; }
+    const o={account_id:Number(by("evo-account").value)||null};
+    for (const [k,id] of Object.entries(optIds)) o[k]=by(id).checked;
+    if (o.paper_execute && !o.account_id) { alert("请先选择模拟账户。"); return null; }
+    const notice=optional(o);
+    if (notice && !confirm("保存后，手动和定时全系统进化均会启用"+notice+"。确认保存？")) return null;
+    return {full_evolution:by("evo-full").checked,evolution_options:o};
+  }
+
+  function optional(o) {
+    return [o.ai_events && "付费资讯筛选",o.reflection && "付费反思",o.analysis && "付费研判",
+      o.paper_execute && "模拟账户 #"+o.account_id+" 自动买卖"].filter(Boolean).join("、");
+  }
+
+  async function request(url, opts) {
+    const resp=await fetch(url,opts);
+    const data=await resp.json();
+    if (!resp.ok) throw new Error(typeof data.detail==="string"?data.detail:"请求失败，请检查服务");
+    return data;
+  }
+
+  function render(data) {
+    const r=data.report || {}, plan=r.selected || data.plan || [], steps=r.steps || {};
+    const today=date.value===data.today, active=today && data.active;
+    const count=plan.filter(k=>steps[k]?.ok).length;
+    const complete=!!r.finished_at && !r.fail_count;
+    const done=plan.filter(k=>steps[k]).length;
+    const failed=plan.filter(k=>steps[k] && !steps[k].ok && !steps[k].blocked_by).length;
+    const title=active||busy ? (r.current?"正在执行 · "+label(r.current):"执行中") :
+      r.running ? "已暂停 · 可接续" : complete ? "进化完成" : failed ? "需检查 "+failed+" 项" :
+      today?"今日尚未执行":"当日没有全系统进化记录";
+    by("evo-state").textContent=title;
+    by("evo-number").textContent= count+" / "+plan.length+" 成功";
+    by("evo-bar").max=plan.length || 1;
+    by("evo-bar").value=done;
+    const info=[r.finished_at && r.finished_at.slice(11,19)+" 完成",
+      r.elapsed_ms!=null && (r.elapsed_ms/1000).toFixed(1)+" 秒",r.reused_count && "沿用 "+r.reused_count+" 项",
+      r.retry_at && today && "下次补跑 "+r.retry_at.slice(11,16)].filter(Boolean);
+    by("evo-note").textContent=message || info.join(" · ") || (today?
+      (data.scheduled?"定时 "+data.time+" · ":"")+"交易日 15:10 后可执行，请保持工作台打开":"请选择其他日期");
+    const box=by("evo-list");
+    const html=(!today && !r.selected ? [] : plan).map((key,i)=>{
+      const s=steps[key], running=active && r.current===key;
+      const status=running?"执行中":s?.reused && s.ok?"沿用":s?.ok?"完成":s?.blocked_by?"等待":s?.exhausted?"需核对":s?"失败":"待执行";
+      const detail=s?.blocked_by?"等待"+s.blocked_by.map(label).join("、"):s?.error||s?.summary?.action||"";
+      const time=s?.elapsed_ms!=null&&!s.blocked_by?(s.elapsed_ms/1000).toFixed(1)+" 秒":"";
+      return `<div class="evo-step" data-kind="${running?"active":s?.ok?"ok":s&&!s.blocked_by?"error":"idle"}">
+        <small>${String(i+1).padStart(2,"0")}</small>
+        <div><b>${esc(label(key))}</b>${detail?`<p>${esc(detail)}</p>`:""}</div>
+        <small>${time}</small><strong>${status}</strong></div>`;
+    }).join("");
+    if (html!==box.innerHTML) {
+      const scroll=box.scrollTop;
+      box.innerHTML=html;
+      box.scrollTop=scroll;
+    }
+    by("evo-mode").textContent=optional(data.options||{}) || "本地研究 · 模拟盘仅预览";
+    run.disabled=busy || active || !today;
+    run.textContent=active||busy?"执行中":complete?"检查缺口":r.selected?"接续未完成项":"执行今日进化";
+    date.disabled=busy;
+  }
+
+  async function update() {
+    const seq=++version;
+    clearTimeout(timer);
+    try {
+      const data=await request("/api/system/evolution-report"+(date.value?"?day="+date.value:""));
+      if (!dialog.open || seq!==version) return;
+      date.max=data.today;
+      if (!date.value) date.value=data.today;
+      render(data);
+      if (busy || data.active || (data.report?.retry_at && date.value===data.today)) {
+        timer=setTimeout(update,busy||data.active?1250:15000);
+      }
+      return data;
+    } catch(err) {
+      if(seq!==version)return;
+      by("evo-state").textContent="读取失败";
+      by("evo-note").textContent=err.message;
+      run.disabled=true;
+      if(busy && dialog.open) timer=setTimeout(update,3000);
+    }
+  }
+
+  async function start() {
+    if (busy) return;
+    busy=true;
+    run.disabled=true;
+    message="";
+    date.value="";
+    if (!dialog.open) dialog.showModal();
+    try {
+      const data=await update();
+      if (!data || data.active || !dialog.open) return;
+      const notice=optional(data.options);
+      if (notice && !confirm("本次使用已保存的"+notice+"。确认继续？")) return;
+      const response=await request("/api/system/scheduler/run-now",{
+        method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({full:true})});
+      if (response.result?.paused) message="工作台连接中断，重新打开后可接续。";
+      renderSchedulerSummary(response.scheduler);
+      loadResearchStatus();
+      refreshDashboardAll();
+    } catch(err) {
+      message=err.message;
+    } finally {
+      busy=false;
+      date.disabled=false;
+      if (dialog.open) await update();
+    }
+  }
+
+  function show() {
+    message="";
+    date.value="";
+    dialog.showModal();
+    update();
+  }
+  by("evo-full").onchange=toggle;
+  by("evo-start").onclick=()=>busy?show():start();
+  by("evo-history").onclick=show;
+  by("evo-close").onclick=()=>dialog.close();
+  by("evo-settings").onclick=()=>{
+    dialog.close();
+    by("btn-open-settings").click();
+    by("evo-options").scrollIntoView({block:"center"});
+  };
+  date.onchange=()=>{message=""; update();};
+  run.onclick=start;
+  dialog.addEventListener("close",()=>{version++;clearTimeout(timer);});
+  window.evolutionView={start, configure, settings, usesFull:()=>!!saved?.full_evolution};
+})();

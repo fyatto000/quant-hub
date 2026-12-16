@@ -1,0 +1,172 @@
+"""Transaction boundaries and same-session-day recovery for P16.
+
+The caller holds system_ops._exclusive_pipeline across this run. The durable
+claim precedes any billable call, notification, backup or simulated order.
+"""
+from datetime import timedelta
+from time import perf_counter
+
+from . import evolution_steps, pipeline_audit as audit, research_session, system_ops as ops
+from .trading_calendar import CST, is_session
+
+OPTIONS = dict(ai_events=False, reflection=False, analysis=False, paper_execute=False, account_id=None)
+DELAYS = (5, 15, 30, 60, 90, 120, 120)
+DEPENDENCIES = {
+    "market_quality": (), "events": (), "global": (), "sentiment": (),
+    "settle_review": ("market_quality",),
+    "meta_evolve": ("settle_review",),
+    "attribution": ("meta_evolve",),
+    "reflection": ("attribution",),
+    "daily_evolution": ("attribution", "sentiment"),
+    "screen": ("daily_evolution",),
+    "conditions": ("screen",),
+    "kronos": ("attribution", "sentiment"),
+    "meta_predict": ("global", "sentiment", "meta_evolve", "events"),
+    "analysis": ("screen",),
+    "paper_mtm": ("market_quality",),
+    "preview": ("paper_mtm", "screen", "meta_predict", "kronos"),
+    "paper_execute": ("preview",),
+    "strategy_comparison": ("daily_evolution",),
+    "shadow_forward": ("daily_evolution",),
+    "monitor_scan": (),
+    "auto_backup": ("kronos", "meta_predict", "strategy_comparison", "shadow_forward", "screen"),
+}
+ONCE = {"analysis", "reflection", "paper_execute", "monitor_scan", "auto_backup"}
+
+
+def plan(cfg):
+    opts = cfg["evolution_options"]
+    return [key for key in DEPENDENCIES
+            if (key not in opts or opts[key]) and (key != "monitor_scan" or cfg["tasks"][key])]
+
+
+def report(day):
+    return ops._read_meta_json("p16:" + day, {})
+
+
+def _now():
+    return ops.datetime.now(CST)
+
+
+def _progress(day, attempt, steps, current=None, **extra):
+    return dict(day=day, attempt=attempt, running=True, current=current,
+                steps=steps, full=True, retry_at=None, **extra)
+
+
+def _retry(steps, finished, attempt, day):
+    if attempt > len(DELAYS) or not any(not x["ok"] and not x.get("blocked_by")
+            and not x.get("exhausted") for x in steps.values()):
+        return None
+    when = finished + timedelta(minutes=DELAYS[attempt-1])
+    return when.isoformat(timespec="seconds") if str(when.date()) == day else None
+
+
+def _watchlist():
+    from .review_db import list_watchlist
+    return sorted(x["canonical_key"] for x in list_watchlist())
+
+
+def run(cfg, trigger):
+    now = _now()
+    day = str(now.date())
+    scheduled = trigger == "scheduled"
+    if not is_session(now.date()) or now.strftime("%H:%M") < "15:10":
+        raise ValueError("全系统进化仅在交易日北京时间 15:10 之后执行")
+    if not research_session.present():
+        raise ValueError("请保持工作台页面打开后重试")
+    options = cfg["evolution_options"]
+    selected = plan(cfg)
+    old = report(day)
+    # Preserve claims across changes to optional steps. A disabled step drops
+    # out of the active report but must never silently become retryable.
+    ledger = old.get("ledger", {})
+    resumed = bool(old.get("running"))
+    attempt = max(1, old.get("attempt", 0) + int(not resumed))
+    watch = _watchlist()
+    if watch != old.get("watch"):
+        for k in ("meta_predict", "kronos", "preview"):
+            ledger.pop(k, None)
+    if old.get("account_id") != options["account_id"]:
+        ledger.pop("preview", None)
+    if old.get("current"):
+        key = old["current"]
+        previous = ledger.get(key, {})
+        if previous.get("claimed"):
+            ledger[key] = dict(ok=False, exhausted=True, elapsed_ms=0, error="上次执行中断，结果不确定，请人工核对")
+        else:
+            n = previous.get("interruptions", 0) + 1
+            ledger[key] = dict(ok=False, interruptions=n, exhausted=n >= 3,
+                               elapsed_ms=0, error="执行中断，请核对")
+    once = ONCE | ({"events"} if options["ai_events"] else set())
+    steps = {}
+    started = perf_counter()
+    start_iso = now.isoformat(timespec="seconds")
+    cfg["last_run_date"] = None
+    info = dict(day=day, full=True, attempt=attempt, selected=selected, ledger=ledger,
+                started_at=start_iso, trigger=trigger, resumed=resumed, watch=watch,
+                account_id=options["account_id"], running=True, steps=steps)
+
+    def persist(current=None):
+        info["current"] = current
+        info["elapsed_ms"] = round((perf_counter() - started)*1000)
+        cfg["scheduled_progress"] = _progress(day, attempt, steps, current, started_at=start_iso)
+        ops._write_documents({"p16:" + day: info, "scheduler_config": cfg})
+
+    # Completed work is immutable for this trading day. Do not recalculate
+    # forecasts after observing their outcomes, even on an explicit second click.
+    for key in selected:
+        prior = ledger.get(key)
+        if prior and (prior["ok"] or prior.get("exhausted")):
+            steps[key] = dict(prior, reused=True)
+    persist()
+    for key in selected:
+        if key in steps:
+            continue
+        blocked = [p for p in DEPENDENCIES[key] if not steps[p]["ok"]]
+        if blocked:
+            steps[key] = dict(ok=False, blocked_by=blocked, error="前置任务未通过", elapsed_ms=0)
+            continue
+        if str(_now().date()) != day:
+            steps[key] = dict(ok=False, error="已跨日，未追补旧信号", exhausted=True, elapsed_ms=0)
+            continue
+        if not research_session.present():
+            persist()
+            return {"result": dict(info, paused=True), "scheduler": cfg}
+        if key in once:
+            ledger[key] = dict(ok=False, claimed=True, exhausted=True, error="等待核对执行结果")
+        persist(key)
+        tick = perf_counter()
+        try:
+            research_session.check_memory(key)
+            summaries = {k: v["summary"] for k, v in steps.items() if v["ok"]}
+            result = evolution_steps.perform(key, day, options, summaries)
+            problem = audit.incomplete(key, result)
+            row = dict(ok=not problem, summary=result)
+            if problem:
+                row["error"] = problem
+        except Exception as exc:
+            row = dict(ok=False, error=str(exc)[:320] or type(exc).__name__)
+        if key in once and not row["ok"]:
+            row["exhausted"] = True
+        if not row["ok"] and ledger.get(key, {}).get("interruptions"):
+            row["interruptions"] = ledger[key]["interruptions"]
+        row.update(attempt=attempt, elapsed_ms=round((perf_counter()-tick)*1000))
+        steps[key] = ledger[key] = row
+        persist()
+    finished = _now()
+    failures = sum(not x["ok"] for x in steps.values())
+    retry = _retry(steps, finished, attempt, day) if cfg["enabled"] and cfg["full_evolution"] else None
+    info.update(running=False, current=None, finished_at=finished.isoformat(timespec="seconds"),
+                elapsed_ms=round((perf_counter()-started)*1000), ok_count=len(steps)-failures,
+                fail_count=failures, retry_at=retry, blocked_count=sum(bool(x.get("blocked_by")) for x in steps.values()),
+                reused_count=sum(bool(x.get("reused")) for x in steps.values()))
+    summary = {k:v for k,v in info.items() if k not in ("ledger","watch")}
+    if not failures:
+        cfg["last_run_date"] = day
+        cfg["scheduled_progress"] = None
+    else:
+        cfg["scheduled_progress"] = dict(day=day, attempt=attempt, full=True, retry_at=retry, steps=steps)
+    cfg.update(last_run_at=summary["finished_at"], last_trigger=trigger, last_result=summary,
+               run_history=(cfg["run_history"] + [audit.history_entry(day, summary)])[-90:])
+    ops._write_documents({"p16:" + day: info, "scheduler_config": cfg})
+    return {"result": summary, "scheduler": cfg}

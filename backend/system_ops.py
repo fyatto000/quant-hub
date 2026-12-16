@@ -54,6 +54,7 @@ TASK_KEYS: tuple[str, ...] = (
 )
 
 DEFAULT_SCHEDULER_CFG: dict[str, Any] = {
+    "full_evolution": False,
     "enabled": False,
     "interface_only": False,
     "run_time": "15:15",
@@ -92,7 +93,7 @@ def _connect() -> sqlite3.Connection:
 
 def _read_meta_json(key: str, default: dict[str, Any]) -> dict[str, Any]:
     init_db()
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         row = conn.execute("SELECT value FROM app_meta WHERE key = ?", (key,)).fetchone()
     if not row:
         return copy.deepcopy(default)
@@ -106,14 +107,16 @@ def _read_meta_json(key: str, default: dict[str, Any]) -> dict[str, Any]:
 
 
 def _write_meta_json(key: str, data: dict[str, Any]) -> None:
+    _write_documents({key:data})
+
+
+def _write_documents(documents):
+    """Commit the task claim and schedule checkpoint together."""
     init_db()
-    serialized = json.dumps(data, ensure_ascii=False)
-    with _connect() as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)",
-            (key, serialized),
-        )
-        conn.commit()
+    rows = [(k, json.dumps(v, ensure_ascii=False, allow_nan=False)) for k, v in documents.items()]
+    with closing(_connect()) as conn, conn:
+        conn.executemany("INSERT OR REPLACE INTO app_meta (key,value) VALUES (?,?)", rows)
+
 
 
 # ---------------------------------------------------------------------------
@@ -344,7 +347,14 @@ def get_scheduler_config() -> dict[str, Any]:
     for key in ("enabled", "interface_only", "run_time", "weekdays_only", "last_run_date", "last_run_at", "last_trigger", "last_result", "scheduled_progress", "run_history"):
         if key in stored:
             merged[key] = stored[key]
+    from .full_evolution import OPTIONS
     stored_tasks = stored.get("tasks")
+    # Upgrade the existing in-app daily research preset, leave partial schedules alone.
+    preset = isinstance(stored_tasks, dict) and merged["interface_only"] and all(stored_tasks.get(k) for k in
+        ("market_quality", "daily_evolution", "strategy_comparison", "shadow_forward"))
+    merged["full_evolution"] = bool(stored.get("full_evolution", preset))
+    opts = stored.get("evolution_options") or {}
+    merged["evolution_options"] = {k: opts.get(k, v) for k, v in OPTIONS.items()}
     if isinstance(stored_tasks, dict):
         for tk in TASK_KEYS:
             if tk in stored_tasks:
@@ -391,6 +401,19 @@ def _save_schedule(payload):
         if not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", rt):
             raise ValueError("执行时间格式必须为 HH:MM（如 15:15）")
         cfg["run_time"] = rt
+    if payload.get("full_evolution") is not None:
+        cfg["full_evolution"] = bool(payload["full_evolution"])
+    if cfg["full_evolution"]:
+        cfg["interface_only"] = cfg["weekdays_only"] = True
+        if cfg["run_time"] < "15:10":
+            raise ValueError("全系统进化需设在北京时间 15:10 或之后")
+    opts = payload.get("evolution_options") or {}
+    for key in cfg["evolution_options"]:
+        if key in opts:
+            cfg["evolution_options"][key] = opts[key]
+    options = cfg["evolution_options"]
+    if options["paper_execute"] and options["account_id"] not in {x["id"] for x in list_paper_accounts()}:
+        raise ValueError("启用模拟买卖前请选择模拟账户")
     tasks_in = payload.get("tasks")
     if isinstance(tasks_in, dict):
         for tk in TASK_KEYS:
@@ -417,6 +440,7 @@ def _run_paper_mtm_all() -> dict[str, Any]:
 def run_after_close_pipeline(
     task_filter: list[str] | None = None,
     trigger: str = "manual",
+    *, full: bool = False,
 ) -> dict[str, Any]:
     """Execute enabled after-close closed-loop steps sequentially with per-step fault isolation."""
     with _exclusive_pipeline():
@@ -435,7 +459,12 @@ def run_after_close_pipeline(
         if scheduled and (not cfg["enabled"] or (cfg["weekdays_only"] and not is_session(now_cst.date()))
                           or not audit.due(cfg, now_cst)):
             return {"result": cfg["last_result"], "scheduler": cfg}
+        if task_filter is None and (full or cfg["full_evolution"]):
+            from .full_evolution import run
+            return run(cfg, trigger)
         progress = audit.previous(cfg, now_cst) if scheduled else {}
+        if progress.get("full"):
+            progress = {}
         resumed = bool(progress.get("running"))
         attempt = progress["attempt"] if resumed else progress.get("attempt", 0) + 1
         prior = progress.get("steps", {})
@@ -617,10 +646,10 @@ async def scheduler_loop() -> None:
         try:
             await asyncio.sleep(30)
             cfg = await asyncio.to_thread(get_scheduler_config)
-            if not cfg.get("enabled") or (cfg["interface_only"] and not research_session.present()):
+            if not cfg.get("enabled") or ((cfg["interface_only"] or cfg["full_evolution"]) and not research_session.present()):
                 continue
             now_cst = datetime.now(CST)
-            if cfg.get("weekdays_only", True) and not is_session(now_cst.date()):
+            if (cfg["full_evolution"] or cfg.get("weekdays_only", True)) and not is_session(now_cst.date()):
                 continue
             if not audit.due(cfg, now_cst):
                 continue

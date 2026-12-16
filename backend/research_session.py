@@ -37,7 +37,7 @@ def available_mb():
 
 
 def check_memory(step):
-    if step in ("daily_evolution", "strategy_comparison", "shadow_forward"):
+    if step in ("daily_evolution", "strategy_comparison", "shadow_forward", "screen", "kronos", "meta_predict", "preview"):
         free = available_mb()
         if free is not None and free < 1024:
             raise RuntimeError(f"可用物理内存仅 {free} MB，低于 1 GiB，推迟研究")
