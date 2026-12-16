@@ -894,6 +894,7 @@ def _upsert_rule(
     evidence: dict[str, Any],
     confidence: float,
     enforce_in_paper: bool = False,
+    reactivate: bool = False,
 ) -> dict[str, Any]:
     init_evolution_db()
     now_iso = datetime.now(CST).isoformat(timespec="seconds")
@@ -901,14 +902,15 @@ def _upsert_rule(
     with _connect() as conn:
         existing = conn.execute("SELECT id, active, enforce_in_paper FROM evolution_rules WHERE rule_key = ?", (rule_key,)).fetchone()
         if existing:
+            next_active = 1 if reactivate else int(existing["active"])
             conn.execute(
                 """
                 UPDATE evolution_rules
                 SET updated_at = ?, source = ?, category = ?, condition_text = ?, rule_text = ?,
-                    evidence_json = ?, confidence = ?
+                    evidence_json = ?, confidence = ?, active = ?
                 WHERE id = ?
                 """,
-                (now_iso, source, category, condition_text, rule_text, ev_json, float(confidence), int(existing["id"])),
+                (now_iso, source, category, condition_text, rule_text, ev_json, float(confidence), next_active, int(existing["id"])),
             )
             rid = int(existing["id"])
         else:
@@ -974,6 +976,72 @@ def toggle_evolution_rule(rule_id: int, active: bool) -> dict[str, Any]:
     return out
 
 
+def _rule_bigrams(text: str) -> set[str]:
+    clean = re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff]+", "", str(text or "").lower())
+    if len(clean) < 2:
+        return {clean} if clean else set()
+    return {clean[i : i + 2] for i in range(len(clean) - 1)}
+
+
+def _deactivate_rule_key(rule_key: str) -> None:
+    init_evolution_db()
+    now_iso = datetime.now(CST).isoformat(timespec="seconds")
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE evolution_rules SET active = 0, updated_at = ? WHERE rule_key = ? AND active = 1",
+            (now_iso, rule_key),
+        )
+        conn.commit()
+
+
+def consolidate_llm_rules(max_active: int = 6, overlap_threshold: float = 0.28) -> dict[str, Any]:
+    """Archive semantically overlapping or excess older LLM Reflexion rules (keeps history intact)."""
+    init_evolution_db()
+    with _connect() as conn:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT id, rule_key, category, condition_text, rule_text, confidence, updated_at
+                FROM evolution_rules
+                WHERE source = 'llm_reflexion' AND active = 1
+                ORDER BY updated_at DESC, confidence DESC, id DESC
+                """
+            ).fetchall()
+        ]
+
+    kept: list[tuple[dict[str, Any], set[str]]] = []
+    archived_ids: list[int] = []
+
+    for row in rows:
+        bg = _rule_bigrams(f"{row.get('condition_text') or ''}{row.get('rule_text') or ''}")
+        is_dup = False
+        for prev, prev_bg in kept:
+            if row.get("category") != prev.get("category"):
+                continue
+            union_n = len(bg | prev_bg)
+            inter_n = len(bg & prev_bg)
+            jacc = (inter_n / union_n) if union_n else 0.0
+            if jacc >= overlap_threshold:
+                is_dup = True
+                break
+        if is_dup or len(kept) >= max_active:
+            archived_ids.append(int(row["id"]))
+        else:
+            kept.append((row, bg))
+
+    if archived_ids:
+        now_iso = datetime.now(CST).isoformat(timespec="seconds")
+        with _connect() as conn:
+            conn.executemany(
+                "UPDATE evolution_rules SET active = 0, updated_at = ? WHERE id = ?",
+                [(now_iso, rid) for rid in archived_ids],
+            )
+            conn.commit()
+
+    return {"kept_count": len(kept), "archived_count": len(archived_ids), "archived_ids": archived_ids}
+
+
 def refresh_statistical_rules(cal: dict | None = None) -> list[dict[str, Any]]:
     """Deterministically distill verifiable IF-THEN rules from real DB stats (0 LLM cost, <50ms)."""
     cal = cal or fit_kronos_calibrator()
@@ -982,6 +1050,7 @@ def refresh_statistical_rules(cal: dict | None = None) -> list[dict[str, Any]]:
     created: list[dict[str, Any]] = []
 
     # Rule 1: Kronos systematic bias rule (overall or strongest horizon bias)
+    kronos_rule_written = False
     if cal.get("active") and cal.get("mean_bias_pct") is not None:
         bias = float(cal["mean_bias_pct"])
         h_stats = cal.get("horizon_stats") or {}
@@ -1006,11 +1075,16 @@ def refresh_statistical_rules(cal: dict | None = None) -> list[dict[str, Any]]:
                     rule_text=f"Kronos 在该周期呈现{side_txt}（{ref_b:+.2f}%），仅在有独立验证且已启用校准的周期参考校准值，{act_txt}。",
                     evidence={"samples": cal["samples"], "mean_bias_pct": bias, "horizon_bias": {worst_h: worst_h_bias} if worst_h else {}, "oos_mae_after": cal.get("oos_mae_after")},
                     confidence=min(0.92, 0.65 + cal["samples"] / 500.0),
+                    reactivate=True,
                 )
             )
+            kronos_rule_written = True
+    if not kronos_rule_written:
+        _deactivate_rule_key("auto_kronos_systematic_bias")
 
     # Rule 2: Meta-Alpha dominant vs weakest dimension
     weights = gate.get("weights") or {}
+    meta_rule_written = False
     if gate.get("active") and weights:
         dim_cn = {
             "price_kronos": "量价/Kronos",
@@ -1032,8 +1106,12 @@ def refresh_statistical_rules(cal: dict | None = None) -> list[dict[str, Any]]:
                     rule_text=f"当前市场主导因子为「{dim_cn.get(top_k, top_k)}」({top_v*100:.1f}%)，最弱维度为「{dim_cn.get(low_k, low_k)}」({low_v*100:.1f}%)，传闻信用度 {gate.get('rumor_reliability')}；多信号冲突时优先服从高权维度。",
                     evidence={"weights": weights, "hit_rate": gate["cumulative_hit_rate"], "version": gate["weight_version"]},
                     confidence=min(0.90, 0.60 + gate["cumulative_hit_rate"] / 200.0),
+                    reactivate=True,
                 )
             )
+            meta_rule_written = True
+    if not meta_rule_written:
+        _deactivate_rule_key("auto_meta_weight_hierarchy")
 
     # Rule 3: Paper-trading real-money loss attribution rule
     worst = attr.get("worst_losses") or []
@@ -1051,6 +1129,7 @@ def refresh_statistical_rules(cal: dict | None = None) -> list[dict[str, Any]]:
             )
         )
 
+    consolidate_llm_rules(max_active=6)
     return created
 
 
@@ -1075,9 +1154,17 @@ async def run_llm_reflexion(llm_model: str = "deepseek-flash") -> dict[str, Any]
         for w in (attr.get("worst_losses") or [])[:5]
     ]
 
+    existing_llm = [r for r in list_evolution_rules(active_only=True) if r.get("source") == "llm_reflexion"][:6]
+    e_lines = [
+        f"- key={str(r.get('rule_key') or '').removeprefix('llm_')} [{r.get('category')}] {r.get('condition_text')} => {r.get('rule_text')}"
+        for r in existing_llm
+    ]
+
     prompt = (
         "你是A股量化风控与投研反思官（Reflexion）。请根据以下真实预测错题、模拟盘亏损归因、Kronos校准统计与Meta-Alpha权重，"
-        "提炼 3 条高度可执行、不空洞、不重复的 IF-THEN 研判建议。\n\n"
+        "提炼 3 条高度可执行、不空洞、不重复的 IF-THEN 研判建议。\n"
+        "重要去重规则：如果新结论与下方【已有生效AI铁律】属于同一主题（例如板块集中度、同日看空过滤等），必须复用对应的原 key 做更新覆盖，禁止换个新 key 制造重复条文。\n\n"
+        f"【已有生效AI铁律】\n" + ("\n".join(e_lines) if e_lines else "- 暂无") + "\n\n"
         f"【Kronos 外挂校准】样本={cal.get('samples')}，历史平均偏差={cal.get('mean_bias_pct')}%，OOS MAE {cal.get('oos_mae_before')}%->{cal.get('oos_mae_after')}%\n"
         f"【Meta-Alpha 5维】累计胜率={gate.get('cumulative_hit_rate')}%，权重={json.dumps(gate.get('weights') or {}, ensure_ascii=False)}\n"
         f"【模拟盘真实亏损归因】\n" + ("\n".join(p_lines) if p_lines else "- 暂无") + "\n\n"
@@ -1126,9 +1213,11 @@ async def run_llm_reflexion(llm_model: str = "deepseek-flash") -> dict[str, Any]
                 rule_text=rtxt,
                 evidence={"mistakes_analyzed": len(mistakes), "paper_losses_analyzed": len(p_lines)},
                 confidence=conf,
+                reactivate=True,
             )
         )
-    return {"ok": True, "distilled_count": len(saved), "rules": list_evolution_rules()}
+    cons = consolidate_llm_rules(max_active=6)
+    return {"ok": True, "distilled_count": len(saved), "archived_duplicates": cons["archived_count"], "rules": _current_rules(cal, gate)}
 
 
 # ============================================================================

@@ -425,7 +425,7 @@ def point_in_time_fundamentals(
     df = pd.concat(data, ignore_index=True)
     df = df[df["symbol"].isin(symbols) & ~df["is_etf"] & ~df["is_index"]].sort_values("updated_ts")
     # Pandas can store dates in microseconds or nanoseconds. Use explicit seconds.
-    cutoffs = [dt.timestamp() for dt in dates.tz_localize("UTC+08:00") + pd.Timedelta(hours=15)]
+    cutoffs = [int(dt.timestamp()) + 15 * 3600 for dt in dates.tz_localize("UTC+08:00")]
     today = pd.Timestamp.now(tz="UTC+08:00")
     if dates[-1].date() == today.date():
         cutoffs[-1] = today.timestamp()

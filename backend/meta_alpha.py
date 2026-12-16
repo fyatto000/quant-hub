@@ -1043,7 +1043,7 @@ def get_meta_overview() -> dict[str, Any]:
     week_metrics = None
     if daily_accuracy_series:
         latest_dt_str = daily_accuracy_series[-1]["date"]
-        week_cutoff = (pd.Timestamp(latest_dt_str) - pd.Timedelta(days=6)).strftime("%Y-%m-%d")
+        week_cutoff = (datetime.strptime(latest_dt_str, "%Y-%m-%d").date() - timedelta(days=6)).isoformat()
         week_rows = [r for r in all_settled_rows if str(r.get("target_date") or "")[:10] >= week_cutoff]
         week_metrics = _agg_meta_period(week_rows)
         if week_metrics:
