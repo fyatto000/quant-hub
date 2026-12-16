@@ -31,7 +31,7 @@ FOLDS = 5
 _LOCK = threading.Lock()
 
 
-def _scores(panel, horizon, start):
+def _prepare_factors(panel):
     active = get_active_factors()
     if not active:
         raise ValueError("没有活跃因子")
@@ -62,6 +62,11 @@ def _scores(panel, horizon, start):
 
     seeds = prepare(SEED_FACTORS)
     current = prepare(active)
+    return active, seeds, current, ics, coverage
+
+
+def _scores(panel, horizon, start):
+    active, seeds, current, ics, coverage = _prepare_factors(panel)
     scores = {}
     weights = {}
     for model, subset in (("seed", seeds), ("icir", current)):

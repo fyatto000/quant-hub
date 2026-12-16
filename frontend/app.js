@@ -3029,6 +3029,53 @@ function renderLab(data) {
     <div class="muted">最新行业分组可覆盖 ${Number(c.eligible)}/${Number(data.size)} 只 · ${Number(c.groups)} 组 · 有行业快照 ${Number(c.industry_days)} 日。${data.same_factors ? "当前活跃因子与种子因子相同，暂不能衡量因子进化的增益。" : ""}</div>`;
 }
 
+function renderEnsemble(data) {
+  const n = v => v == null ? "—" : Number(v).toFixed(3);
+  const change = (v,unit="%") => v == null ? "—" :
+    `<span class="${v>0?"lab-gain":v<0?"lab-loss":""}">${labNumber(v)}${unit}</span>`;
+  const last = data.refits.at(-1);
+  const blend = data.rows.find(r=>r.id==="ensemble");
+  const title = data.gaps.length ? "有缺失期次 · 仅展示可配对样本" :
+    blend?.holdout < 0 ? "融合留出期亏损 · 仅供研究" :
+    blend?.passed ? "融合通过回测评级 · 仅供观察" : "融合尚未通过验证";
+  const rows = data.rows.map(r=>`<tr class="${r.id==="ensemble" ? "ensemble-row" : ""}">
+    <td>${escapeHtml(r.label)}</td><td>${change(r.oos)}</td><td class="lab-final">${change(r.holdout)}</td>
+    <td>${change(r.drawdown)}</td><td>${Number(r.positive)} / ${Number(data.counts.holdout)}</td>
+    <td>${n(r.ic)}</td><td>${n(r.holdout_ic)}</td><td>${n(r.p)}</td><td>${n(r.dsr)}</td>
+    <td>${escapeHtml(r.grade)}</td></tr>`).join("");
+  const weights = Object.entries(data.weight_pct).map(([id,v])=>
+    `<div class="risk-sector"><span>${escapeHtml(labNames[id] || id)}</span><span class="risk-meter"><i style="width:${Math.max(0,Math.min(100,Number(v)))}%"></i></span><b>${Number(v)}%</b></div>`).join("");
+  const regimes = data.by_state.map(r=>
+    `<div class="ensemble-state"><span>${escapeHtml(r.label)}</span><span>${Number(r.wins)} / ${Number(r.n)} 胜</span><b>${change(r.gap," 点")}</b></div>`).join("");
+  const filters = data.refits.slice().reverse().map(f=>`<tr><td>${escapeHtml(f.date)}</td>
+    <td>${escapeHtml(f.first_train)} 至 ${escapeHtml(f.last_train)}</td><td>${Number(f.train_rows)}</td>
+    <td>${f.kept.length} / ${Number(data.unique_count)}</td>
+    <td>${f.dropped.map(d=>escapeHtml(d.name+" · "+d.reason+(d.with ? " / "+d.with+" ("+n(d.corr)+")" : ""))).join("<br>") || "全部保留"}</td></tr>`).join("");
+  const reasons = data.rows.filter(r=>r.reasons?.length).map(r=>
+    `<p><b>${escapeHtml(r.label)}</b> · ${r.reasons.map(escapeHtml).join(" · ")}</p>`).join("");
+  $("lab-results").innerHTML = `<section class="ensemble-report">
+    <div class="lab-summary"><strong>${title}</strong><span>${escapeHtml(data.from)} 至 ${escapeHtml(data.asof)} · ${Number(data.dates)} 个交易日 · ${Number(data.size)} 只 · 持有 ${Number(data.horizon)} 日</span></div>
+    <div class="budget-stats"><div>最新市场状态<b>${escapeHtml(data.state)}</b></div>
+      <div>样本外相对等权<b>${change(data.delta.oos," 个百分点")}</b></div>
+      <div>留出期相对等权<b>${change(data.delta.holdout," 个百分点")}</b></div>
+      <div>最近一次训练保留因子<b>${last.kept.length} / ${Number(data.factor_count)}</b></div></div>
+    <div class="lab-grid"><table><thead><tr><th>研究组合</th><th>样本外净收益<small>${Number(data.counts.oos)} 期</small></th>
+      <th class="lab-final">留出净收益<small>${Number(data.counts.holdout)} 期</small></th><th>留出回撤</th><th>留出盈利期数</th><th>样本外 IC</th><th>留出 IC</th><th>排列 p</th><th>DSR</th><th>评级</th></tr></thead><tbody>${rows}</tbody></table></div>
+    ${!data.coverage.industry_days ? '<div class="budget-warnings">本次没有信号当日可用的历史行业快照，未执行行业中性化。</div>' : ""}
+    <div class="muted">各期选前五只，按同一组非重叠日期扣费复利，回撤按期末净值计算。评级另用 P6 连续调仓验证，DSR 按 ${Number(data.trials)} 次试验校正，评级不代表绝对收益为正。</div>
+    ${data.gaps.length ? `<details class="budget-warnings"><summary>共同排除 ${data.gaps.length} 期 · 结果可能有偏差</summary>
+      ${data.gaps.map(g=>escapeHtml(g.day+" · "+g.reason)).join("<br>")}</details>` : ""}
+    <div class="ensemble-panels"><section><strong>最新融合权重</strong>${weights}
+      <div class="muted">近 120 个成熟截面中同状态 ${Number(data.similar)} 个。少于 20 个时仅用整体表现。</div></section>
+      <section><strong>各状态相对等权的平均差 · 全部配对期</strong>${regimes}</section></div>
+    <details><summary>滚动训练与去重 · ${data.refits.length} 次</summary>
+      <p>最近保留 ${last.kept.map(escapeHtml).join("、")}。训练最多 ${Number(data.window)} 日，每 ${Number(data.refit_step)} 日更新。相同代码合并，近 60 个截面平均绝对秩相关 ≥ 0.80 时保留历史表现较强者。</p>
+      <div class="lab-grid"><table><thead><tr><th>重训日</th><th>已到期信号范围</th><th>训练样本</th><th>保留 / 去重后</th><th>排除原因</th></tr></thead><tbody>${filters}</tbody></table></div></details>
+    <details><summary>验证明细和数据限制</summary>${reasons}
+      <p>前复权行情 · 腾讯 ${Number(data.sources.tencent || 0)} 只 · 新浪 ${Number(data.sources.sina || 0)} 只 · 有历史行业快照 ${Number(data.coverage.industry_days)} 天。使用当前股票池及活跃因子，可能存在选择偏差。历史结果不能代表未来收益。</p></details>
+  </section>`;
+}
+
 async function updateLab(mode="history") {
   if (labBusy) return;
   const run = mode !== "history";
@@ -3036,22 +3083,26 @@ async function updateLab(mode="history") {
   const horizon = Number($("lab-horizon").value);
   const request = ++labRequest;
   const status = $("lab-status");
-  const controls = ["lab-review","lab-track","lab-pool","lab-horizon"];
+  const extended = mode === "ensemble";
+  const controls = ["lab-review","lab-track","lab-ensemble","lab-pool","lab-horizon"];
   if (run) {
     labBusy = true;
     controls.forEach(id => $(id).disabled = true);
-    status.textContent = "正在验证四组模型，期间不会下单或切换模型…";
+    status.textContent = extended ? "正在核验长样本并逐窗训练六组模型，首次同步需稍候…" : "正在验证四组模型，期间不会下单或切换模型…";
     $("lab-results").innerHTML = "";
   }
   try {
     const res = run
-      ? await fetch("/api/quant/comparison", {method:"POST",headers:{"Content-Type":"application/json"},
-          body:JSON.stringify({pool,horizon,track:mode==="track"})})
+      ? await fetch(extended ? "/api/quant/ensemble" : "/api/quant/comparison", {method:"POST",headers:{"Content-Type":"application/json"},
+          body:JSON.stringify(extended ? {pool,horizon} : {pool,horizon,track:mode==="track"})})
       : await fetch(`/api/quant/comparison/history?pool=${encodeURIComponent(pool)}&horizon=${horizon}`);
     const data = await res.json();
     if (request !== labRequest) return;
     if (!res.ok) throw new Error(data.detail || "对照请求失败");
-    if (run) {
+    if (extended) {
+      renderEnsemble(data);
+      status.textContent = "长样本历史实验 · 独立于前瞻对照，不切换模型，不发出委托";
+    } else if (run) {
       renderLab(data);
       status.textContent = data.history.action || "本次仅回放历史数据";
     } else renderLabHistory(data);
@@ -6080,6 +6131,7 @@ function initEvents() {
   $("btn-quant-sync").addEventListener("click", syncQuantPool);
   $("btn-quant-screen").addEventListener("click", runQuantScreen);
   $("lab-review").addEventListener("click", () => updateLab("review"));
+  $("lab-ensemble").addEventListener("click", () => updateLab("ensemble"));
   $("lab-track").addEventListener("click", () => updateLab("track"));
   for (const id of ["lab-pool", "lab-horizon"]) {
     $(id).addEventListener("change", () => {

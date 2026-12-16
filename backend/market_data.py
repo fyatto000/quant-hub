@@ -760,7 +760,7 @@ def _fetch_tdx_ohlcv(parsed: ParsedSymbol, lookback_days: int) -> pd.DataFrame:
     return _clean_ohlcv_df(raw)
 
 
-def _fetch_tencent_ohlcv(parsed: ParsedSymbol, lookback_days: int) -> pd.DataFrame:
+def _fetch_tencent_ohlcv(parsed: ParsedSymbol, lookback_days: int, *, require_qfq: bool = False) -> pd.DataFrame:
     if parsed.venue not in ("XSHG", "XSHE"):
         return pd.DataFrame()
     prefix = "sh" if parsed.venue == "XSHG" else "sz"
@@ -777,7 +777,7 @@ def _fetch_tencent_ohlcv(parsed: ParsedSymbol, lookback_days: int) -> pd.DataFra
         resp.raise_for_status()
         payload = resp.json()
         node = (payload.get("data") or {}).get(tx_sym) or {}
-        rows = node.get("qfqday") or node.get("day") or []
+        rows = node.get("qfqday") or ([] if require_qfq else node.get("day") or [])
     except Exception as exc:
         _trip_cooldown("tencent", 180.0)
         raise RuntimeError(f"腾讯财经接口不可用: {exc}") from exc
@@ -803,7 +803,12 @@ def _fetch_tencent_ohlcv(parsed: ParsedSymbol, lookback_days: int) -> pd.DataFra
         )
     if not records:
         return pd.DataFrame()
-    out = _clean_ohlcv_df(pd.DataFrame(records))
+    raw = pd.DataFrame(records)
+    if require_qfq:
+        prices = raw[["open", "close", "low", "high"]].apply(pd.to_numeric, errors="coerce")
+        if not ((prices > 0) & (prices < float("inf"))).all().all():
+            raise ValueError("前复权行情缺少有效价格")
+    out = _clean_ohlcv_df(raw)
     if parsed.is_index and not out.empty:
         # Tencent index daily kline volume is in hands/shares and has no market RMB turnover; avoid close*vol trillions.
         out["amount"] = 0.0

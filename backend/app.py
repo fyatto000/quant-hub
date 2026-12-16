@@ -737,6 +737,20 @@ def quant_toggle_factor(factor_id: int):
         raise HTTPException(status_code=404 if "not found" in str(exc) else 409, detail=str(exc)) from exc
 
 
+class EnsembleRequest(BaseModel):
+    pool: Literal["ashare_core", "ashare_peer"] = "ashare_peer"
+    horizon: Literal[5, 10] = 5
+
+
+@app.post("/api/quant/ensemble")
+def research_ensemble(req: EnsembleRequest):
+    from .ensemble_lab import run_experiment
+    try:
+        return run_experiment(req.pool, req.horizon)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 class ComparisonRequest(BaseModel):
     pool: Literal["ashare_core", "ashare_peer"] = "ashare_peer"
     horizon: Literal[5, 10] = 5

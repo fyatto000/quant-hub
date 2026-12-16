@@ -1076,11 +1076,26 @@ def _build_prism_moe_scores(
     return score_df, weights, regime_ser, moe_diag
 
 
+def _new_lgbm(n_jobs=None):
+    return LGBMRegressor(
+        n_estimators=80,
+        max_depth=4,
+        learning_rate=0.05,
+        num_leaves=15,
+        min_child_samples=15,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        random_state=42,
+        verbosity=-1, n_jobs=n_jobs,
+    )
+
+
 def _build_lgbm_walk_forward_scores(
     norm_mats: dict[str, pd.DataFrame],
     panel: dict[str, Any],
     split_idx: int,
     rebalance_days: int,
+    *, n_jobs=None,
 ) -> tuple[pd.DataFrame, dict[str, float]]:
     dates = panel["dates"]
     symbols = panel["symbols"]
@@ -1105,17 +1120,7 @@ def _build_lgbm_walk_forward_scores(
             return pd.DataFrame(index=pred_slice, columns=symbols, dtype="float64"), None
         X_tr = train_df[feat_names].fillna(0.0).to_numpy(dtype="float32")
         y_tr = train_df["target"].to_numpy(dtype="float32")
-        model = LGBMRegressor(
-            n_estimators=80,
-            max_depth=4,
-            learning_rate=0.05,
-            num_leaves=15,
-            min_child_samples=15,
-            subsample=0.8,
-            colsample_bytree=0.8,
-            random_state=42,
-            verbosity=-1,
-        )
+        model = _new_lgbm(n_jobs)
         model.fit(X_tr, y_tr)
 
         sub = feat_df[dt_vals.isin(pred_slice)]

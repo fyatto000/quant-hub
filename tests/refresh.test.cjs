@@ -273,3 +273,29 @@ test("P6 shows all failures and the scope of a forward suspension", () => {
     evaluation:{factors:{n:0},weighting:{n:0}}})`);
   assert.match(monitor,/同版暂停买入/);
 });
+
+test("long-window experiment stays independent from frozen strategies and flags incomplete samples", async () => {
+  const {context,run} = loadPage();
+  let request;
+  context.fetch = async (url,opts) => {
+    request = [url,JSON.parse(opts.body)];
+    return {ok:true,json:async()=>({
+      pool:"ashare_peer",horizon:10,size:60,dates:800,asof:"2026-12-15",from:"2023-08-25",state:"震荡",
+      counts:{oos:17,holdout:14},delta:{oos:0,holdout:3.123},similar:44,weight_pct:{icir:34,lgbm:33,prism_moe:33},
+      rows:[{id:"ensemble",label:"状态融合",oos:51.9,holdout:-10.755,grade:"B",positive:5,drawdown:-12,
+          passed:true,reasons:["<bad>"]}],trials:13,coverage:{industry_days:0},window:252,refit_step:20,
+      sources:{tencent:59,sina:1},factor_count:2,unique_count:2,by_state:[],
+      refits:[{date:"today", first_train:"start",last_train:"end",train_rows:250,
+        kept:["<x>"],dropped:[{name:"other",reason:"<why>"}]}],gaps:[{day:"day",reason:"<gap>"}]
+    })};
+  };
+  await run('$("lab-history").innerHTML="已冻结"; $("lab-pool").value="ashare_peer"; $("lab-horizon").value="10"; updateLab("ensemble")');
+  assert.deepEqual(request,["/api/quant/ensemble",{pool:"ashare_peer",horizon:10}]);
+  assert.equal(run('$("lab-history").innerHTML'),"已冻结");
+  assert.equal(run('$("lab-track").disabled'),false);
+  const html=run('$("lab-results").innerHTML');
+  assert.match(html,/共同排除 1 期/);
+  assert.match(html,/状态融合/);
+  assert.match(html,/3.12 个百分点/);
+  assert.doesNotMatch(html,/<bad>|<x>|<why>|<gap>|NaN/);
+});
