@@ -852,6 +852,7 @@ class PaperMtmRequest(BaseModel):
 class PaperRiskUpdateRequest(BaseModel):
     max_industry_pct: float | None = Field(None, ge=5.0, le=100.0)
     drawdown_pause_pct: float | None = Field(None, ge=2.0, le=50.0)
+    max_roundtrip_bps: float | None = Field(None, ge=10.0, le=200.0)
     target_vol_pct: float | None = Field(None, ge=5.0, le=60.0)
     max_single_pct: float = Field(30.0, ge=5.0, le=100.0)
     max_total_pct: float = Field(85.0, ge=10.0, le=100.0)

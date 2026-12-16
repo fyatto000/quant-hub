@@ -32,6 +32,58 @@ class StrategyTests(unittest.TestCase):
         now = datetime.combine(self.dates[i].date(), datetime.min.time(), CST).replace(hour=16)
         return lab._track("ashare_peer", 5, panel, self.snapshot, now)
 
+    def test_frozen_control_separates_weight_change_and_preserves_legacy(self):
+        self.track(0)
+        self.snapshot["versions"]["protocol"] = "paired-v2"
+        self.snapshot["control"] = self.snapshot["baskets"]["seed"]
+        first = self.track(6)
+        self.assertEqual(first["settled"], 1)
+        self.assertEqual(first["health"]["icir"]["n"], 0)
+        self.panel["open"].at[self.dates[12], "f"] = 110.
+        self.snapshot["control"] = self.snapshot["baskets"]["icir"]
+        nxt = self.track(12)
+        self.assertEqual(nxt["evaluation"]["factors"]["mean_pp"], 0)
+        self.assertAlmostEqual(nxt["evaluation"]["weighting"]["mean_pp"], 1.994, places=3)
+        self.assertEqual(nxt["health"]["icir"]["n"], 1)
+        self.assertEqual(nxt["health"]["icir"]["status"], "insufficient")
+
+    def test_version_scoped_evaluation_and_health_recovery(self):
+        def row(active, gap):
+            return {"snapshot":json.dumps({"versions":{"seed":["a"],"active":[active],"protocol":"paired-v2"}}),
+                    "outcome": None if gap is None else json.dumps(dict(seed=0., control=.002, icir=gap,
+                                                                        prism_moe=.01, lgbm=0.))}
+        rows = [row("a", -.02)] * 7
+        report = lab._diagnostics(rows)
+        self.assertFalse(report["evaluation"]["factors"]["n"])
+        self.assertEqual(report["health"]["icir"]["status"], "alert")
+        self.assertEqual(report["health"]["lgbm"]["status"], "normal")
+        self.assertEqual(lab._diagnostics(rows[:-1])["health"]["icir"]["status"], "watch")
+        self.assertEqual(lab._diagnostics(rows+[row("a", .10)])["health"]["icir"]["status"], "normal")
+        self.assertEqual(lab._diagnostics(rows+[row("b", None)])["health"]["icir"]["n"], 0)
+        result = lab._diagnostics(rows+[row("b", .01)])["evaluation"]
+        self.assertEqual(result["factors"]["mean_pp"], .2)
+        self.assertEqual(result["weighting"]["mean_pp"], .8)
+
+    def test_rounding_keeps_displayed_weight_total_and_raw_inputs(self):
+        weights = np.full(9, 1 / 9)
+        shown = bt._display_weight_pct(weights)
+        self.assertAlmostEqual(sum(shown), 100.)
+        self.assertEqual(shown[0], 11.2)
+        self.assertEqual(weights[0], 1 / 9)
+
+    def test_adaptive_icir_caps_concentration_and_reacts_to_drift(self):
+        noisy = np.tile([-.1, .2], 60)
+        ic = np.column_stack([np.full(120, .1), noisy, noisy, -np.ones(120)])
+        adaptive = bt._compute_causal_icir_weights_arr(ic)
+        np.testing.assert_allclose(adaptive, [.35, .325, .325, 0.])
+        self.assertGreater(bt._compute_causal_icir_weights_arr(ic, adaptive=False)[0], .99)
+        drift = np.column_stack([np.repeat([.2, -.1], [80,40]), noisy])
+        self.assertLess(bt._compute_causal_icir_weights_arr(drift)[0],
+                        bt._compute_causal_icir_weights_arr(drift, adaptive=False)[0])
+        np.testing.assert_allclose(bt._compute_causal_icir_weights_arr(ic * np.nan), np.full(4,.25))
+        np.testing.assert_allclose(bt._compute_causal_icir_weights_arr(ic, False),
+                                   bt._compute_causal_icir_weights_arr(ic, False, adaptive=False))
+
     def test_pool_is_fixed_and_unique(self):
         codes = [qu.parse_symbol(s).canonical_key for s in qu.get_pool_symbols("ashare_peer")]
         self.assertEqual(len(set(codes)), 60)

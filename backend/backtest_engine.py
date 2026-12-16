@@ -799,9 +799,36 @@ def _read_cached_sentiment_cycle(latest_bar_date: pd.Timestamp) -> tuple[str | N
     return None, None
 
 
+def _display_weight_pct(weights):
+    """Largest-remainder rounding for display only. Never used for ranking."""
+    values = np.asarray(weights, dtype=float)
+    if not len(values) or values.sum() <= 0:
+        return [0.] * len(values)
+    exact = values * (1000. / values.sum())
+    units = np.floor(exact).astype(int)
+    missing = 1000 - int(units.sum())
+    units[np.argsort(units - exact, kind="stable")[:missing]] += 1
+    return (units / 10.).tolist()
+
+
+def _cap_positive(weights: np.ndarray) -> np.ndarray:
+    """Redistribute excess proportionally, without reviving zero-weight factors."""
+    free = weights > 0
+    count = int(free.sum())
+    if count < 3:
+        return weights
+    result = weights.copy()
+    while (excess := (result > .35) & free).any():
+        result[excess] = .35
+        free[excess] = False
+        result[free] = weights[free] * ((1 - result[~free].sum()) / weights[free].sum())
+    return result
+
+
 def _compute_causal_icir_weights_arr(
     ic_window: np.ndarray,
     use_factor_momentum: bool = True,
+    *, adaptive: bool = True,
 ) -> np.ndarray:
     """Compute non-negative factor weights from strictly past IC rows, blending long-term ICIR & 40d Factor Momentum."""
     n_factors = ic_window.shape[1]
@@ -820,13 +847,20 @@ def _compute_causal_icir_weights_arr(
             recent = vals[-40:]
             rsd = float(np.std(recent, ddof=1))
             mom_icir = max(0.0, float(np.mean(recent)) / (rsd + 1e-8))
-            raw[j] = 0.65 * base_icir + 0.35 * mom_icir
+            if adaptive and len(vals) > 40:
+                # Increase the recent share as its mean diverges from the historical IC.
+                drift = abs(float(np.mean(recent) - np.mean(vals))) / (sd + 1e-8)
+                alpha = .35 + .35 * min(1., drift)
+                raw[j] = (1 - alpha) * base_icir + alpha * mom_icir
+            else:
+                raw[j] = 0.65 * base_icir + 0.35 * mom_icir
         else:
             raw[j] = base_icir
 
     total = float(np.sum(raw))
     if total > 1e-8:
-        return raw / total
+        weights = raw / total
+        return _cap_positive(weights) if adaptive and use_factor_momentum else weights
     return np.full(n_factors, 1.0 / max(1, n_factors), dtype="float64")
 
 
@@ -857,6 +891,7 @@ def _build_icir_scores(
     rebalance_days: int,
     *,
     use_factor_momentum: bool = True,
+    adaptive: bool = True,
 ) -> tuple[pd.DataFrame, dict[str, float]]:
     dates = panel["dates"]
     symbols = panel["symbols"]
@@ -869,7 +904,7 @@ def _build_icir_scores(
     out = np.full((len(dates), len(symbols)), np.nan, dtype="float64")
     # At the first OOS close, labels through t-h-1 have matured at the open.
     is_w = _compute_causal_icir_weights_arr(ic_arr[:max(0, split_idx - rebalance_days)],
-                                           use_factor_momentum=use_factor_momentum)
+                                           use_factor_momentum=use_factor_momentum, adaptive=adaptive)
     for t in range(split_idx):
         out[t] = _combine_norm_mats_row(norm_arrs, t, is_w)
 
@@ -880,8 +915,8 @@ def _build_icir_scores(
     else:
         last_w = is_w
         for t in range(split_idx, len(dates)):
-            cutoff = max(1, t - rebalance_days)
-            last_w = _compute_causal_icir_weights_arr(ic_arr[:cutoff], use_factor_momentum=True)
+            cutoff = max(0, t - rebalance_days)
+            last_w = _compute_causal_icir_weights_arr(ic_arr[:cutoff], use_factor_momentum=True, adaptive=adaptive)
             out[t] = _combine_norm_mats_row(norm_arrs, t, last_w)
         weights = {fn: float(w) for fn, w in zip(feat_names, last_w)}
 
@@ -925,13 +960,15 @@ def _build_prism_moe_scores(
                 alpha = min(0.75, n_r / 40.0)
                 w_blend = alpha * w_reg + (1.0 - alpha) * w_global
                 s = float(np.sum(w_blend))
-                experts[r] = (w_blend / s) if s > 1e-8 else w_global
+                blended = (w_blend / s) if s > 1e-8 else w_global
+                experts[r] = _cap_positive(blended) if use_factor_momentum else blended
             else:
                 experts[r] = w_global
         return w_global, experts, counts
 
     out = np.full((len(dates), len(symbols)), np.nan, dtype="float64")
-    is_global, is_experts, _ = _fit_expert_table(ic_arr[:split_idx], reg_arr[:split_idx])
+    mature = max(0, split_idx - rebalance_days)
+    is_global, is_experts, _ = _fit_expert_table(ic_arr[:mature], reg_arr[:mature])
     for t in range(split_idx):
         r_t = str(reg_arr[t])
         w_t = is_experts.get(r_t, is_global)
@@ -956,7 +993,7 @@ def _build_prism_moe_scores(
     latest_experts = is_experts
     latest_counts: dict[str, int] = {r: 0 for r in regimes}
     for t in range(split_idx, len(dates)):
-        cutoff = max(1, t - rebalance_days)
+        cutoff = max(0, t - rebalance_days)
         w_global, experts, counts = _fit_expert_table(ic_arr[:cutoff], reg_arr[:cutoff])
         r_t = effective_live_regime if t == len(dates) - 1 else str(reg_arr[t])
         w_t = experts.get(r_t, w_global)
@@ -1193,8 +1230,21 @@ def run_multi_factor_screener(
             rebalance_days=rebalance_days,
         )
 
-    for fs in factor_summaries:
-        fs["weight_pct"] = round(weights.get(fs["name"], 0.0) * 100.0, 1)
+    weight_method = ("lgbm-importance" if model_type == "lgbm" else
+                     "adaptive-icir-v2" if use_factor_momentum else "icir-no-momentum")
+    cutoff = max(0, len(panel["dates"]) - 1 - rebalance_days)
+    mature_ic = np.column_stack([ic_by_factor[k].reindex(panel["dates"]).values[:cutoff] for k in norm_mats])
+    legacy_pct = _display_weight_pct(_compute_causal_icir_weights_arr(mature_ic, adaptive=False))
+    display_pct = _display_weight_pct([weights.get(fs["name"], 0.) for fs in factor_summaries])
+    for j, fs in enumerate(factor_summaries):
+        col = mature_ic[:, j]
+        recent = col[np.isfinite(col)][-40:]
+        fs["recent_ic"] = round(float(recent.mean()), 4) if len(recent) else None
+        fs["recent_n"] = len(recent)
+        if model_type == "icir" and use_factor_momentum:
+            fs["legacy_weight_pct"] = legacy_pct[j]
+        fs["weight_pct"] = display_pct[j]
+        fs["weight_raw"] = float(weights.get(fs["name"], 0.))
 
     policy = PortfolioPolicy(
         rebalance_mode=rebalance_mode if rebalance_mode in ("adaptive", "active_rotation") else "balanced"
@@ -1277,6 +1327,7 @@ def run_multi_factor_screener(
             "use_factor_momentum": bool(use_factor_momentum),
             "rebalance_mode": policy.rebalance_mode,
             "regime_moe": regime_moe,
+            "weight_method": weight_method,
             "active_factors": factor_summaries,
             "top_picks": top_picks,
             "all_ranks": all_ranks,

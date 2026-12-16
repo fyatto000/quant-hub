@@ -2929,16 +2929,39 @@ function labNumber(value) {
   return (value > 0 ? "+" : "") + Number(value).toFixed(2);
 }
 
+function labDiagnostics(h) {
+  if (!h.health) return "";
+  const labels = {insufficient:"样本不足", normal:"未触发预警", watch:"观察", alert:"持续落后"};
+  const spread = v => v.n
+    ? `均差 ${labNumber(v.mean_pp)} 点 · 胜 ${Number(v.wins)}/${Number(v.n)} · 最低 ${labNumber(v.worst_pp)} 点`
+    : "等待结算";
+  const monitors = Object.entries(h.health).map(([key,v]) =>
+    `<div>${escapeHtml(labNames[key] || key)}<b class="monitor-${v.status === "alert" ? "alert" : v.status === "watch" ? "watch" : "idle"}">${escapeHtml(labels[v.status] || "未知")}</b>${spread(v)}</div>`).join("");
+  const effects = [["factors","更换因子 · 固定旧权重算法"],["weighting","动态调权 · 固定活跃因子"]].map(([key,label]) => {
+    const v = h.evaluation[key];
+    return `<div>${label}<b>${Number(v.n)} 期${v.sufficient ? "" : " · 样本不足"}</b>${spread(v)}</div>`;
+  }).join("");
+  return `<section class="lab-monitor">
+    <strong>策略失效预警</strong> · 最近同版本相对种子组的净收益差（百分点）
+    <div class="budget-stats">${monitors}</div>
+    <strong>进化效果</strong> · 仅统计新版配对${h.protocol === "paired-v1" ? "，旧记录没有独立调权对照" : ""}
+    <div class="budget-stats">${effects}</div>
+    <div class="muted">近 6 期胜出不超过 2 期且平均落后至少 0.50 个百分点，进入观察。连续两个窗口触发预警。仅供研究，不会切换模型或发出委托。</div>
+  </section>`;
+}
+
 function renderLabHistory(h) {
   const summary = h.settled
-    ? `已结算 ${Number(h.settled)} 期 · 因子有差异 ${Number(h.changed)} 期 · 活跃 ICIR 对种子组累计净收益差 ${labNumber(h.factor_gap)} 个百分点`
+    ? `跨版本合计结算 ${Number(h.settled)} 期 · 因子有差异 ${Number(h.changed)} 期 · 活跃 ICIR 对种子组累计净收益差 ${labNumber(h.factor_gap)} 个百分点`
     : "尚无已到期的前瞻对照";
   const returns = h.settled ? Object.entries(labNames).map(([id,name]) =>
     `<span>${name} ${labNumber(h.returns[id])}%</span>`).join("") : "";
   const baskets = h.signal ? `<details><summary>查看 ${escapeHtml(h.signal)} 冻结名单</summary>${Object.entries(labNames).map(([id,name]) =>
     `<div class="lab-basket">${name} · ${(h.last_baskets[id] || []).map(p => escapeHtml(p.symbol)).join("　")}</div>`).join("")}</details>` : "";
   $("lab-history").innerHTML = `<strong>前瞻模拟</strong><span>${summary}</span>${returns}
-    ${h.due ? `<span>待结算 · ${escapeHtml(h.due)}</span>` : ""}${baskets}`;
+    ${h.due ? `<span>待结算 · ${escapeHtml(h.due)}</span>` : ""}${baskets}
+    ${h.last_control?.length ? `<details><summary>活跃因子 · 旧权重对照</summary><div class="lab-basket">${h.last_control.map(p=>escapeHtml(p.symbol)).join("　")}</div></details>` : ""}
+    ${labDiagnostics(h)}`;
 }
 
 function renderLab(data) {
@@ -3043,6 +3066,11 @@ async function runQuantScreen() {
         const moe = data.regime_moe;
         const parity = bt.policy_parity;
         const fusionBits = [];
+        if (data.weight_method === "adaptive-icir-v2" && data.active_factors?.length) {
+          const weights = [...data.active_factors].sort((a,b)=>b.weight_pct-a.weight_pct).map(f =>
+            `<div>${escapeHtml(f.name)} · ${f.legacy_weight_pct == null ? "" : Number(f.legacy_weight_pct)+"% → "}<b>${Number(f.weight_pct)}%</b> · 近期 IC ${f.recent_ic == null ? "—" : Number(f.recent_ic).toFixed(4)}（${Number(f.recent_n)} 期）</div>`).join("");
+          fusionBits.push(`<details><summary>动态因子权重 · ${data.model_type === "icir" ? "旧算法 → 当前" : "当前路由"}</summary>${weights}</details>`);
+        }
         if (moe && moe.active_regime_label) {
           const topF = (moe.active_top_factors || [])
             .slice(0, 2)
@@ -3835,10 +3863,35 @@ function renderPaperAudit(rows = []) {
     const outcome = row.dry_run ? "预览" : row.executed == null ? "执行结果待核实"
       : `成交 ${row.executed} 笔 · 拒绝 ${row.blocked} 笔`;
     const reason = row.allow_buy ? "通过买入校验" : row.reasons.join(" · ");
+    const factors = Object.entries(row.factor_weights_pct || {}).sort((a,b) => b[1]-a[1])
+      .map(([key, value]) => escapeHtml(key) + " " + (value == null ? "—" : Number(value) + "%")).join(" · ");
+    const method = row.weight_method === "lgbm-importance" ? "模型特征重要性"
+      : row.weight_method === "adaptive-icir-v2" ? "动态因子权重" : "因子权重";
     const label = `#${row.id} · ${row.created_at.slice(0, 19).replace("T", " ")} · ${row.model_type} · ${row.pool_id} · ${row.grade || "未评级"} · ${outcome}`;
     return `<div style="margin-top:8px"><b>${escapeHtml(label)}</b><div class="muted">${escapeHtml(reason)} · ${escapeHtml(row.version)}</div>
-      ${row.portfolio_risk ? `<details><summary>查看当时的组合风控</summary>${portfolioRiskHtml(row.portfolio_risk)}</details>` : ""}</div>`;
+      ${row.portfolio_risk ? `<details><summary>查看当时的组合风控</summary>${portfolioRiskHtml(row.portfolio_risk)}</details>` : ""}
+      ${factors ? `<details><summary>${method}</summary><div class="muted">${factors}</div></details>` : ""}</div>`;
   }).join("");
+}
+
+function performanceHtml(report) {
+  if (!report) return "";
+  const t = report.total;
+  const money = n => "¥" + Number(n).toLocaleString("zh-CN", {minimumFractionDigits:2, maximumFractionDigits:2});
+  const labels = {...labNames, manual:"手动买入", unlinked:"自动买入 · 未关联"};
+  const rows = (items, source) => items.map(r =>
+    `<tr><td>${escapeHtml(source && Object.hasOwn(labels,r.key) ? labels[r.key] : r.key)}</td>
+      <td>${money(r.realized)}</td><td>${money(r.unrealized)}</td><td>${money(r.cost)}</td>
+      <td>${money(r.net)}</td><td>${Number(r.contribution_pp).toFixed(4)}</td></tr>`).join("");
+  const table = (items, source) => `<div class="lab-grid"><table>
+    <thead><tr><th>${source ? "买入来源" : "标的"}</th><th>已实现</th><th>浮动</th><th>已含成本</th><th>净盈亏</th><th>贡献（百分点）</th></tr></thead>
+    <tbody>${rows(items,source)}</tbody></table></div>`;
+  return `<div class="budget-head"><strong>组合收益归因 · 自账户起始</strong>
+    ${report.reconciled ? "<span>与账户净值一致</span>" : `<span class="budget-warnings">待核对 · 差额 ${money(report.difference)} ${escapeHtml((report.unmatched || []).join("、"))}</span>`}</div>
+    <div class="budget-stats"><div>价格盈亏<b>${money(t.price_pnl)}</b></div><div>佣金<b>${money(t.commission)}</b></div>
+      <div>印花税<b>${money(t.tax)}</b></div><div>滑点<b>${money(t.slippage)}</b></div><div>净盈亏<b>${money(t.net)}</b></div></div>
+    ${report.sources.length ? table(report.sources, true) + `<details><summary>逐股贡献 · ${report.symbols.length} 只</summary>${table(report.symbols,false)}</details>
+    <div class="muted">卖出按各买入来源的剩余股数比例分摊。净盈亏已扣交易成本，贡献以初始资金为分母。</div>` : "暂无已成交委托"}`;
 }
 
 function renderPaperSnapshot(snap) {
@@ -3868,6 +3921,16 @@ function renderPaperSnapshot(snap) {
   $("p-max-industry").value = acc.max_industry_pct ?? 30;
   $("p-dd-pause").value = acc.drawdown_pause_pct ?? 10;
   $("p-vol-target").value = acc.target_vol_pct ?? 18;
+  $("p-cost-cap").value = acc.max_roundtrip_bps ?? 35;
+  const perf = $("paper-performance");
+  const content = performanceHtml(snap.performance);
+  if (perf.dataset.account !== String(acc.id) || perf.renderedContent !== content) {
+    const expanded = perf.dataset.account === String(acc.id) && perf.querySelector("details")?.open;
+    perf.innerHTML = content;
+    if (expanded && perf.querySelector("details")) perf.querySelector("details").open = true;
+    perf.dataset.account = String(acc.id);
+    perf.renderedContent = content;
+  }
 
   renderPaperNavChart(snap.nav_history || []);
 
@@ -4191,6 +4254,7 @@ function portfolioRiskHtml(risk) {
       <div>池波动 / 预算<b>${pct(risk.ann_vol_pct)} / ${pct(risk.target_vol_pct)}</b></div>
     </div>
     <div class="muted">行情池 · ${escapeHtml(risk.pool_regime)} · 高于 20 日均线 ${pct(risk.above_ma20_pct)} · 单行业上限 ${pct(risk.industry_limit_pct)}</div>
+    ${risk.max_roundtrip_bps != null ? `<div class="muted">自动买入往返上限 ${Number(risk.max_roundtrip_bps)} bp · 跳过 ${risk.cost_rejections?.length || 0} 笔 · 新买同价往返估费 ¥${Number(risk.estimated_roundtrip).toFixed(2)} · 计划卖出单边估费 ¥${Number(risk.estimated_sell_cost).toFixed(2)}</div>` : ""}
     ${bars}${warnings.length ? `<div class="budget-warnings">${warnings.map(escapeHtml).join(" · ")}</div>` : ""}
   </section>`;
 }
@@ -4242,7 +4306,7 @@ function renderPaperAutoPlan(plan) {
     ? buys
         .map(
           (b) => `<div class="auto-plan-item buy">
-            <div><b class="up">买入 ${escapeHtml(b.name)}</b> <span class="muted">(${escapeHtml(b.symbol)}) · ${b.qty}股 @ ¥${b.ref_price}</span><div class="muted" style="font-size:11px;">${escapeHtml(b.reason)} · 自动止损 ¥${b.stop_loss_price} / 止盈 ¥${b.take_profit_price}</div></div>
+            <div><b class="up">买入 ${escapeHtml(b.name)}</b> <span class="muted">(${escapeHtml(b.symbol)}) · ${b.qty}股 @ ¥${b.ref_price}</span><div class="muted" style="font-size:11px;">${escapeHtml(b.reason)}${b.roundtrip_bps == null ? "" : ` · 往返 ¥${Number(b.roundtrip_cost).toFixed(2)}（${Number(b.roundtrip_bps).toFixed(2)} bp）`} · 自动止损 ¥${b.stop_loss_price} / 止盈 ¥${b.take_profit_price}</div></div>
             <span class="up">≈¥${Number(b.est_amount).toLocaleString()}</span>
           </div>`,
         )
@@ -4423,7 +4487,7 @@ async function runPaperMtm() {
 
 async function savePaperRisk() {
   const accId = state.paperAccountId || 1;
-  const fields = ["p-max-single", "p-max-total", "p-def-stop", "p-max-industry", "p-dd-pause", "p-vol-target"];
+  const fields = ["p-max-single", "p-max-total", "p-def-stop", "p-max-industry", "p-dd-pause", "p-vol-target", "p-cost-cap"];
   for (const field of fields) {
     const el = $(field);
     if (!el.value || !el.reportValidity()) {
@@ -4441,6 +4505,7 @@ async function savePaperRisk() {
       max_industry_pct: Number($("p-max-industry").value),
       drawdown_pause_pct: Number($("p-dd-pause").value),
       target_vol_pct: Number($("p-vol-target").value),
+      max_roundtrip_bps: Number($("p-cost-cap").value),
     }),
   });
   const data = await res.json();

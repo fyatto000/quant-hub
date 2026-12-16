@@ -64,13 +64,19 @@ def _scores(panel, horizon, start):
     scores = {}
     weights = {}
     for model, subset in (("seed", seeds), ("icir", current)):
-        scores[model], weights[model] = bt._build_icir_scores(subset, ics, panel, start, horizon)
+        scores[model], weights[model] = bt._build_icir_scores(
+            subset, ics, panel, start, horizon, adaptive=model != "seed")
+    # Freeze an auxiliary basket, never eligible for model selection.
+    if list(current) == list(seeds):
+        control, weights["control"] = scores["seed"], weights["seed"]
+    else:
+        control, weights["control"] = bt._build_icir_scores(current, ics, panel, start, horizon, adaptive=False)
     scores["prism_moe"], weights["prism_moe"], _, _ = bt._build_prism_moe_scores(
         current, ics, panel, start, horizon, use_cached_sentiment=False)
     scores["lgbm"], weights["lgbm"] = bt._build_lgbm_walk_forward_scores(current, panel, start, horizon)
     versions = {"seed": list(seeds), "active": list(current), "weights": weights,
-                "factor_ids": [f["id"] for f in active], "protocol": "paired-v1"}
-    return scores, versions, coverage
+                "factor_ids": [f["id"] for f in active], "protocol": "paired-v2"}
+    return scores, versions, coverage, control
 
 
 def _basket(scores, panel, idx):
@@ -167,6 +173,51 @@ def _connect():
     return conn
 
 
+def _spread(values):
+    n = len(values)
+    return {"n": n, "mean_pp": round(sum(values) / n, 4) if n else None,
+            "worst_pp": round(min(values), 4) if n else None,
+            "wins": sum(x > 1e-9 for x in values), "sufficient": n >= 6}
+
+
+def _health(gaps):
+    def weak(window):
+        return len(window) == 6 and sum(x > 1e-9 for x in window) <= 2 and sum(window) <= -3 + 1e-9
+
+    window = gaps[-6:]
+    status = "insufficient" if len(window) < 6 else "normal"
+    if weak(window):
+        status = "alert" if weak(gaps[-7:-1]) else "watch"
+    return {**_spread(window), "status": status}
+
+
+def _diagnostics(rows):
+    # Only the uninterrupted run of the latest frozen protocol and factor set.
+    # A new pending version resets monitoring, and never contributes a return.
+    gaps = {m: [] for m in MODELS if m != "seed"}
+    factors, weighting = [], []
+    latest = None
+    for row in reversed(rows):
+        version = json.loads(row["snapshot"])["versions"]
+        key = (version.get("protocol", "paired-v1"), sorted(version["seed"]), sorted(version["active"]))
+        if latest is None:
+            latest = key
+        if key != latest:
+            break
+        if not row["outcome"]:
+            continue
+        result = json.loads(row["outcome"])
+        for model in gaps:
+            gaps[model].append(100 * (result[model] - result["seed"]))
+        if key[0] == "paired-v2" and "control" in result:
+            if key[1] != key[2]:
+                factors.append(100 * (result["control"] - result["seed"]))
+            weighting.append(100 * (result["icir"] - result["control"]))
+    return {"health": {m: _health(v[::-1]) for m, v in gaps.items()},
+            "evaluation": {"factors": _spread(factors), "weighting": _spread(weighting)},
+            "protocol": latest[0] if latest else None}
+
+
 def _history(conn, pool, horizon):
     rows = conn.execute("""SELECT * FROM strategy_pairs WHERE pool=? AND horizon=?
                            ORDER BY signal""", (pool, horizon)).fetchall()
@@ -179,7 +230,9 @@ def _history(conn, pool, horizon):
         if row["outcome"]:
             versions = json.loads(row["snapshot"])["versions"]
             changed += set(versions["seed"]) != set(versions["active"])
-    return {"settled": len(settled), "pending": len(pending), "changed": changed,
+    return {**_diagnostics(rows),
+            "last_control": json.loads(last["snapshot"]).get("control", []) if last else [],
+            "settled": len(settled), "pending": len(pending), "changed": changed,
             "signal": last["signal"] if last else None, "due": pending[0]["exit_day"] if pending else None,
             "returns": {m: round(v, 3) for m, v in values.items()},
             "factor_gap": round(values["icir"] - values["seed"], 3) if settled else None,
@@ -208,7 +261,11 @@ def _track(pool, horizon, panel, snapshot, now):
             signal, entry, exit_day = [pd.Timestamp(row[k]) for k in ("signal", "entry", "exit_day")]
             if any(dt not in dates for dt in (signal, entry, exit_day)):
                 raise ValueError("对照组所需日期不全，保留待结算记录")
-            outcome = _returns(panel, json.loads(row["snapshot"])["baskets"], signal, entry, exit_day)
+            frozen = json.loads(row["snapshot"])
+            baskets = frozen["baskets"].copy()
+            if "control" in frozen:
+                baskets["control"] = frozen["control"]
+            outcome = _returns(panel, baskets, signal, entry, exit_day)
             conn.execute("""UPDATE strategy_pairs SET outcome=?,settled_at=?
                             WHERE pool=? AND horizon=? AND signal=? AND outcome IS NULL""",
                          (json.dumps(outcome, allow_nan=False), now.isoformat(), pool, horizon, row["signal"]))
@@ -247,10 +304,11 @@ def run_comparison(pool="ashare_peer", horizon=5, track=False, *, _loaded=None):
         start = len(dates) - 1 - FOLDS * PER_FOLD * (horizon + 1)
         if start < 120:
             raise ValueError("共同交易日不足，至少需预留 120 日训练数据")
-        scores, versions, coverage = _scores(panel, horizon, start)
+        scores, versions, coverage, control = _scores(panel, horizon, start)
         comparison = _compare(panel, scores, start, horizon)
         if track:
-            snapshot = {"baskets": _basket(scores, panel, -1), "versions": versions,
+            snapshot = {"control": _basket({"control": control}, panel, -1)["control"],
+                        "baskets": _basket(scores, panel, -1), "versions": versions,
                         "validation": comparison["rows"], "coverage": coverage,
                         "selection": comparison["winner"], "qualified": comparison["qualified"]}
             history = _track(pool, horizon, panel, snapshot, datetime.now(CST))
@@ -271,5 +329,8 @@ def scheduled_comparison():
     actions = []
     for horizon in (5, 10):
         result = run_comparison(horizon=horizon, track=True, _loaded=loaded)
-        actions.append(f"{horizon} 日 {result['history']['action']}")
+        history = result["history"]
+        alerts = [MODELS[m] for m, item in history.get("health", {}).items() if item["status"] == "alert"]
+        warning = " · 持续落后 " + "、".join(alerts) if alerts else ""
+        actions.append(f"{horizon} 日 {history['action']}{warning}")
     return {"date": now.date().isoformat(), "action": "，".join(actions)}

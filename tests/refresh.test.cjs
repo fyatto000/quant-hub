@@ -219,3 +219,31 @@ test("portfolio trimming is opt-in and independent from forecast exits", async (
   assert.equal(calls[1].rebalance_mode,"adaptive");
   assert.equal(calls[1].forecast_exit_mode,"off");
 });
+
+test("paired diagnostics show warnings, separate effects and escape control names", () => {
+  const {run} = loadPage();
+  run(`renderLabHistory({settled:0,last_control:[{symbol:"<bad>"}],
+    health:{icir:{status:"alert",n:6,mean_pp:-1.8,worst_pp:-3,wins:1}},
+    evaluation:{factors:{n:0},weighting:{n:1,mean_pp:.2,worst_pp:.2,wins:1}}})`);
+  const html = run('$("lab-history").innerHTML');
+  assert.match(html,/持续落后/);
+  assert.match(html,/动态调权/);
+  assert.match(html,/样本不足/);
+  assert.match(html,/均差 \+0.20/);
+  assert.doesNotMatch(html,/<bad>/);
+});
+
+test("ledger reconciles costs, flags unmatched entries and escapes symbols", () => {
+  const {run} = loadPage();
+  const html = run(`performanceHtml({reconciled:false,difference:8,unmatched:["<x>"],
+    total:{price_pnl:90,commission:5,tax:1,slippage:4,net:80},
+    sources:[{key:"unlinked",realized:80,unrealized:0,cost:10,net:80,contribution_pp:.1}],
+    symbols:[{key:"<x>",realized:80,unrealized:0,cost:10,net:80,contribution_pp:.1}]})`);
+  assert.match(html,/待核对/);
+  assert.match(html,/未关联/);
+  assert.match(html,/0.1000/);
+  assert.doesNotMatch(html,/<x>|NaN/);
+  const costs = run(`portfolioRiskHtml({max_roundtrip_bps:35,cost_rejections:[{}],
+    estimated_roundtrip:2,estimated_sell_cost:3})`);
+  assert.match(costs,/35 bp · 跳过 1 笔/);
+});

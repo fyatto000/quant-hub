@@ -74,6 +74,71 @@ class PaperGateTests(unittest.TestCase):
         self.assertEqual(res["buy_plan"], [])
         self.assertFalse(any(o["side"] == "buy" for o in res["executed_orders"]))
 
+    def test_cost_limit_blocks_only_auto_entries_and_keeps_exits(self):
+        paper.update_account_risk(1, {"max_roundtrip_bps": 10})
+        with self.assertRaises(ValueError):
+            paper.update_account_risk(1, {"max_roundtrip_bps": 0})
+        self.hold(8., OTHER)
+        preview = self.rebalance(True)
+        self.assertFalse(preview["buy_plan"])
+        self.assertIn("往返成本超限", "".join(preview["no_trade_reasons"]))
+        rejected = preview["portfolio_risk"]["cost_rejections"]
+        self.assertEqual(rejected[0]["symbol"], SYM)
+        self.assertGreater(rejected[0]["roundtrip_bps"], 10)
+        with self.assertRaisesRegex(ValueError, "往返"):
+            paper.place_paper_order(1, SYM, "buy", 1000, price=10, source="auto_quant")
+        result = self.rebalance()
+        self.assertEqual([o["side"] for o in result["executed_orders"]], ["sell"])
+        self.assertGreater(result["portfolio_risk"]["estimated_sell_cost"], 0)
+        self.assertTrue(result["snapshot"]["performance"]["reconciled"])
+
+    def test_cost_ceiling_inclusive_and_audit_keeps_weights(self):
+        self.screen.update(weight_method="adaptive-icir-v2", active_factors=[{"name":"a", "weight_pct":100, "weight_raw":1.0}])
+        cap = self.rebalance(True)["buy_plan"][0]["roundtrip_bps"]
+        paper.update_account_risk(1, {"max_roundtrip_bps": cap})
+        result = self.rebalance()
+        self.assertTrue(result["executed_orders"])
+        audit = result["snapshot"]["recent_rebalances"][0]
+        self.assertEqual(audit["weight_method"], "adaptive-icir-v2")
+        self.assertEqual(audit["factor_weights_pct"], {"a":100})
+        plan = self.db.execute("SELECT plan_json FROM paper_rebalance_audit WHERE id=?", (audit["id"],)).fetchone()
+        self.assertEqual(json.loads(plan[0])["factor_weights"], {"a":1.})
+
+    def test_cost_agrees_with_fills_and_accounts_are_independent(self):
+        from backend.performance import roundtrip
+        account = paper.get_account_snapshot(1)["account"]
+        stock = roundtrip(10, 100, account, False)
+        etf = roundtrip(10, 100, account, True)
+        self.assertEqual(stock["roundtrip_cost"] - etf["roundtrip_cost"], .5)
+        self.assertGreater(etf["roundtrip_bps"], 100)
+        self.hold(10.)
+        sale = paper.place_paper_order(1, SYM, "sell", 1000, price=10)
+        stats = sale["snapshot"]["performance"]
+        self.assertEqual(stats["total"]["net"], -roundtrip(10, 1000, account, False)["roundtrip_cost"])
+        other = paper.create_paper_account("Other")["id"]
+        self.assertFalse(paper.get_account_snapshot(other)["performance"]["sources"])
+
+    def test_mixed_entries_exit_pro_rata_across_sources(self):
+        run = self.rebalance()
+        plan = run["buy_plan"][0]
+        auto = run["executed_orders"][0]
+        self.assertEqual(plan["cash_required"], -auto["net_amount"])
+        self.assertEqual(run["snapshot"]["performance"]["sources"][0]["key"], "prism_moe")
+        paper.place_paper_order(1, SYM, "buy", 1000, price=10)
+        self.db.execute("UPDATE paper_positions SET last_buy_date='2026-12-14'")
+        self.db.commit()
+        sale = paper.place_paper_order(1, SYM, "sell", 1000, price=11)
+        report = sale["snapshot"]["performance"]
+        self.assertTrue(report["reconciled"])
+        split = {r["key"]:r for r in report["sources"]}
+        self.assertEqual(set(split), {"manual", "prism_moe"})
+        share = 1000 / (auto["qty"] + 1000)
+        self.assertAlmostEqual(split["manual"]["tax"], sale["order"]["tax"] * share, delta=.0051)
+        self.assertAlmostEqual(split["manual"]["realized"], (sale["order"]["net_amount"] - 10010.) * share, delta=.0051)
+        total = report["total"]
+        self.assertEqual(total, {k:report["symbols"][0][k] for k in total})
+        self.assertAlmostEqual(total["net"], total["price_pnl"] - total["cost"], places=2)
+
     def test_allowed_preview_rechecked_at_execution_and_audited(self):
         preview = self.rebalance(True)
         self.assertTrue(preview["buy_plan"])
