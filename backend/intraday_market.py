@@ -79,6 +79,65 @@ def executable(q, order, now):
     return px
 
 
+def model_ideas(plan, at):
+    """Keep research separate from the order list. Never turn blocked picks into tickets."""
+    from .paper_trading import entry_levels
+    from .strategy_policy import PortfolioPolicy
+
+    gate = plan["execution_gate"]
+    risk = plan["portfolio_risk"]
+    policy = PortfolioPolicy(stop_loss_pct=plan["intraday_guard"]["settings"]["default_stop_loss_pct"])
+    reasons = list(gate["reasons"])
+    if not gate["allow_buy"] and not reasons:
+        reasons.append("组合未通过开仓校验")
+    buys = {o["symbol"]: o for o in plan["buy_plan"]}
+    cards = []
+    # Always include actual proposed entries, even if ranked below the first three.
+    picks = [p for p in plan["intraday_picks"] if isinstance(p, dict)
+             and isinstance(p.get("canonical_key"), str) and positive(p.get("last_close"))
+             and p.get("last_date") == str(at.date()) and positive(p.get("rank"))]
+    for pick in sorted(picks, key=lambda p: (p["canonical_key"] not in buys, p["rank"])):
+        key = pick["canonical_key"]
+        try:
+            parsed = parse_symbol(key)
+        except ValueError:
+            continue
+        if parsed.is_index or key != parsed.canonical_key:
+            continue
+        etf = parsed.is_etf
+        if key not in buys and sum(x["etf"] == etf for x in cards) >= 3:
+            continue
+        px = pick["last_close"]
+        stop, target = entry_levels(px, etf, policy)
+        reason = next((s for s in risk["skipped"] if s.startswith(key)), "")
+        if not reason and any(key in s for s in plan["anti_chase_skipped"]):
+            reason = "短期涨幅过高，暂停追买"
+        if not reason and any(key in s for s in plan["meta_gate_skipped"]):
+            reason = "五维信号否决买入"
+        drivers = pick.get("top_drivers") or []
+        cards.append(dict(symbol=key, name=pick.get("name") or key, etf=etf, rank=pick["rank"],
+                          price=px, stop=stop, target=target, reason=reason,
+                          drivers=[x for x in drivers if isinstance(x, str)][:2]))
+    account = plan["snapshot"]["account"]
+    return dict(cards=cards, grade=gate.get("grade"), reasons=reasons,
+                fees={k: account[k] for k in ("min_commission", "commission_rate", "slippage_bps")},
+                cash=plan["snapshot"]["summary"]["cash"],
+                validation=gate.get("validation_reasons", [])[:3],
+                equity=plan["snapshot"]["summary"]["total_equity"])
+
+
+def turnover_watch(data, universe):
+    """Supplement model coverage with liquid instruments for observation only."""
+    result = []
+    for etf in (False, True):
+        selected = [(k, q) for k, q in data.items() if k in universe and positive(q.get("amount"))
+                    and parse_symbol(k).is_etf == etf]
+        for k, q in sorted(selected, key=lambda x: -x[1]["amount"])[:3]:
+            result.append(dict(symbol=k, name=q["name"], etf=etf, price=q["price"], pct=q["pct"],
+                               turnover=round(q["amount"] / 10000, 2)))
+    return result
+
+
 def morning():
     from .meta_alpha import _fetch_domestic_flash_headlines, _filter_and_rank_headlines, _compute_global_macro_signal
     score, macro = _compute_global_macro_signal()
@@ -89,7 +148,9 @@ def morning():
 
 def radar(symbols, now, previous=None, auction=False):
     from .quant_universe import get_pool_symbols
-    basket = list(dict.fromkeys([*symbols, *(parse_symbol(k).canonical_key for k in get_pool_symbols("ashare_peer"))]))
+    universe = [parse_symbol(k).canonical_key for pool in ("ashare_peer", "etf_core")
+                for k in get_pool_symbols(pool)]
+    basket = list(dict.fromkeys([*symbols, *universe]))
     raw = quotes(basket)
     data = {k:q for k,q in raw.items() if fresh(q, now(), auction)}
     if not data:
@@ -143,4 +204,5 @@ def radar(symbols, now, previous=None, auction=False):
         notes.append(f"同样本区间成交额增量 {amount/10000:.2f} 亿元")
     notes.extend(x[1] for x in sorted(movement, reverse=True)[:6])
     return dict(summary=f"自选与同业 {len(data)}/{len(basket)} · 上涨 {sum(q['pct']>0 for q in data.values())} · 异动 {len(movement)}",
-                notes=notes, sample=sample, alerts=len(movement))
+                notes=notes, sample=sample, alerts=len(movement),
+                ideas=dict(cards=turnover_watch(data, set(universe))))

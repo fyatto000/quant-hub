@@ -48,3 +48,35 @@
   #day-status { order:4; width:100% }
   #day-panel #day-start { flex:1 1 140px }
 }
+
+#day-guide {
+  border-block:var(--edge); margin:14px 0; padding:14px 0;
+  color:#d5cabb; font-size:13px; font-variant-numeric:tabular-nums;
+}
+#day-guide :is(header,.day-tabs), #day-decision, #day-guide article > div {
+  display:flex; align-items:center; gap:8px; flex-wrap:wrap;
+}
+#day-guide h4 { color:#fff0d1; font-size:15px }
+#day-review, #day-guide small, #day-guide footer { color:#c1b4a0; font-size:12px }
+#day-review, #day-decision span, #day-guide em, .day-tabs label { margin-left:auto }
+#day-decision { margin:12px 0; padding:10px 12px; border-left:2px solid #d3a85f; background:linear-gradient(90deg,#ebc07b12,transparent) }
+#day-guide em { font-style:normal; color:#e7cb99; font-size:12px }
+#day-guide .day-tabs { margin-bottom:12px }
+#day-guide button { color:#d0c4b4; padding:7px 12px; background:#13120f; border:var(--edge); border-radius:20px; cursor:pointer; transition:color .18s, background .18s, border-color .18s }
+#day-guide button:hover, #day-guide button[aria-pressed=true] { border-color:#dfbc7d99; background:#dab26e1a; color:#ffe1a3 }
+#day-panel #day-budget { width:112px; height:30px; margin-left:6px }
+.day-pair:not([hidden]) { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 12px }
+#day-entry, #day-exit { max-height:390px; overflow:auto; scrollbar-gutter:stable }
+#day-guide article {
+  background:linear-gradient(115deg,#ffedc50b,#19181566); border:var(--edge); border-radius:12px;
+  margin:7px 0; padding:12px; min-width:0; overflow-wrap:anywhere; transition:background .2s,border-color .2s
+}
+#day-guide article.day-ready, #day-guide article:hover { background:#d9ae5914; border-color:#e7c07b77 }
+#day-guide article b { font-size:14px; color:#faecd6 }
+#day-guide article p { margin:4px 0; color:#d7ccbb; line-height:1.5 }
+#day-guide footer { margin-top:10px; line-height:1.7 }
+@media(max-width:760px) {
+  .day-pair:not([hidden]) { grid-template-columns:1fr }
+  #day-review, .day-tabs label, #day-decision span { margin-left:0 }
+  #day-entry, #day-exit { max-height:450px }
+}

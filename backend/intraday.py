@@ -13,7 +13,7 @@ from . import intraday_market as market, paper_trading as paper, research_sessio
 from .trading_calendar import CST
 
 LOG = logging.getLogger(__name__)
-DEFAULT = dict(enabled=False, account_id=None, mode="advice", limit=6, cooldown=30, revision="")
+DEFAULT = dict(pool_id="ashare_core", enabled=False, account_id=None, mode="advice", limit=6, cooldown=30, revision="")
 TTL = 90
 
 
@@ -51,7 +51,7 @@ def init():
 
 def config(c):
     row = c.execute("SELECT value FROM app_meta WHERE key='p17'").fetchone()
-    return json.loads(row[0]) if row else dict(DEFAULT)
+    return {**DEFAULT, **json.loads(row[0])} if row else dict(DEFAULT)
 
 
 def _save(c, cfg):
@@ -60,15 +60,19 @@ def _save(c, cfg):
     c.execute("UPDATE intraday_runs SET state='cancelled' WHERE state IN ('pending','running','executing')")
 
 
-def configure(account_id, mode, limit, cooldown, revision):
+def configure(account_id, mode, limit, cooldown, revision, pool_id=None):
+    if pool_id is not None and pool_id not in ("ashare_core", "mixed_all", "etf_core"):
+        raise ValueError("未知的盘中选股范围")
     if mode not in ("advice", "confirm", "auto") or not 1 <= limit <= 30 or not 5 <= cooldown <= 240:
         raise ValueError("运行方式或风控参数无效")
     with db(True) as c:
-        if config(c)["revision"] != revision:
+        current = config(c)
+        pool_id = pool_id or current["pool_id"]
+        if current["revision"] != revision:
             raise ValueError("其他页面已修改设置，请刷新后重试")
         if not c.execute("SELECT 1 FROM paper_accounts WHERE id=? AND status='active'", (account_id,)).fetchone():
             raise ValueError("无可用模拟账户")
-        cfg = dict(account_id=account_id, enabled=True, mode=mode, limit=limit, cooldown=cooldown)
+        cfg = dict(account_id=account_id, pool_id=pool_id, enabled=True, mode=mode, limit=limit, cooldown=cooldown)
         _save(c, cfg)
     return cfg
 
@@ -229,10 +233,15 @@ def risk(account):
     positions = _positions(account)
     quotes = market.quotes([p["canonical_key"] for p in positions])
     at = now()
-    notes, orders, missing, levels = [], [], [], []
+    notes, orders, missing, levels, holdings = [], [], [], [], []
     for p in positions:
         key = p["canonical_key"]
         q = quotes.get(key)
+        prior = p["last_buy_date"] and p["last_buy_date"] < str(at.date())
+        qty = int(p["total_qty"] if prior else p["available_qty"])
+        holdings.append(dict(symbol=key, name=p["name"], qty=p["total_qty"], available=qty,
+                             stop=p["stop_loss_price"], target=p["take_profit_price"],
+                             price=q["price"] if market.fresh(q, at) else None))
         if not market.fresh(q, at):
             missing.append(p["name"])
             continue
@@ -240,8 +249,6 @@ def risk(account):
         reason = "止损" if sl and q["price"] <= sl else "止盈" if tp and q["price"] >= tp else None
         levels.append(f"{p['name']} · 现价 {q['price']} · 止损 {sl or '未设'} · 止盈 {tp or '未设'}")
         if reason:
-            prior = p['last_buy_date'] and p['last_buy_date'] < str(at.date())
-            qty = int(p["total_qty"] if prior else p["available_qty"])
             if qty > 0:
                 orders.append(dict(symbol=key,name=p["name"],side="sell",qty=qty,ref_price=q["price"],
                                    threshold=sl if reason=="止损" else tp,reason=reason,position_id=p["id"],
@@ -251,12 +258,12 @@ def risk(account):
     if missing:
         notes.append("缺少有效报价 · " + "、".join(missing))
     return dict(summary=f"持仓报价 {len(positions)-len(missing)}/{len(positions)} · 风险触发 {len(orders)}",
-                notes=notes+levels, orders=orders, alerts=len(notes)+len(orders), warnings=notes)
+                holdings=holdings, notes=notes+levels, orders=orders, alerts=len(notes)+len(orders), warnings=notes)
 
 
-def model(account, at):
+def model(account, at, pool_id="ashare_core"):
     research_session.check_memory("screen")
-    plan = paper.run_auto_quant_rebalance(account_id=account, pool_id="ashare_core", top_n=4,
+    plan = paper.run_auto_quant_rebalance(account_id=account, pool_id=pool_id, top_n=4,
         model_type="prism_moe", dry_run=True, intraday_preview=True, allow_odd_lots=False)
     guard = plan["intraday_guard"]
     gate = plan["execution_gate"]
@@ -271,7 +278,8 @@ def model(account, at):
     if not orders and not notes:
         notes.append("维持当前仓位，本轮没有符合条件的买卖信号")
     return dict(summary=f"{label} · 目标仓位 {plan['target_total_pct']}% · 回撤 {plan['portfolio_risk']['drawdown_pct']:.2f}%",
-                notes=list(dict.fromkeys(notes)), orders=orders, guard=guard, audit_id=plan["audit_id"])
+                notes=list(dict.fromkeys(notes)), orders=orders, guard=guard, audit_id=plan["audit_id"],
+                ideas=market.model_ideas(plan, at))
 
 
 def schedule(at):
@@ -285,6 +293,14 @@ def schedule(at):
         return {}
     return {"risk":minutes*2+at.second//30, "radar":minutes//5,
             "model":100 if minutes >= 14*60+50 else minutes//15}
+
+
+def next_model(at):
+    if market.phase(at) == "closed":
+        return None
+    slots = ("09:30", "09:45", "10:00", "10:15", "10:30", "10:45", "11:00", "11:15",
+             "13:00", "13:15", "13:30", "13:45", "14:00", "14:15", "14:30", "14:45", "14:50")
+    return next((t for t in slots if t > at.strftime("%H:%M")), None)
 
 
 def _claim(cfg, at, job, slot):
@@ -309,7 +325,7 @@ def _work(cfg, job, at):
     if job == "risk":
         return risk(account)
     if job == "model":
-        return model(account, at)
+        return model(account, at, cfg["pool_id"])
     if job == "morning":
         return market.morning()
     symbols = [x["canonical_key"] for x in _positions(account)]
@@ -412,6 +428,12 @@ def overview():
                             (*args,cfg["revision"],job)).fetchone()
             if not row:
                 continue
+            # Retain the previous holdings snapshot while refreshing, without re-offering old orders.
+            previous_holdings = []
+            if row["state"] == "running" and job == "risk":
+                previous, timestamp = _previous(c, account, str(at.date()), job)
+                if timestamp and 0 <= (at-timestamp).total_seconds() < 45:
+                    previous_holdings = previous.get("holdings", [])
             r = json.loads(row["result"])
             state = row["state"]
             stamp = datetime.fromisoformat(row["finished"] or row["started"])
@@ -421,10 +443,13 @@ def overview():
             if state in ("running","executing") and elapsed>180:
                 state="interrupted"
             updates.append(dict(id=row["id"], job=job, state=state, stamp=stamp.isoformat(timespec="seconds"),
+                age=max(0, int(elapsed)),
+                ideas=r.get("ideas", {}), holdings=r.get("holdings", previous_holdings),
                 summary=r.get("summary",""), orders=r.get("orders",[]), notes=r.get("notes",[]),
                 fills=r.get("fills",[]), errors=r.get("errors",[]), notify=r.get("notify") and elapsed<=60,
                 remaining=max(0,int(TTL-elapsed))))
         return dict(config=cfg, phase=phase, active=active, day=str(at.date()), updates=updates, fills=fills,
+                    next_model=next_model(at), drift=market.DRIFT,
                     calendar_ready=at.year in market.CLOSURES)
 
 

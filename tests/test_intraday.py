@@ -86,7 +86,10 @@ class IntradayTests(unittest.TestCase):
 
     def test_t1_and_daily_limit(self):
         self.hold(locked=True)
-        self.assertIn("T+1", self.scan()["notes"][0])
+        result = self.scan()
+        self.assertIn("T+1", result["notes"][0])
+        self.assertEqual(result["holdings"][0]["available"], 0)
+        self.assertEqual(result["holdings"][0]["stop"], 9)
         self.hold(OTHER)
         with agent.db(True) as c:
             c.execute("UPDATE paper_positions SET last_buy_date='2026-12-16'")
@@ -251,7 +254,10 @@ class IntradayTests(unittest.TestCase):
         body["acknowledge_auto"] = True
         self.assertEqual(client.post(url+"/start", json=body, headers={"Origin":"https://other.test"}).status_code, 403)
         self.assertEqual(client.post(url+"/start", json={**body,"account_id":999}).status_code, 409)
-        self.assertTrue(client.post(url+"/start", json=body).json()["active"])
+        self.assertEqual(client.post(url+"/start", json={**body, "pool_id":"untrusted"}).status_code, 422)
+        status = client.post(url+"/start", json={**body, "pool_id":"mixed_all"}).json()
+        self.assertTrue(status["active"])
+        self.assertEqual(status["config"]["pool_id"], "mixed_all")
         self.assertFalse(client.post(url+"/stop").json()["active"])
 
     def test_radar_and_auction(self):
@@ -266,6 +272,23 @@ class IntradayTests(unittest.TestCase):
             self.at = self.at.replace(hour=9,minute=26)
             self.quote.update(quoted_at=self.at.isoformat())
             self.assertIn("跳空", market.radar([KEY], agent.now, auction=True)["notes"][0])
+
+    def test_mixed_pool_and_reference_levels(self):
+        cfg = agent.configure(1, "advice", 6, 30, "", "mixed_all")
+        with patch.object(agent, "model", return_value=dict(summary="ok")) as model:
+            agent.tick(cfg, "model", agent.schedule(self.at)["model"])
+            model.assert_called_once_with(1, self.at, "mixed_all")
+        self.assertEqual(agent.overview()["next_model"], "10:15")
+        self.assertEqual(agent.next_model(self.at.replace(hour=12)), "13:00")
+        self.assertIsNone(agent.next_model(self.at.replace(hour=14, minute=51)))
+
+    def test_turnover_watch_is_not_an_order(self):
+        etf = "XSHG:510300"
+        with patch("backend.quant_universe.get_pool_symbols",return_value=[KEY,etf]), \
+             patch.object(board_service, "_catalog", return_value={"boards":{"a":{"kind":"概念"}}}):
+            result = market.radar([], agent.now)
+        self.assertNotIn("orders", result)
+        self.assertEqual([x["etf"] for x in result["ideas"]["cards"]], [False, True])
 
     def test_quant_buy_and_gate(self):
         import time
@@ -289,13 +312,32 @@ class IntradayTests(unittest.TestCase):
         blocked = self.scan(job="model")
         self.assertFalse(blocked["orders"])
         self.assertEqual(blocked["state"], "observed", blocked)
+        ideas = blocked["ideas"]
+        self.assertEqual(ideas["cards"][0]["symbol"], KEY)
+        self.assertTrue(ideas["reasons"])
+        self.assertNotIn("qty", ideas["cards"][0])
+        self.assertFalse(agent.overview()["fills"])
         validation.update(passed=True,reasons=[])
         row = self.scan(job="model")
         self.assertEqual(row["state"], "filled", row)
         self.assertEqual(agent.overview()["fills"][0]["side"], "buy")
+        self.assertEqual(row["ideas"]["cards"][0]["stop"], row["orders"][0]["stop_loss_price"])
+        self.assertEqual(row["ideas"]["cards"][0]["target"], row["orders"][0]["take_profit_price"])
         self.assertGreater(agent._positions(1)[0]["locked_today_qty"], 0)
         snapshot = paper.get_account_snapshot(1)
         self.assertIn("prism_moe", str(snapshot["performance"]["sources"]))
         self.assertNotIn("unlinked", str(snapshot["performance"]["sources"]))
         self.assertEqual(snapshot["recent_rebalances"][0]["executed"], 1)
         self.assertTrue(snapshot["recent_rebalances"][1]["dry_run"])
+
+    def test_mixed_etf_cards_only_use_current_picks(self):
+        plan = dict(execution_gate={"allow_buy":False, "reasons":["组合未通过"]},
+                    portfolio_risk={"skipped":[]}, intraday_guard={"settings":{"default_stop_loss_pct":8}},
+                    buy_plan=[], snapshot=paper.get_account_snapshot(1), anti_chase_skipped=[], meta_gate_skipped=[],
+                    intraday_picks=[dict(canonical_key="XSHG:510300", last_date=DAY, last_close=4, rank=1),
+                                    dict(canonical_key=KEY, last_date=DAY, last_close=10, rank=2),
+                                    dict(canonical_key=OTHER, last_date="2026-12-16", last_close=10, rank=3)])
+        cards = market.model_ideas(plan, self.at)["cards"]
+        self.assertEqual(len(cards), 2)
+        self.assertEqual((cards[0]["stop"],cards[0]["target"]), (3.8,4.4))
+        self.assertEqual((cards[1]["stop"],cards[1]["target"]), (9.2,11.5))

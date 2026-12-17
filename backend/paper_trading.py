@@ -1069,6 +1069,14 @@ def mark_to_market(
     }
 
 
+def entry_levels(px, is_etf, policy):
+    """Use the very same exit references for a watch card and a simulated order."""
+    stop = min(policy.stop_loss_pct, policy.etf_stop_loss_pct) if is_etf else policy.stop_loss_pct
+    target = min(policy.take_profit_pct, policy.etf_take_profit_pct) if is_etf else policy.take_profit_pct
+    digits = 3 if is_etf else 2
+    return round(px * (1 - stop / 100), digits), round(px * (1 + target / 100), digits)
+
+
 def run_auto_quant_rebalance(
     account_id: int,
     pool_id: str = "mixed_all",
@@ -1506,10 +1514,7 @@ def run_auto_quant_rebalance(
             continue
         rem_budget -= estimate["cash_required"]
         by_group[group] += est_amt
-        eff_stop_buy = min(def_stop_pct, policy.etf_stop_loss_pct) if parsed_pick.is_etf else def_stop_pct
-        eff_tp_buy = min(policy.take_profit_pct, policy.etf_take_profit_pct) if parsed_pick.is_etf else policy.take_profit_pct
-        sl_px = round(px * (1.0 - eff_stop_buy / 100.0), dec)
-        tp_px = round(px * (1.0 + eff_tp_buy / 100.0), dec)
+        sl_px, tp_px = entry_levels(px, parsed_pick.is_etf, policy)
         meta_tag = (
             f" · Meta-Alpha 5维共振看多({float(msig.get('expected_return_pct') or 0):+.1f}%)"
             if boost_mult > 1.0 and msig
@@ -1622,7 +1627,7 @@ def run_auto_quant_rebalance(
     final_snapshot = get_account_snapshot(account_id)
 
     return {
-        **({"intraday_guard": guard} if intraday_preview and dry_run else {}),
+        **({"intraday_guard": guard, "intraday_picks": top_picks} if intraday_preview and dry_run else {}),
         "dry_run": dry_run,
         "rebalance_mode": mode,
         "model_type": model_type,

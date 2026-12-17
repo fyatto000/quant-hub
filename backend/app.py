@@ -1427,6 +1427,7 @@ def _workbench_only(request: Request):
 
 
 class IntradayOptions(BaseModel):
+    pool_id: Literal["ashare_core", "mixed_all", "etf_core"] | None = None
     account_id: int = Field(ge=1)
     mode: Literal["advice", "confirm", "auto"]
     limit: int = Field(6, ge=1, le=30)
@@ -1447,7 +1448,7 @@ def intraday_start(request: Request, req: IntradayOptions):
     if req.mode == "auto" and not req.acknowledge_auto:
         raise HTTPException(status_code=400, detail="请明确确认启动全自动模拟交易")
     try:
-        intraday.configure(req.account_id, req.mode, req.limit, req.cooldown, req.revision)
+        intraday.configure(req.account_id, req.mode, req.limit, req.cooldown, req.revision, req.pool_id)
         return intraday.overview()
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
