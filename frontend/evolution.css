@@ -51,3 +51,8 @@ body:has(#evo-dialog[open]) {overflow:hidden}
   #evo-mode {flex-basis:100%}
   #evo-run {flex:1}
 }
+
+#quote-modes {display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin:14px 0 8px;font-size:13px}
+#quote-modes button[aria-pressed=true] {color:#ffe1a6;background:#d9b26021;border-color:#d9b26099}
+#quote-mode-state {color:#ceb990}
+.evo-issue {color:#f7c7ae;line-height:1.65;font-size:12px;border-left:2px solid #d78965;padding:6px 10px;overflow-wrap:anywhere;margin:6px 0;background:#d789650a}

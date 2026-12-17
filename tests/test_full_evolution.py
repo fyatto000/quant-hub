@@ -20,6 +20,7 @@ class EvolutionTests(TestCase):
         self.enterContext(patch.multiple(ops, DATA_DIR=root, DB_PATH=db, init_db=lambda:None))
         with closing(sqlite3.connect(db)) as c:
             c.execute("CREATE TABLE app_meta(key TEXT PRIMARY KEY,value TEXT)")
+            c.execute("CREATE TABLE paper_positions(account_id INTEGER, canonical_key TEXT, total_qty INTEGER)")
         self.now = datetime(2026, 12, 16, 15, 15, tzinfo=CST)
         self.clock = self.enterContext(patch.object(ops, "datetime"))
         self.clock.now.return_value = self.now

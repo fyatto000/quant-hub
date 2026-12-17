@@ -3376,13 +3376,15 @@ function riskOverlayHtml(r) {
 }
 
 function marketQualityHtml(data) {
-  const source = s => ({sina:"新浪",tencent:"腾讯"})[s] || "—";
+  const source = s => ({sina:"新浪",tencent:"腾讯",akshare_em:"东方财富",tdx:"通达信",yfinance:"Yahoo Finance"})[s] || "—";
   const stats = [["研究股票池",data.size],["双源价格通过",data.confirmed],["单源待核",data.single],
     ["需拦截或补齐",data.blocked],["有提示",data.warnings],["旧缓存单位已修正",data.corrected]];
   const rows = data.rows.map(row=>{
     const c = row.check;
     const result = row.errors.length ? "拦截" : c ? "通过" : "单源";
     const notes = [...row.errors,...row.notes];
+    for (const [name, msg] of Object.entries(row.attempts || {})) notes.push(name + " · " + msg);
+    if (row.route) notes.push("本次采用 " + row.route);
     if (row.corrected_volume) notes.push("已换算为股");
     return `<tr><td>${escapeHtml(row.symbol)}</td><td>${source(row.source)}</td>
       <td>${row.close == null ? "—" : Number(row.close).toFixed(2)}</td>
@@ -3402,7 +3404,7 @@ async function updateMarketQuality(online=false) {
   const local = $("quality-local"), cross = $("quality-cross"), status = $("quality-status");
   if (local.disabled || cross.disabled) return;
   local.disabled = cross.disabled = true;
-  status.textContent = online ? "正在补齐前复权行情并逐只请求第二来源…" : "正在检查本地日线…";
+  status.textContent = online ? "正在按启用的日线来源补齐并核验…" : "正在检查本地日线…";
   try {
     const res = await fetch("/api/quant/market-quality",{method:online ? "POST" : "GET"});
     const data = await res.json();
@@ -3835,6 +3837,14 @@ async function loadProviders() {
             .join("")
         : `<div class="muted">暂无已注册数据源。</div>`;
     ohlcvBox.innerHTML = renderRows(data.ohlcv);
+    const enabled = data.ohlcv.filter(p => p.enabled);
+    const overseas = enabled.some(p => p.id === "yfinance");
+    const mode = enabled.length === data.ohlcv.length ? "mixed" : overseas && enabled.length === 1 ?
+      "overseas" : !overseas && enabled.length === data.ohlcv.length - 1 ? "domestic" : "custom";
+    for (const b of document.querySelectorAll("[data-source-mode]"))
+      b.setAttribute("aria-pressed", String(mode === b.dataset.sourceMode));
+    if ($("quote-mode-state")) $("quote-mode-state").textContent =
+      (mode === "custom" ? "自定义 · " : "") + "已启用 " + enabled.length + " 个日线源";
     fundBox.innerHTML = renderRows(data.fundamental);
   } catch {
     // ignore transient failure
@@ -6618,6 +6628,21 @@ function initEvents() {
   }
   $("btn-parquet-rebuild")?.addEventListener("click", rebuildParquetStore);
   $("btn-fund-sync")?.addEventListener("click", syncFundamentals);
+  $("quote-modes")?.addEventListener("click", async event => {
+    const mode = event.target.closest("[data-source-mode]")?.dataset.sourceMode;
+    if (!mode) return;
+    const buttons = document.querySelectorAll("[data-source-mode],.btn-toggle-provider");
+    buttons.forEach(b => b.disabled = true);
+    try {
+      const res = await fetch("/api/data/providers/ohlcv/mode/" + mode, {method:"POST"});
+      if (!res.ok) throw Error("切换未成功，请重新打开数据源管理核对");
+      await loadProviders();
+    } catch(err) {
+      $("quote-mode-state").textContent = err.message;
+    } finally {
+      buttons.forEach(b => b.disabled = false);
+    }
+  });
   $("btn-toggle-providers")?.addEventListener("click", () => {
     const panel = $("provider-registry-panel");
     if (!panel) return;

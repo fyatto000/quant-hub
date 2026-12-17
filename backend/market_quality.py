@@ -8,7 +8,8 @@ from uuid import uuid4
 
 import pandas as pd
 
-from . import research_history as history
+from . import research_history as history, adjusted_sources as sources
+from .quant_universe import KNOWN_NAMES
 from .bar_quality import validate
 from .config import DB_PATH, OHLCV_CACHE_DIR
 from .market_data import _fetch_sina_ohlcv, _fetch_tencent_ohlcv, parse_symbol, provider_registry
@@ -44,6 +45,8 @@ def _peer_quote(name, source, day):
     stock = parse_symbol(name)
     if source == "sina":
         frame = _fetch_sina_ohlcv(stock, 60)
+    elif source in ("yfinance", "tdx", "akshare_em"):
+        frame = history._source(stock, day, source)
     else:
         # A raw latest-day quote is sufficient for same-day price comparison only.
         # It is never injected into a research series.
@@ -53,7 +56,7 @@ def _peer_quote(name, source, day):
     same_day = frame.loc[dates == day]
     if len(same_day) != 1:
         raise ValueError("缺少唯一的同日收盘报价")
-    if dates.iloc[-1] > day and frame.attrs.get("price_basis") == "qfq":
+    if dates.iloc[-1] > day and frame.attrs.get("price_basis") in ("qfq","auto_adjust"):
         raise ValueError("对照源已按后续交易日复权")
     return same_day.iloc[0]
 
@@ -100,8 +103,13 @@ def require_uncontested(name, *days):
 
 
 def scheduled():
-    result = inspect(True)
-    return {key: result[key] for key in ("day", "size", "confirmed", "blocked", "warnings", "single")}
+    result = inspect(True, reuse=True)
+    summary = {key: result[key] for key in ("day", "size", "confirmed", "blocked", "warnings", "single", "mode")}
+    summary["issues"] = [{k:r.get(k) for k in ("symbol","name","source","errors","attempts","enabled")}
+                         for r in result["rows"] if r["errors"]]
+    summary["recovered"] = [dict(symbol=r["symbol"], name=r["name"], via=r["route"])
+                            for r in result["rows"] if r.get("route") and r.get("attempts") and not r["errors"]]
+    return summary
 
 
 def _matching(checks, name, frame):
@@ -115,7 +123,7 @@ def require_clean(frames, day):
     failures = []
     for name, frame in frames.items():
         issues, _ = _issues(frame)
-        check = _matching(checks, name, frame)
+        check = checks.get(name)
         if check and check["conflict"]:
             issues.append("同日多源行情冲突")
         if issues:
@@ -124,17 +132,26 @@ def require_clean(frames, day):
         raise ValueError(f"行情质检拦截 {len(failures)} 只，未缩减股票池。{failures[0]}")
 
 
-def _inspect(name, day, now, online, network, checks):
-    row = {"symbol": name, "errors": [], "notes": [], "check": None}
+def _inspect(name, day, now, online, network, checks, enabled=(), reuse=False):
+    row = {"symbol": name, "name": KNOWN_NAMES.get(name[-6:], name[-6:]),
+           "errors": [], "notes": [], "check": None, "attempts": {},
+           "enabled": [sources.LABELS[k] for k in enabled]}
     try:
-        frame = history._load(name, day, network) if online else history.cached_frame(name, day)
+        frame = history._load(name, day, network, enabled=enabled) if online else history.cached_frame(name, day)
+    except history.HistoryUnavailable as exc:
+        row["attempts"] = exc.attempts
+        row["errors"].append("未取得完整的当日复权日线")
+        return row
     except FileNotFoundError:
         row["errors"].append("缺少本地前复权长样本")
         return row
     except (ValueError, KeyError, OSError, TypeError) as exc:
         row["errors"].append(str(exc)[:140])
         return row
+    row.update(attempts=frame.attrs.get("attempts", {}), route=frame.attrs.get("route"))
     issues, notes = _issues(frame)
+    if frame.attrs.get("yahoo_note"):
+        notes.append(frame.attrs["yahoo_note"])
     source = frame.provider.iloc[-1]
     quote = frame.iloc[-1]
     row.update(source=source, bars=len(frame), close=float(quote.close), errors=issues, notes=notes,
@@ -150,15 +167,28 @@ def _inspect(name, day, now, online, network, checks):
         except (ValueError, KeyError, IndexError, OSError, AttributeError):
             notes.append("日常缓存无法比对")
     check = _matching(checks, name, frame)
-    if online:
-        other = "sina" if source == "tencent" else "tencent"
-        if other not in network:
-            notes.append("对照源关闭或冷却中")
-        else:
+    saved = checks.get(name)
+    # A source switch or a failed peer request cannot erase an unresolved conflict.
+    if check and enabled and check["secondary"] not in enabled and not check["conflict"]:
+        check = None
+    if online and not (reuse and check and not check["conflict"] and not issues):
+        peers = [p for p in ("sina", "tencent", "akshare_em", "tdx", "yfinance")
+                 if p != source and p in network]
+        for other in peers:
             try:
                 check = _compare(frame, _peer_quote(name, other, day), other, now)
-            except Exception:
-                notes.append("对照未更新，保留同版本核验" if check else "对照不可用或日期不符")
+                break
+            except Exception as exc:
+                row["attempts"]["对照·" + sources.LABELS[other]] = history._reason(exc)
+        else:
+            if len(enabled) != 1:
+                notes.append("未取得新的同日对照")
+    if check and check["conflict"]:
+        row["attempts"]["对照"] = (f"{sources.LABELS.get(check['secondary'], check['secondary'])} "
+                                 f"收盘 {check['peer_close']}，主源 {sources.LABELS.get(source, source)} "
+                                 f"收盘 {row['close']}")
+    if not check and saved and saved.get("conflict"):
+        issues.append("此前多源冲突未复核，不能按单源放行")
     row["check"] = check
     if check:
         if check["conflict"]:
@@ -168,7 +198,7 @@ def _inspect(name, day, now, online, network, checks):
     return row
 
 
-def inspect(online=False):
+def inspect(online=False, *, reuse=False):
     if not _LOCK.acquire(blocking=False):
         raise ValueError("行情质检进行中，请稍后重试")
     try:
@@ -183,16 +213,22 @@ def inspect(online=False):
                 raise
             saved = {}
         checks = saved.get("checks", {}) if saved.get("day") == str(day) else {}
-        network = {p["id"] for p in provider_registry.list_providers()["ohlcv"]
-                   if p["enabled"] and not p["in_cooldown"]} if online else set()
+        enabled = history.enabled_sources() if online else ()
+        network = history.available_sources() if online else ()
+        foreign = "yfinance" in enabled
+        mode = ("混合" if len(enabled) > 1 else "仅海外") if foreign else ("仅国内" if enabled else "本地")
         names = [parse_symbol(s).canonical_key for s in history.get_pool_symbols("ashare_peer")]
         with ThreadPoolExecutor(max_workers=3) as pool:
-            rows = list(pool.map(lambda name: _inspect(name, day, now, online, network, checks), names))
+            rows = list(pool.map(lambda name: _inspect(name, day, now, online, network, checks, enabled, reuse), names))
         if online:
             if datetime.now(CST).date() != day:
                 raise ValueError("核对跨日，未写入本次结果")
             # A failed retry must never erase an already known conflict.
-            checks.update({r["symbol"]: r["check"] for r in rows if r["check"]})
+            for row in rows:
+                if row["check"]:
+                    checks[row["symbol"]] = row["check"]
+                elif not checks.get(row["symbol"], {}).get("conflict"):
+                    checks.pop(row["symbol"], None)
             REPORT.parent.mkdir(parents=True, exist_ok=True)
             tmp = REPORT.with_suffix(f".{uuid4().hex}.tmp")
             try:
@@ -202,7 +238,7 @@ def inspect(online=False):
             finally:
                 tmp.unlink(missing_ok=True)
         rows.sort(key=lambda r: (not r["errors"], not r["notes"], bool(r["check"]), r["symbol"]))
-        return {"day": str(day), "online": online, "size": len(rows), "rows": rows,
+        return {"day": str(day), "online": online, "mode": mode, "size": len(rows), "rows": rows,
                 "blocked": sum(bool(r["errors"]) for r in rows),
                 "corrected": sum(bool(r.get("corrected_volume")) for r in rows),
                 "warnings": sum(bool(r["notes"]) for r in rows),

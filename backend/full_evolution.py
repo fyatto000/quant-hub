@@ -54,6 +54,13 @@ def _progress(day, attempt, steps, current=None, **extra):
 
 
 def _retry(steps, finished, attempt, day):
+    quality = steps.get("market_quality", {})
+    # A lagging close can arrive between model retries. Keep checking just
+    # incomplete inputs while the workbench is open, never across trading days.
+    if (not quality.get("ok", True) and not quality.get("exhausted")
+            and quality.get("summary", {}).get("blocked") and attempt <= 24):
+        when = finished + timedelta(minutes=5 if attempt <= 3 else 15)
+        return when.isoformat(timespec="seconds") if str(when.date()) == day else None
     if attempt > len(DELAYS) or not any(not x["ok"] and not x.get("blocked_by")
             and not x.get("exhausted") for x in steps.values()):
         return None
@@ -64,6 +71,30 @@ def _retry(steps, finished, attempt, day):
 def _watchlist():
     from .review_db import list_watchlist
     return sorted(x["canonical_key"] for x in list_watchlist())
+
+
+def _unaffected(key, steps):
+    """Only independent read/valuation steps may proceed on a known, disjoint scope."""
+    quality = steps.get("market_quality", {})
+    if quality.get("ok") or key not in ("paper_mtm", "conditions"):
+        return False
+    summary = quality.get("summary") or {}
+    blocked = {x.get("symbol") for x in summary.get("issues", [])}
+    if not blocked or None in blocked or len(blocked) != summary.get("blocked"):
+        return False
+    if key == "conditions":
+        from .quant_universe import get_pool_symbols
+        from .market_data import parse_symbol
+        core = {parse_symbol(s).canonical_key for s in get_pool_symbols("ashare_core")}
+        return core.isdisjoint(blocked)
+    from contextlib import closing
+    import sqlite3
+    try:
+        with closing(ops._connect()) as c:
+            held = {r[0] for r in c.execute("SELECT canonical_key FROM paper_positions WHERE total_qty>0")}
+        return held.isdisjoint(blocked)
+    except sqlite3.Error:
+        return False
 
 
 def run(cfg, trigger):
@@ -123,7 +154,7 @@ def run(cfg, trigger):
         if key in steps:
             continue
         blocked = [p for p in DEPENDENCIES[key] if not steps[p]["ok"]]
-        if blocked:
+        if blocked and not _unaffected(key, steps):
             steps[key] = dict(ok=False, blocked_by=blocked, error="前置任务未通过", elapsed_ms=0)
             continue
         if str(_now().date()) != day:

@@ -234,33 +234,34 @@ def resolve_chinese_name(parsed: ParsedSymbol, fallback_name: str | None = None)
         return name
     if parsed.canonical_key in _NAME_CACHE:
         return _NAME_CACHE[parsed.canonical_key]
-    try:
-        with httpx.Client(trust_env=False, timeout=4.0, headers=_EM_HEADERS) as client:
-            resp = client.get(
-                "https://searchapi.eastmoney.com/api/suggest/get",
-                params={
-                    "input": parsed.code,
-                    "type": "14",
-                    "token": "D43BF722C8E33BDC906FB84D85E326E8",
-                    "count": "6",
-                },
-            )
-        if resp.status_code == 200:
-            rows = resp.json().get("QuotationCodeTable", {}).get("Data") or []
-            target_mkt = "1" if parsed.venue == "XSHG" else "0"
-            for row in rows:
-                if (
-                    str(row.get("Code") or "").strip() == parsed.code
-                    and str(row.get("MktNum") or "").strip() == target_mkt
-                ):
-                    name = str(row.get("Name") or "").strip()
-                    if _is_valid_display_name(name, parsed.code):
-                        _NAME_CACHE[parsed.canonical_key] = name
-                        return name
-    except Exception:
-        pass
+    if provider_registry.available_ohlcv("akshare_em"):
+        try:
+            with httpx.Client(trust_env=False, timeout=4.0, headers=_EM_HEADERS) as client:
+                resp = client.get(
+                    "https://searchapi.eastmoney.com/api/suggest/get",
+                    params={
+                        "input": parsed.code,
+                        "type": "14",
+                        "token": "D43BF722C8E33BDC906FB84D85E326E8",
+                        "count": "6",
+                    },
+                )
+            if resp.status_code == 200:
+                rows = resp.json().get("QuotationCodeTable", {}).get("Data") or []
+                target_mkt = "1" if parsed.venue == "XSHG" else "0"
+                for row in rows:
+                    if (
+                        str(row.get("Code") or "").strip() == parsed.code
+                        and str(row.get("MktNum") or "").strip() == target_mkt
+                    ):
+                        name = str(row.get("Name") or "").strip()
+                        if _is_valid_display_name(name, parsed.code):
+                            _NAME_CACHE[parsed.canonical_key] = name
+                            return name
+        except Exception:
+            pass
 
-    tx_name = _fetch_tencent_name(parsed)
+    tx_name = _fetch_tencent_name(parsed) if provider_registry.available_ohlcv("tencent") else None
     if tx_name:
         _NAME_CACHE[parsed.canonical_key] = tx_name
         return tx_name
@@ -699,7 +700,7 @@ def _probe_fast_tdx_host(candidates: list[tuple[str, int]], max_probe: int = 16)
     return [hp for _, hp in hits]
 
 
-def _fetch_tdx_ohlcv(parsed: ParsedSymbol, lookback_days: int) -> pd.DataFrame:
+def _fetch_tdx_ohlcv(parsed: ParsedSymbol, lookback_days: int, *, strict: bool = False) -> pd.DataFrame:
     if parsed.venue not in ("XSHG", "XSHE"):
         return pd.DataFrame()
     market = 1 if parsed.venue == "XSHG" else 0
@@ -775,6 +776,11 @@ def _fetch_tdx_ohlcv(parsed: ParsedSymbol, lookback_days: int) -> pd.DataFrame:
             if 50.0 <= med_ratio <= 200.0:
                 raw["volume"] = raw["volume"] * 100.0
 
+    if strict:
+        validate_bars(raw)
+        if not xdxr_known or any(ev.get("category") == 1 and
+                                 not all(ev.get(k) for k in ("year", "month", "day")) for ev in xdxr):
+            raise ValueError("通达信除权资料不完整")
     if not parsed.is_index and xdxr:
         raw = _apply_tdx_qfq(raw, xdxr)
     out = _clean_ohlcv_df(raw)
@@ -895,46 +901,49 @@ def _fetch_live_intraday_bar(parsed: ParsedSymbol) -> dict[str, Any] | None:
     q_sym = f"{prefix}{parsed.code}"
     today_str = datetime.now(CST).strftime("%Y-%m-%d")
 
-    # 1. Tencent real-time quote
-    try:
-        resp = httpx.get(
-            f"https://qt.gtimg.cn/q={q_sym}",
-            headers={**_EM_HEADERS, "Referer": "https://gu.qq.com/"},
-            timeout=2.5,
-            trust_env=False,
-        )
-        if resp.status_code == 200:
-            text = resp.content.decode("gbk", errors="ignore")
-            m = re.search(r'"([^"]+)"', text)
-            if m:
-                parts = m.group(1).split("~")
-                if len(parts) > 37:
-                    dt_raw = str(parts[30] or "")[:8]
-                    bar_dt = (
-                        f"{dt_raw[:4]}-{dt_raw[4:6]}-{dt_raw[6:8]}"
-                        if len(dt_raw) == 8 and dt_raw.isdigit()
-                        else ""
-                    )
-                    close_px = float(parts[3] or 0.0)
-                    if bar_dt == today_str and close_px > 0:
-                        open_px = float(parts[5] or 0.0) or close_px
-                        high_px = float(parts[33] or 0.0) or max(open_px, close_px)
-                        low_px = float(parts[34] or 0.0) or min(open_px, close_px)
-                        vol_raw = float(parts[6] or 0.0)
-                        vol_val = vol_raw * (100.0 if (not parsed.is_index and not parsed.is_etf) else 1.0)
-                        amt_val = 0.0 if parsed.is_index else float(parts[37] or 0.0) * 1e4
-                        return {
-                            "date": bar_dt,
-                            "open": open_px,
-                            "high": max(high_px, open_px, close_px),
-                            "low": min(low_px, open_px, close_px),
-                            "close": close_px,
-                            "volume": max(0.0, vol_val),
-                            "amount": max(0.0, amt_val),
-                        }
-    except Exception:
-        pass
+    if provider_registry.available_ohlcv("tencent"):
+        # 1. Tencent real-time quote
+        try:
+            resp = httpx.get(
+                f"https://qt.gtimg.cn/q={q_sym}",
+                headers={**_EM_HEADERS, "Referer": "https://gu.qq.com/"},
+                timeout=2.5,
+                trust_env=False,
+            )
+            if resp.status_code == 200:
+                text = resp.content.decode("gbk", errors="ignore")
+                m = re.search(r'"([^"]+)"', text)
+                if m:
+                    parts = m.group(1).split("~")
+                    if len(parts) > 37:
+                        dt_raw = str(parts[30] or "")[:8]
+                        bar_dt = (
+                            f"{dt_raw[:4]}-{dt_raw[4:6]}-{dt_raw[6:8]}"
+                            if len(dt_raw) == 8 and dt_raw.isdigit()
+                            else ""
+                        )
+                        close_px = float(parts[3] or 0.0)
+                        if bar_dt == today_str and close_px > 0:
+                            open_px = float(parts[5] or 0.0) or close_px
+                            high_px = float(parts[33] or 0.0) or max(open_px, close_px)
+                            low_px = float(parts[34] or 0.0) or min(open_px, close_px)
+                            vol_raw = float(parts[6] or 0.0)
+                            vol_val = vol_raw * (100.0 if (not parsed.is_index and not parsed.is_etf) else 1.0)
+                            amt_val = 0.0 if parsed.is_index else float(parts[37] or 0.0) * 1e4
+                            return {
+                                "date": bar_dt,
+                                "open": open_px,
+                                "high": max(high_px, open_px, close_px),
+                                "low": min(low_px, open_px, close_px),
+                                "close": close_px,
+                                "volume": max(0.0, vol_val),
+                                "amount": max(0.0, amt_val),
+                            }
+        except Exception:
+            pass
 
+    if not provider_registry.available_ohlcv("sina"):
+        return None
     # 2. Sina real-time quote fallback
     try:
         resp2 = httpx.get(
@@ -1015,6 +1024,12 @@ def _active_ohlcv_cache_ttl() -> float:
     return _OHLCV_CACHE_TTL
 
 
+def clear_source_caches():
+    _OHLCV_CACHE.clear()
+    _LAST_DATA_SOURCE.clear()
+    _INDEX_CACHE.clear()
+
+
 def get_last_data_source(canonical_key: str) -> str | None:
     return _LAST_DATA_SOURCE.get(canonical_key)
 
@@ -1022,6 +1037,13 @@ def get_last_data_source(canonical_key: str) -> str | None:
 def _fetch_yfinance_provider(parsed: ParsedSymbol, lookback_days: int) -> tuple[str | None, pd.DataFrame]:
     if not parsed.yahoo_symbol:
         return None, pd.DataFrame()
+    if not parsed.is_index:
+        from .adjusted_sources import yahoo
+        try:
+            return None, yahoo(parsed, max(lookback_days, 260))
+        except (ValueError, KeyError, TypeError, IndexError, httpx.HTTPError):
+            # The legacy Yahoo client handles intraday gaps and incomplete sessions.
+            pass
     yf_name, yf_df = _fetch_yfinance_ohlcv(parsed, lookback_days)
     if len(yf_df) < 10 and parsed.is_index:
         return yf_name, pd.DataFrame()
@@ -1181,24 +1203,25 @@ def get_benchmark_index_info(parsed: ParsedSymbol, latest_etf_close: float) -> d
     else:
         idx_close = None
         idx_date = ""
-        # 1. Fast domestic quote via Tencent (works without proxy)
-        try:
-            prefix = "sh" if canonical_idx.startswith("XSHG:") else "sz"
-            q_sym = f"{prefix}{canonical_idx.split(':')[1]}"
-            r = httpx.get(
-                f"https://qt.gtimg.cn/q={q_sym}",
-                headers={**_EM_HEADERS, "Referer": "https://gu.qq.com/"},
-                timeout=2.5,
-                trust_env=False,
-            )
-            if r.status_code == 200 and "~" in r.text:
-                parts = r.text.split("~")
-                if len(parts) > 31 and float(parts[3] or 0) > 0:
-                    idx_close = float(parts[3])
-                    raw_dt = str(parts[30] or "")[:8]
-                    idx_date = f"{raw_dt[:4]}-{raw_dt[4:6]}-{raw_dt[6:8]}" if len(raw_dt) == 8 else datetime.now(CST).strftime("%Y-%m-%d")
-        except Exception:
-            idx_close = None
+        if provider_registry.available_ohlcv("tencent"):
+            # 1. Fast domestic quote via Tencent (works without proxy)
+            try:
+                prefix = "sh" if canonical_idx.startswith("XSHG:") else "sz"
+                q_sym = f"{prefix}{canonical_idx.split(':')[1]}"
+                r = httpx.get(
+                    f"https://qt.gtimg.cn/q={q_sym}",
+                    headers={**_EM_HEADERS, "Referer": "https://gu.qq.com/"},
+                    timeout=2.5,
+                    trust_env=False,
+                )
+                if r.status_code == 200 and "~" in r.text:
+                    parts = r.text.split("~")
+                    if len(parts) > 31 and float(parts[3] or 0) > 0:
+                        idx_close = float(parts[3])
+                        raw_dt = str(parts[30] or "")[:8]
+                        idx_date = f"{raw_dt[:4]}-{raw_dt[4:6]}-{raw_dt[6:8]}" if len(raw_dt) == 8 else datetime.now(CST).strftime("%Y-%m-%d")
+            except Exception:
+                idx_close = None
 
         # 2. Fallback to domestic/cached OHLCV pipeline (Tencent/EM/TDX)
         if idx_close is None or idx_close <= 0:
@@ -1212,7 +1235,7 @@ def get_benchmark_index_info(parsed: ParsedSymbol, latest_etf_close: float) -> d
         # 3. Last-resort Yahoo Finance fallback (skip when Yahoo is in domestic cooldown)
         if (idx_close is None or idx_close <= 0) and (
             time.time() >= _YAHOO_GLOBAL_COOLDOWN_UNTIL
-            and not provider_registry.is_in_cooldown("ohlcv", "yfinance")
+            and provider_registry.available_ohlcv("yfinance")
         ):
             try:
                 hist = yf.Ticker(yahoo_sym).history(period="5d", interval="1d", timeout=5)

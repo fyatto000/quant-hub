@@ -31,6 +31,9 @@ def incomplete(key, summary):
         field, label = conditions[key]
         count = summary.get(field, 0)
         if count:
+            if key == "market_quality" and summary.get("issues"):
+                first = summary["issues"][0]
+                return f"{label} {count} 项 · {first.get('name', '')} {first.get('symbol', '')}"
             return f"{label} {count} 项"
     if key == "sentiment" and not summary.get("limits_reconciled"):
         return "涨跌停数据尚未完成核对"

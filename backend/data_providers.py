@@ -153,6 +153,33 @@ class DataProviderRegistry:
             ]
         return {"ohlcv": ohlcv_list, "fundamental": fund_list}
 
+    def available_ohlcv(self, provider_id):
+        with self._lock:
+            p = self._ohlcv.get(provider_id)
+            return bool(p and p.enabled and time.time() >= p.cooldown_until)
+
+    def set_ohlcv_mode(self, mode):
+        if mode not in ("domestic", "overseas", "mixed"):
+            raise ValueError("未知日线来源范围")
+        with self._lock:
+            previous = {k: p.enabled for k, p in self._ohlcv.items()}
+            domestic = {"tdx", "tencent", "sina", "akshare_em"}
+            selected = domestic if mode == "domestic" else {"yfinance"}
+            if mode == "mixed":
+                selected = domestic | {"yfinance"}
+            if not selected.intersection(self._ohlcv):
+                raise ValueError("所选范围暂无可用提供方")
+            try:
+                for k, p in self._ohlcv.items():
+                    p.enabled = k in selected
+                self._save_overrides_locked()
+            except Exception:
+                for k, p in self._ohlcv.items():
+                    p.enabled = previous[k]
+                raise
+            for k, p in self._ohlcv.items():
+                self._overrides["ohlcv"][k] = dict(enabled=p.enabled, priority=p.priority)
+
     def set_provider_enabled(self, kind: str, provider_id: str, enabled: bool) -> dict[str, Any]:
         if kind not in ("ohlcv", "fundamental"):
             raise ValueError(f"Unsupported provider kind: {kind}")
@@ -244,10 +271,7 @@ class DataProviderRegistry:
         fallback_name: str | None = None
 
         for p in providers:
-            # Skip overseas Yahoo Finance whenever a domestic feed already returned valid A-share/ETF/index bars
-            # (_patch_intraday_bar_if_needed will patch today's bar domestically in <0.2s).
-            if p.id == "yfinance" and candidates and getattr(parsed, "venue", None) in ("XSHG", "XSHE", "BJSE"):
-                continue
+            # A stale domestic series must not prevent an enabled newer fallback.
             t0 = time.perf_counter()
             try:
                 p_name, df = p.fetcher(parsed, lookback_days)

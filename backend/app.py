@@ -617,10 +617,22 @@ def list_data_providers():
     return provider_registry.list_providers()
 
 
+@app.post("/api/data/providers/ohlcv/mode/{mode}")
+def set_ohlcv_mode(mode: Literal["domestic", "overseas", "mixed"], request: Request):
+    from .market_data import clear_source_caches
+    _workbench_only(request)
+    provider_registry.set_ohlcv_mode(mode)
+    clear_source_caches()
+    return provider_registry.list_providers()
+
+
 @app.post("/api/data/providers/{kind}/{provider_id}/toggle")
 def toggle_data_provider(kind: str, provider_id: str, req: ProviderToggleRequest):
     try:
         updated = provider_registry.set_provider_enabled(kind, provider_id, req.enabled)
+        if kind == "ohlcv":
+            from .market_data import clear_source_caches
+            clear_source_caches()
         return {"provider": updated, "providers": provider_registry.list_providers()}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

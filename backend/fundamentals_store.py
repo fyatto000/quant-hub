@@ -304,6 +304,7 @@ def sync_pool_fundamentals(
     symbols: list[str] | None = None,
     force_refresh: bool = False,
     store_path: Path = FUNDAMENTALS_PARQUET_PATH,
+    *, require_industry: bool = False,
 ) -> dict[str, Any]:
     """Fetch equity fundamentals via DataProviderRegistry, assess risk/quality, and upsert into Parquet."""
     t0 = time.perf_counter()
@@ -348,6 +349,12 @@ def sync_pool_fundamentals(
     for p in need_fetch:
         key = p.canonical_key
         raw_rec = fetched_map.get(key) or {"symbol": key, "is_etf": p.is_etf, "is_index": p.is_index}
+        if require_industry:
+            # Never replace a previously known classification with a fresh placeholder.
+            industry = raw_rec.get("industry")
+            if (not raw_rec.get("source") or raw_rec["source"] == "stub"
+                    or not isinstance(industry, str) or industry.strip() in ("", "-", "--", "未知", "其他")):
+                continue
         assessed = compute_fundamental_assessment(raw_rec)
         code = key.split(":")[-1]
         disp_name = assessed.get("name") or KNOWN_NAMES.get(code, code)

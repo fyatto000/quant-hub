@@ -65,7 +65,7 @@
     const today=date.value===data.today, active=today && data.active;
     const count=plan.filter(k=>steps[k]?.ok).length;
     const complete=!!r.finished_at && !r.fail_count;
-    const done=plan.filter(k=>steps[k]).length;
+    const waiting=plan.filter(k=>steps[k]?.blocked_by).length;
     const failed=plan.filter(k=>steps[k] && !steps[k].ok && !steps[k].blocked_by).length;
     const title=active||busy ? (r.current?"正在执行 · "+label(r.current):"执行中") :
       r.running ? "已暂停 · 可接续" : complete ? "进化完成" : failed ? "需检查 "+failed+" 项" :
@@ -73,10 +73,10 @@
     by("evo-state").textContent=title;
     by("evo-number").textContent= count+" / "+plan.length+" 成功";
     by("evo-bar").max=plan.length || 1;
-    by("evo-bar").value=done;
-    const info=[r.finished_at && r.finished_at.slice(11,19)+" 完成",
+    by("evo-bar").value=count;
+    const info=[r.finished_at && r.finished_at.slice(11,19)+(complete?" 完成":" 本轮结束"),
       r.elapsed_ms!=null && (r.elapsed_ms/1000).toFixed(1)+" 秒",r.reused_count && "沿用 "+r.reused_count+" 项",
-      r.retry_at && today && "下次补跑 "+r.retry_at.slice(11,16)].filter(Boolean);
+      waiting && "等待 "+waiting+" 项",r.retry_at && today && "下次补跑 "+r.retry_at.slice(11,16)].filter(Boolean);
     by("evo-note").textContent=message || info.join(" · ") || (today?
       (data.scheduled?"定时 "+data.time+" · ":"")+"交易日 15:10 后可执行，请保持工作台打开":"请选择其他日期");
     const box=by("evo-list");
@@ -84,10 +84,19 @@
       const s=steps[key], running=active && r.current===key;
       const status=running?"执行中":s?.reused && s.ok?"沿用":s?.ok?"完成":s?.blocked_by?"等待":s?.exhausted?"需核对":s?"失败":"待执行";
       const detail=s?.blocked_by?"等待"+s.blocked_by.map(label).join("、"):s?.error||s?.summary?.action||"";
+      const q = key === "market_quality" ? s?.summary : null;
+      const issues = (q?.issues || []).map(row => {
+        const sources = Object.entries(row.attempts || {}).map(([src,why]) => src + " · " + why);
+        return '<div class="evo-issue"><b>' + esc(row.name+" "+row.symbol) + '</b> ' +
+          esc((row.errors || []).join("、")) + "<br>" +
+          esc(sources.join(" ｜ ") || (row.enabled || []).join("、")) + "</div>";
+      }).join("");
+      const fixes = (q?.recovered || []).slice(0,3).map(row =>
+        "<p>" + esc(row.name+" "+row.symbol+" · 已通过"+row.via+"补齐") + "</p>").join("");
       const time=s?.elapsed_ms!=null&&!s.blocked_by?(s.elapsed_ms/1000).toFixed(1)+" 秒":"";
       return `<div class="evo-step" data-kind="${running?"active":s?.ok?"ok":s&&!s.blocked_by?"error":"idle"}">
         <small>${String(i+1).padStart(2,"0")}</small>
-        <div><b>${esc(label(key))}</b>${detail?`<p>${esc(detail)}</p>`:""}</div>
+        <div><b>${esc(label(key))}</b>${detail?`<p>${esc(detail)}</p>`:""}${issues}${fixes}</div>
         <small>${time}</small><strong>${status}</strong></div>`;
     }).join("");
     if (html!==box.innerHTML) {

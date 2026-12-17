@@ -97,6 +97,27 @@ def _analysis(day, picks):
     return dict(action=f"5 日 AI 研判 · 新增 {saved} 条", created=saved)
 
 
+def _refresh_held_fundamentals(account):
+    """Refresh only missing/stale classifications before the after-close dry run."""
+    from .fundamentals_store import sync_pool_fundamentals
+    from .portfolio_risk import classifications
+
+    held = {row[0] for row in _rows(
+        "SELECT canonical_key FROM paper_positions WHERE account_id=? AND total_qty>0", (account,))}
+    if not held:
+        return 0
+    groups, _ = classifications(held)
+    missing = sorted(held - groups.keys())
+    if not missing:
+        return 0
+    result = sync_pool_fundamentals(symbols=missing, force_refresh=True, require_industry=True)
+    groups, _ = classifications(missing)
+    unresolved = sorted(set(missing) - groups.keys())
+    if unresolved:
+        raise ValueError("调仓预览未通过，持仓行业或基本面补齐失败：" + "、".join(unresolved))
+    return result["fetched"]
+
+
 def _paper(day, options, execute):
     from .paper_trading import run_auto_quant_rebalance
     accounts = ops.list_paper_accounts()
@@ -117,6 +138,7 @@ def _paper(day, options, execute):
                              AND substr(created_at,1,10)=? LIMIT 1""", (account, day))
         if existing:
             return dict(action=f"当日已有模拟调仓记录 #{existing[0][0]}，未重复委托")
+    refreshed = 0 if execute else _refresh_held_fundamentals(account)
     r = run_auto_quant_rebalance(account_id=account, pool_id="ashare_core", top_n=4,
                                   model_type="prism_moe", dry_run=not execute)
     if not execute and (not r["data_freshness_ok"] or not r["mtm_refreshed"]):
@@ -125,6 +147,8 @@ def _paper(day, options, execute):
     plan = [f"{x['name']} {x['side']} {x['qty']}" for x in r["sell_plan"] + r["buy_plan"]]
     text = f"模拟账户 #{account} · " + (f"成交 {count} 笔，拦截 {len(r['blocked'])} 笔" if execute
             else ("预览 " + "、".join(plan) if plan else "无需调仓"))
+    if refreshed:
+        text += f" · 补齐持仓基本面 {refreshed} 只"
     reason = "、".join(map(str, r["no_trade_reasons"][:2]))
     return dict(action=text + (" · " + reason if reason else ""), audit_id=r["audit_id"],
                 account_id=account, orders=count, plan=plan)
@@ -137,7 +161,7 @@ def perform(key, day, options, summaries):
         r = scheduled()
         if r["day"] != day or not r["size"]:
             raise ValueError("质检交易日或标的数量异常")
-        return dict(r, action=f"双源 {r['confirmed']} · 单源 {r['single']} · 拦截 {r['blocked']}")
+        return dict(r, action=f"{r.get('mode', '行情')} · 双源 {r['confirmed']} · 单源 {r['single']} · 拦截 {r['blocked']}")
     if key == "events":
         r = meta_alpha.auto_fetch_meta_events(use_ai=options["ai_events"])
         if not r["fetched_headlines"]:

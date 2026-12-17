@@ -548,3 +548,26 @@ test("board codes and search matches open the viewer without loading a stock", a
   await run('resolveAndLoadSearchInput("TDX:881334")');
   assert.deepEqual(opened,["880823","881334"]);
 });
+
+test("P18 shows source failures safely and excludes blocked steps from completed progress", async () => {
+  const {run,context,load} = loadPage();
+  context.clearTimeout = () => {};
+  context.setTimeout = () => {};
+  context.fetch = async () => ({ok:true,json:async()=>({
+    today:"2026-12-17",report:{selected:["market_quality","events","screen"],fail_count:2,
+      finished_at:"2026-12-17T16:00:00+08:00",steps:{
+        market_quality:{ok:false,error:"拦截 1 项",summary:{issues:[{
+          name:"中芯国际",symbol:"XSHG:688981",errors:["未更新"],attempts:{"新浪":"缺少当日行情<script>"}
+        }]}},events:{ok:true},screen:{ok:false,blocked_by:["market_quality"]}
+      }}
+  })});
+  load("evolution.js");
+  run('$("evo-dialog").showModal=function(){this.open=true};$("evo-history").onclick()');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(run('$("evo-bar").value'),1);
+  const html=run('$("evo-list").innerHTML');
+  assert.match(html,/中芯国际 XSHG:688981/);
+  assert.match(html,/新浪 · 缺少当日行情/);
+  assert.doesNotMatch(html,/<script>/);
+  assert.match(run('$("evo-note").textContent'),/等待 1 项/);
+});

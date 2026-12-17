@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="/static/terminal.css?v=stable2" />
   <link rel="stylesheet" href="/static/liquid.css?v=boards-1" />
   <link rel="stylesheet" href="/static/boards.css?v=boards-1" />
-  <link rel="stylesheet" href="/static/evolution.css?v=p16" />
+  <link rel="stylesheet" href="/static/evolution.css?v=p18" />
   <link rel="stylesheet" href="/static/intraday.css?v=p17b" />
   <script src="/static/motion.js?v=stable2" defer></script>
   <script src="/static/atlas.js?v=stable2" defer></script>
@@ -424,6 +424,14 @@
             <strong>🔌 可插拔数据源注册表（按优先级自动故障切换 &amp; 冷却保护）</strong>
             <span class="muted" style="font-size: 11px;">可随时启停数据源，变更立即持久化到本地</span>
           </div>
+          <div id="quote-modes" aria-label="日线行情范围">
+            <b>日线及盘后核验</b>
+            <button type="button" class="btn btn-secondary btn-xs" data-source-mode="domestic">仅国内</button>
+            <button type="button" class="btn btn-secondary btn-xs" data-source-mode="overseas">仅海外</button>
+            <button type="button" class="btn btn-secondary btn-xs" data-source-mode="mixed">混合</button>
+            <span id="quote-mode-state" role="status"></span>
+          </div>
+          <p class="muted">切换会更新下方 K 线源的启用状态，保留优先级。仅海外使用 Yahoo Finance。基本面、快讯、情绪、全球市场与盘中实时买卖盘另行取数。</p>
           <div class="provider-grid">
             <div>
               <div class="provider-col-title">K线行情源 (OHLCV)</div>
@@ -462,13 +470,13 @@
             <div class="muted">同业池 60 只 · 前复权日线 · 腾讯与新浪收盘核对</div></div>
           <div class="lab-actions">
             <button type="button" class="btn btn-secondary" id="quality-local">检查本地缓存</button>
-            <button type="button" class="btn btn-amber" id="quality-cross">收盘双源核验</button>
+            <button type="button" class="btn btn-amber" id="quality-cross">收盘行情核验</button>
           </div>
         </div>
         <div id="quality-status" class="lab-summary" role="status">本地检查不联网。交易日北京时间 15:10 后可补齐缓存并请求对照源。</div>
         <div id="quality-results"></div>
         <details class="lab-method"><summary>核验范围与拦截规则</summary>
-          核对同一交易日的开高低收和成交量。对照源不可用时保留已有同版本结论，无结论的标记为单源。
+          核对同一交易日的开高低收和成交量。单源需要通过完整性、复权及日期检查。已有冲突需重新取得独立对照才能解除。
           确认冲突时暂停相关收盘锁定和结算，并拦截该版本的长样本研究与影子记账。可在数据源恢复后重新核对。
           缓存单位修正只在读取时生效，不覆盖原始文件。
         </details>
@@ -1683,9 +1691,9 @@
       </main>
     </div>
   </dialog>
-  <script src="/static/app.js?v=p16"></script>
+  <script src="/static/app.js?v=p18"></script>
   <script src="/static/boards.js?v=boards-1"></script>
-  <script src="/static/evolution.js?v=p16"></script>
+  <script src="/static/evolution.js?v=p18"></script>
   <script src="/static/intraday.js?v=p17b"></script>
   <script src="/static/nebula_ui.js?v=boards-1"></script>
 </body>
