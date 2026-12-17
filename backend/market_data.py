@@ -1188,7 +1188,8 @@ def fetch_daily_ohlcv(
     df.attrs["price_basis"] = basis
     df.attrs["fallback_bar"] = fallback_bar
     _LAST_DATA_SOURCE[parsed.canonical_key] = best_src
-    _OHLCV_CACHE[cache_key] = (time.time(), parsed, name, df.copy(), best_src)
+    if not fallback_bar:
+        _OHLCV_CACHE[cache_key] = (time.time(), parsed, name, df.copy(), best_src)
     return parsed, name, df
 
 

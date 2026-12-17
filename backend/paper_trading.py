@@ -963,6 +963,13 @@ def mark_to_market(
         def _fetch_px(sym: str) -> tuple[str, float | None, float | None]:
             try:
                 _, _, df = fetch_daily_ohlcv(sym, lookback_days=40, force_refresh=force_refresh)
+                if not force_refresh and (
+                    df is None
+                    or df.empty
+                    or df.attrs.get("fallback_bar")
+                    or (expected_trade_date and str(df["date"].iloc[-1])[:10] != expected_trade_date)
+                ):
+                    _, _, df = fetch_daily_ohlcv(sym, lookback_days=40, force_refresh=True)
                 if df is not None and not df.empty:
                     bar_day = str(df["date"].iloc[-1])[:10]
                     require_uncontested(sym, bar_day)
