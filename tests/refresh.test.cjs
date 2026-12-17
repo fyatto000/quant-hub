@@ -571,3 +571,48 @@ test("P18 shows source failures safely and excludes blocked steps from completed
   assert.doesNotMatch(html,/<script>/);
   assert.match(run('$("evo-note").textContent'),/等待 1 项/);
 });
+
+test("mixed board and stock/ETF search keeps dropdown open instead of hijacking to board viewer", async () => {
+  const {context,run} = loadPage();
+  const opened = [];
+  context.window.boardView = { open: code => opened.push(code) };
+  context.clearTimeout = () => {};
+  const dropdown = context.document.getElementById("search-dropdown");
+  let hidden = true;
+  dropdown.classList = {
+    add(c) { if (c === "hidden") hidden = true; },
+    remove(c) { if (c === "hidden") hidden = false; },
+    contains(c) { return c === "hidden" ? hidden : false; },
+  };
+  const matches = [
+    { type: "board", name: "黄金概念", kind: "概念", code: "880521", canonical_key: "TDX:880521" },
+    { type: "etf", name: "黄金ETF", canonical_key: "XSHG:518880", source: "本地" },
+    { type: "stock", name: "山东黄金", canonical_key: "XSHG:600547", source: "本地" },
+  ];
+  context.fetch = async () => ({ json: async () => ({ matches }) });
+  await run('resolveAndLoadSearchInput("黄金")');
+  assert.deepEqual(opened, []);
+  assert.equal(hidden, false);
+  assert.match(dropdown.innerHTML, /data-board="880521"/);
+  assert.match(dropdown.innerHTML, /data-code="XSHG:518880"/);
+  assert.match(dropdown.innerHTML, /data-code="XSHG:600547"/);
+  assert.match(dropdown.innerHTML, /search-ai-trigger/);
+});
+
+test("renderWatchlist highlights loadingKey while switching symbols so chip never flashes back", () => {
+  const {run} = loadPage();
+  run(`
+    state.watchlist = [
+      { canonical_key: "XSHE:300502", code: "300502", name: "新易盛" },
+      { canonical_key: "XSHG:588170", code: "588170", name: "科创半导体" }
+    ];
+    state.canonicalKey = "XSHE:300502";
+    state.symbolLoading = true;
+    state.loadingKey = "XSHG:588170";
+    renderWatchlist();
+  `);
+  const html = run('$("watchlist-bar").innerHTML');
+  assert.match(html, /class="chip-item active"[^>]*>[\s\S]*data-key="XSHG:588170"/);
+  assert.doesNotMatch(html, /class="chip-item active"[^>]*>[\s\S]*data-key="XSHE:300502"/);
+});
+

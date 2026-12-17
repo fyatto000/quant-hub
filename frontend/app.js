@@ -993,10 +993,15 @@ function renderWatchlist() {
     bar.innerHTML = `<span class="muted" style="font-size:12px;">自选为空，点击下方「☆ 加入自选」固定常用标的</span>`;
     return;
   }
+  const activeKey = (
+    state.symbolLoading && state.loadingKey ? state.loadingKey : state.canonicalKey || ""
+  ).trim().toUpperCase();
   bar.innerHTML = state.watchlist
     .map((w) => {
-      const isActive = state.canonicalKey
-        ? w.canonical_key === state.canonicalKey
+      const wKey = (w.canonical_key || "").toUpperCase();
+      const wCode = (w.code || "").toUpperCase();
+      const isActive = activeKey
+        ? (activeKey.includes(":") ? wKey === activeKey : wCode === activeKey)
         : w.code === state.symbol;
       return `<span class="chip-item ${isActive ? "active" : ""}">
         <button class="chip-main" data-key="${escapeHtml(w.canonical_key)}" data-code="${escapeHtml(w.code)}" type="button">${escapeHtml(w.code)} ${escapeHtml(w.name)}</button>
@@ -1063,13 +1068,18 @@ async function preloadWatchlistHistory() {
     return;
   }
 
+  let okCount = items.length - pending.length;
   let doneCount = items.length - pending.length;
   const updateBadge = () => {
     if (!badge) return;
-    badge.textContent =
-      doneCount >= items.length
-        ? `已加载 ${items.length} 只`
-        : `加载中 ${doneCount}/${items.length}`;
+    if (doneCount >= items.length) {
+      badge.textContent =
+        okCount >= items.length
+          ? `已加载 ${okCount} 只`
+          : `已加载 ${okCount}/${items.length} 只`;
+    } else {
+      badge.textContent = `加载中 ${okCount}/${items.length}`;
+    }
   };
   updateBadge();
 
@@ -1079,22 +1089,31 @@ async function preloadWatchlistHistory() {
       const idx = cursor++;
       const w = pending[idx];
       const sym = w.canonical_key || w.code;
-      try {
-        const res = await fetch(`/api/market/history?symbol=${encodeURIComponent(sym)}&days=180`);
-        if (res.ok) {
-          const data = await res.json();
-          const entry = { ts: Date.now(), data };
-          if (data.canonical_key) state.historyCache.set(data.canonical_key.toUpperCase(), entry);
-          if (data.symbol) state.historyCache.set(data.symbol.toUpperCase(), entry);
-          if (w.code) state.historyCache.set(w.code.toUpperCase(), entry);
-          window.nebulaUI?.updateQuote(w.canonical_key);
+      let loaded = false;
+      for (let attempt = 0; attempt < 2 && !loaded; attempt++) {
+        try {
+          if (attempt > 0) await new Promise((r) => setTimeout(r, 350));
+          const res = await fetch(`/api/market/history?symbol=${encodeURIComponent(sym)}&days=180`);
+          if (res.ok) {
+            const data = await res.json();
+            if (Array.isArray(data.bars) && data.bars.length) {
+              const entry = { ts: Date.now(), data };
+              state.historyCache.set(sym.toUpperCase(), entry);
+              if (w.canonical_key) state.historyCache.set(w.canonical_key.toUpperCase(), entry);
+              if (data.canonical_key) state.historyCache.set(data.canonical_key.toUpperCase(), entry);
+              if (data.symbol && data.symbol !== "000001") state.historyCache.set(data.symbol.toUpperCase(), entry);
+              if (w.code && w.code !== "000001") state.historyCache.set(w.code.toUpperCase(), entry);
+              window.nebulaUI?.updateQuote(w.canonical_key);
+              loaded = true;
+            }
+          }
+        } catch {
+          // retry once on transient preload timeout
         }
-      } catch {
-        // ignore single preload timeout
-      } finally {
-        doneCount++;
-        updateBadge();
       }
+      if (loaded) okCount++;
+      doneCount++;
+      updateBadge();
     }
   });
   await Promise.allSettled(workers);
@@ -1316,9 +1335,12 @@ async function loadSymbol(symbol, opts = {}) {
   const cached = !force ? state.historyCache.get(cacheKey) : null;
   const ttl = historyCacheTtlMs();
   const isFresh = Boolean(cached && Date.now() - cached.ts < ttl);
+  let usedCache = false;
 
   if (cached && cached.data) {
     // True 0ms instant SWR render from memory cache
+    usedCache = true;
+    state.loadingKey = "";
     applyLoadedSymbolData(cached.data, { fromCache: true });
     if (isFresh) return;
   } else {
@@ -1340,14 +1362,17 @@ async function loadSymbol(symbol, opts = {}) {
     if (data.canonical_key) {
       state.historyCache.set(data.canonical_key.toUpperCase(), entry);
     }
-    if (data.symbol) {
+    if (data.symbol && data.symbol !== "000001" && !String(data.canonical_key || "").startsWith("TDX:")) {
       state.historyCache.set(data.symbol.toUpperCase(), entry);
     }
     if (seq !== state.loadSeq) return;
-    applyLoadedSymbolData(data, { fromCache: false });
+    state.loadingKey = "";
+    applyLoadedSymbolData(data, { fromCache: false, silentLive: usedCache });
   } catch (err) {
     if (seq === state.loadSeq && !cached) {
       state.symbolLoading = false;
+      state.loadingKey = "";
+      renderWatchlist();
       $("active-meta").textContent = `加载失败: ${err.message}`;
       if ($("tab-nebula")?.classList.contains("active")) {
         window.nebulaUI?.refresh();
@@ -2015,8 +2040,10 @@ function renderSearchDropdown(dropdown, items, queryText) {
       </div>`,
     )
     .join("");
+  const hasBoard = Boolean(items?.some((m) => m.type === "board"));
+  const hasAsset = Boolean(items?.some((m) => m.type !== "board"));
   const aiFooter =
-    cleanQ.length >= 2 && !items?.some(m=>m.type === "board")
+    cleanQ.length >= 2 && (!hasBoard || hasAsset)
       ? `<div class="search-item search-ai-trigger" data-ai-q="${escapeHtml(cleanQ)}" style="background:rgba(216,179,106,0.1);border-top:1px solid rgba(216,179,106,0.3);">
           <span style="color:var(--gold-bright);"><b>让 DeepSeek AI 深度联想「${escapeHtml(cleanQ)}」同类股票 / ETF</b></span>
           <span class="muted">AI搜同类</span>
@@ -2059,7 +2086,14 @@ async function resolveAndLoadSearchInput(rawText) {
       return;
     }
     const top = items[0];
-    if (top.type === "board") return showBoard(top.code);
+    const hasAsset = items.some((m) => m.type !== "board");
+    const explicitBoardQuery = q.endsWith("板块") || q.endsWith("概念") || q.toUpperCase().startsWith("TDX:");
+    if (top.type === "board") {
+      if (!hasAsset || explicitBoardQuery) return showBoard(top.code);
+      renderSearchDropdown($("search-dropdown"), items, q);
+      if (metaEl) metaEl.textContent = `找到「${q}」相关的板块、ETF 与个股共 ${items.length} 项，请在搜索下拉框中选择`;
+      return;
+    }
     $("symbol-search").value = `${top.canonical_key} ${top.name}`;
     if (items.length > 1) {
       renderSearchDropdown($("search-dropdown"), items, q);

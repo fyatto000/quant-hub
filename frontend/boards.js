@@ -99,7 +99,7 @@
     const warning=[d.note,d.stale && "目录同步失败，沿用旧名单",d.cached && "行情请求失败，显示上次缓存",
       !d.trend && "暂无匹配的参考分时",valid.length<d.rows.length && "非当日或缺失报价不计入统计"].filter(Boolean);
     by("bv-status").textContent=warning.join(" · ");
-    by("bv-source").textContent=d.member_source+" · 腾讯行情 "+d.fetched+"（北京）";
+    by("bv-source").textContent=d.member_source+" · "+(d.quote_source || "腾讯行情")+" "+d.fetched+"（北京）";
     by("bv-summary").innerHTML=`<div><h3>${esc(d.name)} <small>${esc(d.code)} · ${esc(d.kind)}</small></h3>
       <small>${esc(d.expected)}　有效报价 ${valid.length} / ${d.rows.length}</small></div>
       <div><small>成分等权平均</small><b class="${tone(avg)}">${pct(avg)}</b></div>
@@ -164,6 +164,17 @@
   }
   by("bv-close").onclick=()=>dialog.close();
   by("bv-refresh").onclick=()=>open(chosen,true);
+  const openKlineBtn = by("bv-open-kline");
+  if (openKlineBtn) {
+    openKlineBtn.onclick = () => {
+      if (!chosen) return;
+      const boardKey = "TDX:" + chosen;
+      dialog.close();
+      by("symbol-search").value = boardKey;
+      switchTab("workbench");
+      loadSymbol(boardKey);
+    };
+  }
   by("bv-search").oninput=()=>list();
   by("bv-kind").onchange=()=>list();
   by("bv-filter").oninput=rows;

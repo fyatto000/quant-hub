@@ -107,3 +107,47 @@ class BoardTests(unittest.TestCase):
             self.assertFalse(any(r["current"] for r in b.detail("880904")["rows"]))
         with self.assertRaises(ValueError):
             b.detail("../600000")
+
+    def test_tradingview_fallback_fills_missing_quotes_and_names(self):
+        tv_rows = {
+            "sh600000": dict(name="浦发银行", price=10.5, pct=2.34, amount=12345.6,
+                             stamp="2026-12-17 15:00", quoted_at="2026-12-17T15:00:00+08:00",
+                             previous=10.26, opening=10.3, volume=1175000, bid=None, ask=None),
+            "sz000001": dict(name="平安银行", price=11.2, pct=-0.5, amount=8888.0,
+                             stamp="2026-12-17 15:00", quoted_at="2026-12-17T15:00:00+08:00",
+                             previous=11.26, opening=11.25, volume=790000, bid=None, ask=None),
+        }
+        with patch.object(b, "latest_session", return_value=date(2026, 12, 17)), \
+             patch.object(b, "_batch", return_value={}), \
+             patch.object(b, "_batch_tradingview", return_value=tv_rows) as tv_mock, \
+             patch.object(b, "_intraday", return_value=None):
+            info = b.detail("880904", refresh=True)
+            tv_mock.assert_called_once()
+            self.assertEqual(info["quote_source"], "TradingView海外备源")
+            names = {r["code"]: r["name"] for r in info["rows"]}
+            self.assertEqual(names["600000"], "浦发银行")
+            self.assertEqual(names["000001"], "平安银行")
+            self.assertTrue(all(r["current"] for r in info["rows"]))
+
+    def test_board_daily_history_and_validation(self):
+        fake_bars = [
+            dict(date="2026-12-16", open=1000.0, high=1015.0, low=995.0, close=1010.0, volume=100000, amount=1e9),
+            dict(date="2026-12-17", open=1010.0, high=1030.0, low=1005.0, close=1025.0, volume=120000, amount=1.2e9),
+        ]
+        with patch.object(b, "_resolve_em_bk_code", return_value="BK0999"), \
+             patch.object(b, "_fetch_em_board_kline", return_value=fake_bars):
+            hist = b.board_daily_history("TDX:880904", days=60, force=True)
+            self.assertEqual(hist["canonical_key"], "TDX:880904")
+            self.assertEqual(hist["symbol"], "880904")
+            self.assertTrue(hist["is_index"])
+            self.assertTrue(hist["is_board"])
+            self.assertEqual(len(hist["bars"]), 2)
+            self.assertIn("东方财富", hist["data_source"])
+        with patch.object(b, "_resolve_em_bk_code", return_value=None), \
+             patch.object(b, "_synthesize_board_kline_yahoo", return_value=fake_bars):
+            hist_fb = b.board_daily_history("TDX:880904", days=60, force=True)
+            self.assertEqual(hist_fb["canonical_key"], "TDX:880904")
+            self.assertIn("Yahoo海外备源", hist_fb["data_source"])
+        with self.assertRaises(ValueError):
+            b.board_daily_history("TDX:999999")
+

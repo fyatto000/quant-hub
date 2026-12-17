@@ -1485,7 +1485,12 @@ LOCAL_SYMBOL_CATALOG: list[tuple[str, str, str, list[str]]] = [
     ("512800", "银行ETF", "etf", ["银行", "金融", "高股息"]),
     ("512010", "医药ETF", "etf", ["医药", "医疗", "创新药"]),
     ("512660", "军工ETF", "etf", ["军工", "航天", "国防"]),
-    ("518880", "黄金ETF", "etf", ["黄金", "避险", "贵金属"]),
+    ("518880", "黄金ETF", "etf", ["黄金", "避险", "贵金属", "金价"]),
+    ("518800", "黄金基金ETF", "etf", ["黄金", "避险", "贵金属", "金价"]),
+    ("159934", "黄金ETF易方达", "etf", ["黄金", "避险", "贵金属", "金价"]),
+    ("600489", "中金黄金", "stock", ["黄金", "贵金属", "金矿"]),
+    ("600547", "山东黄金", "stock", ["黄金", "贵金属", "金矿"]),
+    ("600988", "赤峰黄金", "stock", ["黄金", "贵金属", "金矿"]),
     ("513050", "中概互联ETF", "etf", ["中概", "互联网", "港股", "科技"]),
     ("513100", "纳指ETF", "etf", ["纳指", "纳斯达克", "美股", "科技"]),
     ("513180", "恒生科技ETF", "etf", ["恒生科技", "港股", "互联网"]),
@@ -1637,9 +1642,9 @@ def search_ashare_symbols(query: str, limit: int = 10, allow_ai: bool = False, *
     for _, item in local_hits:
         _add_match(item)
 
-    # 2. Eastmoney Suggest API (arbitrary A-share stocks, pinyin initials & ETFs)
+    # 2. Eastmoney Suggest API (fast timeout so Global TUN mode never stalls search autocomplete)
     try:
-        with httpx.Client(trust_env=False, timeout=4.0, headers=_EM_HEADERS) as client:
+        with httpx.Client(trust_env=False, timeout=1.8, headers=_EM_HEADERS) as client:
             resp = client.get(
                 "https://searchapi.eastmoney.com/api/suggest/get",
                 params={
@@ -1653,6 +1658,47 @@ def search_ashare_symbols(query: str, limit: int = 10, allow_ai: bool = False, *
             rows = resp.json().get("QuotationCodeTable", {}).get("Data") or []
     except Exception:
         rows = []
+
+    # 2b. Overseas TradingView search fallback when Eastmoney is unreachable (e.g. Global TUN proxy)
+    if not rows and len(matches) < limit and not is_digits:
+        try:
+            tv_payload = {
+                "options": {"lang": "zh"},
+                "filter": [{"left": "description", "operation": "match", "right": q}],
+                "columns": ["name", "description", "type"],
+                "sort": {"sortBy": "Value.Traded", "sortOrder": "desc"},
+                "range": [0, max(1, min(limit, 12))],
+            }
+            with httpx.Client(trust_env=True, timeout=2.5, headers={"User-Agent": "Mozilla/5.0"}) as client:
+                r_tv = client.post(
+                    "https://scanner.tradingview.com/china/scan?label-product=screener-stock",
+                    json=tv_payload,
+                )
+                if r_tv.status_code == 200:
+                    for item in (r_tv.json() or {}).get("data") or []:
+                        vals = item.get("d") or []
+                        if len(vals) < 2:
+                            continue
+                        code_tv = str(vals[0] or "").strip()
+                        name_tv = str(vals[1] or "").strip()
+                        if not (len(code_tv) == 6 and code_tv.isdigit() and name_tv):
+                            continue
+                        try:
+                            p_tv = parse_symbol(code_tv)
+                        except Exception:
+                            continue
+                        _NAME_CACHE[p_tv.canonical_key] = name_tv
+                        _add_match(
+                            {
+                                "code": p_tv.code,
+                                "canonical_key": p_tv.canonical_key,
+                                "name": name_tv,
+                                "type": "etf" if p_tv.is_etf else ("index" if p_tv.is_index else "stock"),
+                                "source": "TradingView备源",
+                            }
+                        )
+        except Exception:
+            pass
 
     for row in rows:
         code = str(row.get("Code") or "").strip()

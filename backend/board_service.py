@@ -18,7 +18,7 @@ import httpx
 from pytdx.hq import TdxHq_API
 
 from .config import DATA_DIR
-from .market_data import _tdx_candidate_hosts, search_ashare_symbols
+from .market_data import KNOWN_SYMBOL_NAMES, _tdx_candidate_hosts, search_ashare_symbols
 from .trading_calendar import CST, latest_session
 
 ROOT = DATA_DIR / "boards"
@@ -389,16 +389,106 @@ def _regions():
         return data, False
 
 
+def _batch_tradingview(symbols):
+    """Overseas fallback for A-share board constituent Chinese names & quotes (works under Global TUN proxy)."""
+    tv_map = {}
+    for s in symbols:
+        if len(s) != 8 or not s[2:].isdigit():
+            continue
+        ex = {"sh": "SSE", "sz": "SZSE", "bj": "BSE"}.get(s[:2])
+        if ex:
+            tv_map[f"{ex}:{s[2:]}"] = s
+    if not tv_map:
+        return {}
+
+    now_cst = datetime.now(CST)
+    sess = latest_session(now_cst).isoformat()
+    hhmm = now_cst.strftime("%H:%M")
+    clock = hhmm if (sess == now_cst.date().isoformat() and "09:15" <= hhmm <= "15:05") else "15:00"
+    stamp_str = f"{sess} {clock}"
+    quoted_iso = f"{sess}T{clock}:00+08:00"
+
+    tickers = list(tv_map.keys())
+    out = {}
+    for i in range(0, len(tickers), 200):
+        chunk = tickers[i : i + 200]
+        payload = {
+            "options": {"lang": "zh"},
+            "symbols": {"tickers": chunk, "query": {"types": []}},
+            "columns": ["name", "description", "close", "change", "open", "volume", "Value.Traded"],
+        }
+        data = None
+        for te in (True, False):
+            try:
+                with httpx.Client(trust_env=te, timeout=6.0, headers={"User-Agent": "Mozilla/5.0"}) as client:
+                    r = client.post(
+                        "https://scanner.tradingview.com/china/scan?label-product=screener-stock",
+                        json=payload,
+                    )
+                    if r.status_code == 200:
+                        data = (r.json() or {}).get("data") or []
+                        break
+            except Exception:
+                continue
+        if not data:
+            continue
+        for item in data:
+            tv_sym = item.get("s")
+            orig = tv_map.get(tv_sym)
+            vals = item.get("d") or []
+            if not orig or len(vals) < 7:
+                continue
+            price = _number(vals[2])
+            if not price or price <= 0:
+                continue
+            chg = _number(vals[3])
+            pct = round(chg, 2) if chg is not None else 0.0
+            prev = round(price / (1.0 + pct / 100.0), 4) if abs(1.0 + pct / 100.0) > 1e-6 else price
+            opening = _number(vals[4]) or price
+            vol = _number(vals[5])
+            val_traded = _number(vals[6])
+            amount_wan = round(val_traded / 10000.0, 2) if (val_traded is not None and val_traded >= 0) else None
+            zh_name = str(vals[1] or "").strip() or KNOWN_SYMBOL_NAMES.get(orig[2:]) or orig[2:]
+            out[orig] = dict(
+                name=zh_name,
+                price=round(price, 3),
+                pct=pct,
+                amount=amount_wan,
+                stamp=stamp_str,
+                quoted_at=quoted_iso,
+                previous=prev,
+                opening=opening,
+                volume=vol,
+                bid=None,
+                ask=None,
+            )
+    return out
+
+
 def _snapshot(code, board):
     symbols = board["members"]
     quotes = {}
-    with httpx.Client(trust_env=False, timeout=5, headers={"User-Agent": "Mozilla/5.0"}) as client:
+    tc_count = 0
+    tv_count = 0
+    with httpx.Client(trust_env=False, timeout=3.5, headers={"User-Agent": "Mozilla/5.0"}) as client:
         with ThreadPoolExecutor(max_workers=4) as pool:
             line = pool.submit(_intraday, client, code, board["name"])
             batches = [symbols[i:i+70] for i in range(0, len(symbols), 70)]
             for batch in pool.map(lambda group: _batch(client, group), batches):
                 quotes.update(batch)
-    return dict(ts=time.time(), quotes=quotes, trend=line.result())
+    tc_count = len(quotes)
+    missing = [s for s in symbols if s not in quotes]
+    if missing:
+        tv_quotes = _batch_tradingview(missing)
+        tv_count = len(tv_quotes)
+        quotes.update(tv_quotes)
+    if tc_count and tv_count:
+        q_source = "腾讯 + TradingView备源"
+    elif tv_count:
+        q_source = "TradingView海外备源"
+    else:
+        q_source = "腾讯行情"
+    return dict(ts=time.time(), quotes=quotes, trend=line.result(), quote_source=q_source)
 
 
 def detail(code, refresh=False):
@@ -438,11 +528,250 @@ def detail(code, refresh=False):
     rows = []
     for s in board["members"]:
         venue = {"sh":"XSHG", "sz":"XSHE", "bj":"BJSE"}[s[:2]]
-        rows.append(dict(code=s[2:], key=venue+":"+s[2:], **snap["quotes"].get(s, {})))
+        q_row = dict(snap["quotes"].get(s, {}))
+        if not q_row.get("name"):
+            fallback_n = KNOWN_SYMBOL_NAMES.get(s[2:])
+            if fallback_n:
+                q_row["name"] = fallback_n
+        rows.append(dict(code=s[2:], key=venue+":"+s[2:], **q_row))
     expected = latest_session(datetime.now(CST)).isoformat()
     for row in rows:
         row["current"] = row.get("stamp", "")[:10] == expected
     rows.sort(key=lambda r: (not r["current"], -r.get("pct", -1000), r["code"]))
     return dict(code=code, name=board["name"], kind=board["kind"], rows=rows,
                 expected=expected, trend=snap.get("trend"), fetched=_stamp(snap["ts"]),
-                member_source=source, note=note, stale=stale, cached=cached)
+                member_source=source, quote_source=snap.get("quote_source") or "腾讯行情",
+                note=note, stale=stale, cached=cached)
+
+
+_BOARD_HIST_CACHE: dict[tuple[str, int], tuple[float, dict]] = {}
+
+
+def _resolve_em_bk_code(code: str, name: str) -> str | None:
+    if code in FEATURED:
+        return FEATURED[code][3]
+    header = {"Referer": "https://quote.eastmoney.com/", "User-Agent": "Mozilla/5.0"}
+    for te in (False, True):
+        try:
+            with httpx.Client(trust_env=te, timeout=3.0, headers=header) as client:
+                r = client.get(
+                    "https://searchapi.eastmoney.com/api/suggest/get",
+                    params={
+                        "input": name,
+                        "type": "14",
+                        "count": 12,
+                        "token": "D43BF722C8E33BDC906FB84D85E326E8",
+                    },
+                )
+                rows = (r.json() or {}).get("QuotationCodeTable", {}).get("Data") or []
+                for x in rows:
+                    if str(x.get("MktNum")) == "90" and re.fullmatch(r"BK\d+", str(x.get("Code") or "")):
+                        if x.get("Name") == name or name in str(x.get("Name") or ""):
+                            return str(x["Code"])
+        except Exception:
+            continue
+    return None
+
+
+def _fetch_em_board_kline(bk_code: str, days: int) -> list[dict] | None:
+    header = {"Referer": "https://quote.eastmoney.com/", "User-Agent": "Mozilla/5.0"}
+    for te in (False, True):
+        try:
+            with httpx.Client(trust_env=te, timeout=4.0, headers=header) as client:
+                r = client.get(
+                    "https://push2his.eastmoney.com/api/qt/stock/kline/get",
+                    params={
+                        "secid": f"90.{bk_code}",
+                        "fields1": "f1,f2,f3,f4,f5,f6",
+                        "fields2": "f51,f52,f53,f54,f55,f56,f57,f58",
+                        "klt": "101",
+                        "fqt": "1",
+                        "lmt": str(max(60, min(days, 500))),
+                        "end": "20500101",
+                    },
+                )
+                klines = ((r.json() or {}).get("data") or {}).get("klines") or []
+                bars = []
+                for row in klines:
+                    parts = str(row).split(",")
+                    if len(parts) < 7:
+                        continue
+                    o, c, h, l, v, amt = map(_number, parts[1:7])
+                    if not (o and c and h and l and c > 0):
+                        continue
+                    bars.append(
+                        {
+                            "date": parts[0],
+                            "open": round(o, 2),
+                            "high": round(max(h, o, c), 2),
+                            "low": round(min(l, o, c), 2),
+                            "close": round(c, 2),
+                            "volume": round(max(0.0, v or 0.0), 0),
+                            "amount": round(max(0.0, amt or 0.0), 0),
+                        }
+                    )
+                if len(bars) >= 10:
+                    return bars[-days:]
+        except Exception:
+            continue
+    return None
+
+
+def _synthesize_board_kline_yahoo(members: list[str], days: int) -> list[dict] | None:
+    """Overseas fallback: build an equal-weighted board OHLCV index (base 1000) from top constituents via Yahoo Finance."""
+    import pandas as pd
+    import yfinance as yf
+
+    yf_tickers = []
+    for s in members[:14]:
+        if s.startswith("sh"):
+            yf_tickers.append(f"{s[2:]}.SS")
+        elif s.startswith("sz"):
+            yf_tickers.append(f"{s[2:]}.SZ")
+    if not yf_tickers:
+        return None
+    period = "2y" if days > 220 else "1y"
+    try:
+        raw = yf.download(
+            tickers=yf_tickers,
+            period=period,
+            interval="1d",
+            auto_adjust=True,
+            group_by="ticker",
+            threads=True,
+            progress=False,
+            timeout=10,
+        )
+    except Exception:
+        return None
+    if raw is None or raw.empty:
+        return None
+
+    o_ret_cols, h_ret_cols, l_ret_cols, c_ret_cols, vol_cols, amt_cols = [], [], [], [], [], []
+    single = len(yf_tickers) == 1
+    for tk in yf_tickers:
+        try:
+            sub = raw if single else raw[tk]
+            sub = sub.dropna(subset=["Close"])
+            if len(sub) < 20:
+                continue
+            prev_c = sub["Close"].shift(1)
+            valid = (prev_c > 0) & (sub["Close"] > 0)
+            c_ret = (sub["Close"] / prev_c - 1.0).where(valid).clip(-0.22, 0.22)
+            o_ret = (sub["Open"] / prev_c - 1.0).where(valid & (sub["Open"] > 0)).clip(-0.22, 0.22)
+            h_ret = (sub["High"] / prev_c - 1.0).where(valid & (sub["High"] > 0)).clip(-0.22, 0.22)
+            l_ret = (sub["Low"] / prev_c - 1.0).where(valid & (sub["Low"] > 0)).clip(-0.22, 0.22)
+            c_ret_cols.append(c_ret)
+            o_ret_cols.append(o_ret)
+            h_ret_cols.append(h_ret)
+            l_ret_cols.append(l_ret)
+            vol = sub["Volume"].fillna(0.0)
+            vol_cols.append(vol)
+            amt_cols.append(vol * sub["Close"])
+        except Exception:
+            continue
+    if not c_ret_cols:
+        return None
+
+    c_df = pd.concat(c_ret_cols, axis=1)
+    o_df = pd.concat(o_ret_cols, axis=1)
+    h_df = pd.concat(h_ret_cols, axis=1)
+    l_df = pd.concat(l_ret_cols, axis=1)
+    v_sum = pd.concat(vol_cols, axis=1).sum(axis=1)
+    a_sum = pd.concat(amt_cols, axis=1).sum(axis=1)
+
+    c_mean = c_df.mean(axis=1).dropna()
+    if len(c_mean) < 10:
+        return None
+    c_mean = c_mean.iloc[-days:]
+    idx_close = 1000.0
+    bars = []
+    for dt, cr in c_mean.items():
+        if not math.isfinite(float(cr)):
+            continue
+        prev_idx = idx_close
+        or_v = float(o_df.loc[dt].mean()) if dt in o_df.index and pd.notna(o_df.loc[dt].mean()) else 0.0
+        hr_v = float(h_df.loc[dt].mean()) if dt in h_df.index and pd.notna(h_df.loc[dt].mean()) else max(0.0, float(cr))
+        lr_v = float(l_df.loc[dt].mean()) if dt in l_df.index and pd.notna(l_df.loc[dt].mean()) else min(0.0, float(cr))
+        o = prev_idx * (1.0 + or_v)
+        c = prev_idx * (1.0 + float(cr))
+        h = max(o, c, prev_idx * (1.0 + hr_v))
+        l = min(o, c, prev_idx * (1.0 + lr_v))
+        idx_close = c
+        bars.append(
+            {
+                "date": pd.Timestamp(dt).strftime("%Y-%m-%d"),
+                "open": round(o, 2),
+                "high": round(h, 2),
+                "low": round(l, 2),
+                "close": round(c, 2),
+                "volume": round(float(v_sum.loc[dt]) if dt in v_sum.index else 0.0, 0),
+                "amount": round(float(a_sum.loc[dt]) if dt in a_sum.index else 0.0, 0),
+            }
+        )
+    return bars if len(bars) >= 10 else None
+
+
+def board_daily_history(code: str, days: int = 180, force: bool = False) -> dict:
+    """Return Workbench-compatible daily OHLCV history for a TDX board (EastMoney primary, Yahoo equal-weight fallback)."""
+    clean_code = code.upper().removeprefix("TDX:").strip()
+    if not re.fullmatch(r"88[01]\d{3}", clean_code):
+        raise ValueError("板块代码无效")
+    days = max(10, min(int(days), 500))
+    ck = (clean_code, days)
+    if not force:
+        cached = _BOARD_HIST_CACHE.get(ck)
+        if cached and time.time() - cached[0] < 300:
+            return cached[1]
+
+    data, _ = catalog()
+    if clean_code not in data["boards"]:
+        raise ValueError(f"未找到通达信板块: {clean_code}")
+    board = data["boards"][clean_code]
+    members = list(board.get("members") or [])
+    if board.get("kind") == "地域" and not members:
+        regions, _ = _regions()
+        members = list(regions.get("groups", {}).get(board["name"].removesuffix("板块"), []))
+
+    bars = None
+    data_source = ""
+    bk_code = _resolve_em_bk_code(clean_code, board["name"])
+    if bk_code:
+        bars = _fetch_em_board_kline(bk_code, days)
+        if bars:
+            data_source = f"东方财富板块指数 ({bk_code})"
+
+    if not bars and members:
+        # Sort by latest cached turnover if available so top liquid leaders represent the board
+        snap = _read(ROOT / f"{clean_code}.json")
+        q_map = snap.get("quotes") or {}
+        if q_map:
+            members.sort(key=lambda s: float((q_map.get(s) or {}).get("amount") or 0.0), reverse=True)
+        bars = _synthesize_board_kline_yahoo(members, days)
+        if bars:
+            data_source = f"成分等权指数(Yahoo海外备源 · Top{min(14, len(members))}龙头)"
+
+    if not bars:
+        raise ValueError(f"暂无法获取板块 {board['name']}({clean_code}) 历史日K线")
+
+    latest = bars[-1]
+    prev_c = bars[-2]["close"] if len(bars) >= 2 else latest["close"]
+    chg_pct = round((latest["close"] / prev_c - 1.0) * 100.0, 2) if prev_c > 0 else 0.0
+    payload = {
+        "symbol": clean_code,
+        "canonical_key": f"TDX:{clean_code}",
+        "name": f"{board['name']}板块",
+        "is_etf": False,
+        "is_index": True,
+        "is_board": True,
+        "data_source": data_source,
+        "price_basis": "board_index",
+        "fallback_bar": False,
+        "count": len(bars),
+        "latest": latest,
+        "today_change_pct": chg_pct,
+        "display_index": None,
+        "bars": bars,
+    }
+    _BOARD_HIST_CACHE[ck] = (time.time(), payload)
+    return payload

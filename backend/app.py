@@ -263,6 +263,12 @@ def market_history(
     days: int = Query(180, ge=10, le=500),
     force: bool = Query(False),
 ):
+    raw_sym = symbol.strip()
+    if raw_sym.upper().startswith("TDX:") or re.fullmatch(r"88[01]\d{3}", raw_sym):
+        try:
+            return board_service.board_daily_history(raw_sym, days=days, force=force)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
         parsed, name, df = fetch_daily_ohlcv(symbol, lookback_days=days, force_refresh=force)
     except Exception as exc:
