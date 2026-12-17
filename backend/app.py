@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .agent_service import chat_with_report, extract_ta_forecast, stream_trading_agent
-from . import board_service
+from . import board_service, intraday
 from .backtest_engine import run_multi_factor_screener
 from .config import DB_PATH, FRONTEND_DIR, KRONOS_MODEL_ID
 from .factor_engine import init_factor_db, list_factors, list_rd_runs, toggle_factor_status
@@ -111,15 +111,15 @@ async def lifespan(_app: FastAPI):
     init_monitor_db()
     init_sentiment_db()
     init_meta_db()
+    intraday.init()
+    assistant = asyncio.create_task(intraday.loop())
     sched_task = asyncio.create_task(scheduler_loop())
     try:
         yield
     finally:
         sched_task.cancel()
-        try:
-            await sched_task
-        except asyncio.CancelledError:
-            pass
+        assistant.cancel()
+        await asyncio.gather(assistant, sched_task, return_exceptions=True)
 
 
 app = FastAPI(title="Quant-Hub API", version="0.2.0", lifespan=lifespan)
@@ -1424,6 +1424,49 @@ def _workbench_only(request: Request):
     if (request.headers.get("sec-fetch-site", "same-origin") != "same-origin"
             or (origin and origin != str(request.base_url).rstrip("/"))):
         raise HTTPException(status_code=403, detail="请从本机工作台操作")
+
+
+class IntradayOptions(BaseModel):
+    account_id: int = Field(ge=1)
+    mode: Literal["advice", "confirm", "auto"]
+    limit: int = Field(6, ge=1, le=30)
+    cooldown: int = Field(30, ge=5, le=240)
+    revision: str = Field(max_length=32)
+    acknowledge_auto: bool = False
+
+
+@app.get("/api/paper/intraday")
+def intraday_status(request: Request):
+    _workbench_only(request)
+    return intraday.overview()
+
+
+@app.post("/api/paper/intraday/start")
+def intraday_start(request: Request, req: IntradayOptions):
+    _workbench_only(request)
+    if req.mode == "auto" and not req.acknowledge_auto:
+        raise HTTPException(status_code=400, detail="请明确确认启动全自动模拟交易")
+    try:
+        intraday.configure(req.account_id, req.mode, req.limit, req.cooldown, req.revision)
+        return intraday.overview()
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/paper/intraday/stop")
+def intraday_stop(request: Request):
+    _workbench_only(request)
+    intraday.stop()
+    return intraday.overview()
+
+
+@app.post("/api/paper/intraday/confirm/{run_id}")
+def intraday_confirm(request: Request, run_id: int):
+    _workbench_only(request)
+    try:
+        return intraday.execute(run_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.get("/api/system/evolution-report")

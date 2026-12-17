@@ -292,7 +292,10 @@ def _quotes(text, allowed):
         if not price or not prev or price < 0 or prev < 0:
             continue
         out[symbol] = dict(name=f[1], price=price, pct=round(100*(price/prev-1), 2),
-                           amount=amount, stamp=stamp.strftime("%Y-%m-%d %H:%M"))
+                           amount=amount, stamp=stamp.strftime("%Y-%m-%d %H:%M"),
+                           quoted_at=stamp.replace(tzinfo=CST).isoformat(timespec="seconds"),
+                           previous=prev, opening=_number(f[5]), volume=_number(f[6]),
+                           bid=_number(f[9]), ask=_number(f[19]))
     return out
 
 

@@ -341,6 +341,9 @@ def reset_paper_account(account_id: int) -> dict[str, Any]:
         if not acc:
             raise ValueError(f"模拟盘账户不存在: {account_id}")
         initial = float(acc["initial_cash"])
+        from .intraday import reset_account
+        conn.execute("BEGIN IMMEDIATE")
+        reset_account(conn, account_id)
         conn.execute("UPDATE paper_accounts SET cash = ? WHERE id = ?", (initial, account_id))
         conn.execute("DELETE FROM paper_positions WHERE account_id = ?", (account_id,))
         conn.execute("DELETE FROM paper_orders WHERE account_id = ?", (account_id,))
@@ -703,6 +706,7 @@ def place_paper_order(
     rationale: str = "",
     name: str | None = None,
     portfolio_guard: dict | None = None,
+    intraday_ticket: dict | None = None,
 ) -> dict[str, Any]:
     init_paper_db()
     parsed = parse_symbol(symbol)
@@ -769,6 +773,10 @@ def place_paper_order(
         if pos and pos["name"] and not str(pos["name"]).isdigit():
             sym_name = pos["name"]
 
+        if intraday_ticket is not None:
+            from .intraday import check_ticket
+            check_ticket(conn, intraday_ticket, acc, pos, parsed.canonical_key, side_clean,
+                         qty_int, ref_price, today_str, portfolio_guard)
         if portfolio_guard and any(float(acc[k]) != v for k, v in portfolio_guard["settings"].items()):
             raise ValueError("风控设置已变化，请重新生成调仓方案")
 
@@ -912,6 +920,9 @@ def place_paper_order(
                 rationale,
             ),
         )
+        if intraday_ticket is not None:
+            from .intraday import record_fill
+            record_fill(conn, intraday_ticket, cur_order.lastrowid)
         conn.commit()
         order_row = conn.execute("SELECT * FROM paper_orders WHERE id = ?", (cur_order.lastrowid,)).fetchone()
 
@@ -1069,6 +1080,7 @@ def run_auto_quant_rebalance(
     industry_neutralize: bool = True,
     forecast_exit_mode: str = "adaptive",
     trim_excess: bool = False,
+    intraday_preview: bool = False,
 ) -> dict[str, Any]:
     """Generate and optionally execute an end-to-end quantitative paper rebalance."""
     from .backtest_engine import run_multi_factor_screener
@@ -1610,6 +1622,7 @@ def run_auto_quant_rebalance(
     final_snapshot = get_account_snapshot(account_id)
 
     return {
+        **({"intraday_guard": guard} if intraday_preview and dry_run else {}),
         "dry_run": dry_run,
         "rebalance_mode": mode,
         "model_type": model_type,

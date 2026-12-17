@@ -108,6 +108,11 @@ def _paper(day, options, execute):
     if not account or not any(x["id"] == account for x in accounts):
         raise ValueError("请在设置中指定有效模拟账户")
     if execute:
+        traded = _rows("""SELECT id FROM paper_orders WHERE account_id=? AND trade_date=?
+                          AND source='auto_quant' AND risk_status='passed'
+                          AND rationale LIKE '[盘中模拟 %' LIMIT 1""", (account, day))
+        if traded:
+            return dict(action=f"当日有盘中模拟成交 #{traded[0][0]}，盘后未重复调仓")
         existing = _rows("""SELECT id FROM paper_rebalance_audit WHERE account_id=? AND dry_run=0
                              AND substr(created_at,1,10)=? LIMIT 1""", (account, day))
         if existing:

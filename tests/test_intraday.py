@@ -1,0 +1,301 @@
+"""P17 integration tests using an isolated WAL database, fixed time and offline inputs."""
+import asyncio
+from datetime import datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import pandas as pd
+from fastapi.testclient import TestClient
+
+from backend import intraday as agent, intraday_market as market, paper_trading as paper
+from backend import board_service, evolution_steps, research_session
+
+KEY = "XSHG:600519"
+OTHER = "XSHE:000001"
+DAY = "2026-12-17"
+
+
+class IntradayTests(unittest.TestCase):
+    def setUp(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(paper, "DATA_DIR", folder))
+        self.enterContext(patch.object(paper, "DB_PATH", folder/"test.db"))
+        connections = []
+        connect = paper._connect
+
+        def tracked():
+            connections.append(connect())
+            return connections[-1]
+        self.enterContext(patch.object(paper, "_connect", tracked))
+        self.addCleanup(lambda: [c.close() for c in connections])
+        self.at = datetime.fromisoformat(DAY+"T10:00:00+08:00")
+        self.enterContext(patch.object(paper, "_today_cst", lambda: (DAY, self.at.isoformat())))
+        self.enterContext(patch.object(agent, "now", lambda: self.at))
+        self.lease = self.enterContext(patch.object(research_session, "present", return_value=True))
+        self.enterContext(patch.object(research_session, "available_mb", return_value=4096))
+        self.enterContext(patch("backend.market_quality.require_uncontested"))
+        self.quote = dict(name="测试", price=8.8, bid=8.8, ask=8.81, pct=-2., amount=1e4,
+                          volume=50, quoted_at=self.at.isoformat(), previous=9, opening=8.9)
+        self.feed = self.enterContext(patch.object(market, "quotes", side_effect=lambda keys: {
+            key:dict(self.quote) for key in keys}))
+        paper.init_paper_db()
+        agent.init()
+
+    def hold(self, key=KEY, locked=False):
+        paper.place_paper_order(1, key, "buy", 1000, price=10, name="测试", stop_loss_price=9)
+        if not locked:
+            with agent.db(True) as c:
+                c.execute("UPDATE paper_positions SET last_buy_date='2026-12-16' WHERE canonical_key=?", (key,))
+
+    def scan(self, mode="auto", job="risk", limit=6):
+        cfg = agent.configure(1, mode, limit, 30, agent.overview()["config"]["revision"])
+        agent.tick(cfg, job, agent.schedule(self.at)[job])
+        return agent.overview()["updates"][0]
+
+    def test_phases_unknown_calendar_and_late_review(self):
+        for hour, minute, expected in [(9,14,"closed"),(9,15,"pre"),(9,25,"auction"),(9,30,"live"),
+                                       (11,30,"lunch"),(13,0,"live"),(14,57,"closed")]:
+            self.assertEqual(market.phase(self.at.replace(hour=hour, minute=minute)), expected)
+        self.assertEqual(agent.schedule(self.at.replace(day=19)), {})
+        self.assertEqual(agent.schedule(self.at.replace(month=10, day=1)), {})
+        self.assertEqual(agent.schedule(self.at.replace(year=2098)), {})
+        self.assertNotEqual(agent.schedule(self.at.replace(hour=14,minute=49))["model"],
+                            agent.schedule(self.at.replace(hour=14,minute=50))["model"])
+
+    def test_default_advice_does_not_order(self):
+        self.assertFalse(agent.overview()["config"]["enabled"])
+        self.hold()
+        row = self.scan("advice")
+        self.assertEqual(row["orders"][0]["reason"], "止损")
+        with self.assertRaises(ValueError):
+            agent.execute(row["id"])
+        self.assertFalse(agent.overview()["fills"])
+        self.assertEqual(agent._positions(1)[0]["total_qty"], 1000)
+
+    def test_one_confirmation_one_sale(self):
+        self.hold()
+        row = self.scan("confirm")
+        self.assertEqual(row["state"], "pending")
+        self.assertFalse(agent.overview()["fills"])
+        self.assertEqual(len(agent.execute(row["id"])["fills"]), 1)
+        with self.assertRaises(ValueError):
+            agent.execute(row["id"])
+        self.assertFalse(agent._positions(1))
+
+    def test_t1_and_daily_limit(self):
+        self.hold(locked=True)
+        self.assertIn("T+1", self.scan()["notes"][0])
+        self.hold(OTHER)
+        with agent.db(True) as c:
+            c.execute("UPDATE paper_positions SET last_buy_date='2026-12-16'")
+        row = self.scan(limit=1)
+        self.assertIn("上限", str(row["errors"]))
+        self.assertEqual(len(agent.overview()["fills"]), 1)
+
+    def test_auto_and_no_replay_or_p16_repeat(self):
+        self.hold()
+        row = self.scan()
+        self.assertEqual(row["state"], "filled", row)
+        cfg = agent.overview()["config"]
+        agent.tick(cfg, "risk", agent.schedule(self.at)["risk"])
+        self.assertEqual(self.feed.call_count, 2)
+        with patch.object(evolution_steps.ops, "_connect", paper._connect), \
+             patch.object(evolution_steps.ops, "list_paper_accounts", return_value=[{"id":1}]):
+            self.assertIn("未重复", evolution_steps._paper(DAY, {"account_id":1}, True)["action"])
+        paper.reset_paper_account(1)
+        self.assertFalse(agent.overview()["config"]["enabled"])
+        self.assertFalse(agent.overview()["fills"])
+
+    def test_expiry_lunch_and_lease(self):
+        self.hold()
+        run = self.scan("confirm")
+        self.lease.return_value = False
+        with self.assertRaises(ValueError):
+            agent.execute(run["id"])
+        self.lease.return_value = True
+        self.at += timedelta(seconds=91)
+        with self.assertRaisesRegex(ValueError, "过期"):
+            agent.execute(run["id"])
+        self.at = self.at.replace(hour=12)
+        with self.assertRaisesRegex(ValueError, "时段"):
+            agent.execute(run["id"])
+
+    def test_stop_while_fetching_price(self):
+        self.hold()
+        row = self.scan("confirm")
+        old = agent.overview()["config"]
+        self.feed.side_effect = lambda keys: agent.stop() and {KEY:self.quote}
+        result = agent.execute(row["id"])
+        self.assertTrue(result["errors"])
+        self.assertFalse(agent.overview()["fills"])
+        self.assertEqual(len(agent._positions(1)), 1)
+        with self.assertRaises(ValueError):
+            agent.configure(1, "auto", 6, 30, old["revision"])
+
+    def test_recheck_in_transaction(self):
+        self.hold()
+        row = self.scan("confirm")
+        with agent.db(True) as c:
+            c.execute("UPDATE paper_positions SET stop_loss_price=7")
+        self.assertIn("风控线", str(agent.execute(row["id"])["errors"]))
+        self.assertFalse(agent.overview()["fills"])
+
+    def test_invalid_execution_quotes(self):
+        self.hold()
+        for changes in [dict(volume=0), dict(bid=None), dict(bid=8.6), dict(price=9.1),
+                        dict(quoted_at=(self.at-timedelta(seconds=46)).isoformat()),
+                        dict(quoted_at=(self.at+timedelta(seconds=5)).isoformat())]:
+            row = self.scan("confirm")
+            with patch.object(market, "quotes", return_value={KEY:{**self.quote, **changes}}):
+                self.assertTrue(agent.execute(row["id"])["errors"])
+        self.assertFalse(agent.overview()["fills"])
+
+    def test_new_scan_replaces_previous_confirmation(self):
+        self.hold()
+        run = self.scan("confirm")
+        cfg = agent.overview()["config"]
+        self.at += timedelta(seconds=30)
+        agent.tick(cfg, "risk", agent.schedule(self.at)["risk"])
+        latest = agent.overview()["updates"][0]
+        self.assertFalse(latest["notify"])
+        with self.assertRaises(ValueError):
+            agent.execute(run["id"])
+        self.assertEqual(len(agent.execute(latest["id"])["fills"]), 1)
+
+    def test_lease_missing_and_configuration_race(self):
+        self.hold()
+        cfg = agent.configure(1, "auto", 6, 30, "")
+        self.lease.return_value = False
+        agent.tick(cfg, "risk", agent.schedule(self.at)["risk"])
+        self.feed.assert_not_called()
+        self.lease.return_value = True
+        agent.configure(1, "advice", 6, 30, cfg["revision"])
+        agent.tick(cfg, "risk", agent.schedule(self.at)["risk"])
+        self.assertFalse(agent.overview()["updates"])
+
+    def test_cooldown_and_daily_direction(self):
+        self.hold()
+        self.hold(OTHER)
+        with agent.db(True) as c:
+            c.execute("""INSERT INTO intraday_fills(account_id,day,symbol,side,order_id,run_id,created)
+                         SELECT account_id,trade_date,canonical_key,side,id,0,created_at FROM paper_orders
+                         WHERE canonical_key=?""", (KEY,))
+        first = self.scan()
+        self.assertIn("冷却", str(first["errors"]))
+        self.assertEqual(len(agent._positions(1)), 1)
+        self.at += timedelta(minutes=30)
+        self.quote.update(quoted_at=self.at.isoformat())
+        self.assertEqual(self.scan()["state"], "filled")
+        self.hold()
+        self.assertIn("重复", str(self.scan()["errors"]))
+        self.assertEqual(len(agent._positions(1)), 1)
+
+    def test_rechecks_quota_during_confirmation(self):
+        self.hold()
+        run = self.scan("confirm", limit=1)
+        with agent.db(True) as c:
+            c.execute("""INSERT INTO intraday_fills VALUES(1,?,?,'sell',123,0,?)""",
+                      (DAY, OTHER, self.at.isoformat()))
+        self.assertIn("上限", str(agent.execute(run["id"])["errors"]))
+        self.assertEqual(len(agent._positions(1)), 1)
+
+    def test_supervisor_independent_lanes(self):
+        self.hold()
+        with agent.db(True) as c:
+            c.execute("CREATE TABLE watchlist(canonical_key TEXT)")
+        agent.configure(1, "auto", 6, 30, "")
+
+        async def test_loop():
+            sleep = asyncio.sleep
+
+            async def fast_poll(_):
+                await sleep(.02)
+
+            with patch.object(agent.asyncio, "sleep", fast_poll), \
+                 patch.object(agent, "model", return_value={"summary":"test"}) as model, \
+                 patch.object(market, "radar", return_value={"summary":"test"}) as radar:
+                task = asyncio.create_task(agent.loop())
+                try:
+                    for _ in range(100):
+                        await sleep(.05)
+                        status = agent.overview()
+                        if status["fills"] and len(status["updates"]) == 3:
+                            break
+                    await sleep(.1)
+                    self.assertEqual(len(status["fills"]), 1)
+                    self.assertEqual(len(status["updates"]), 3)
+                    model.assert_called_once()
+                    radar.assert_called_once()
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+        asyncio.run(test_loop())
+
+    def test_non_finite_model_result_is_not_executed(self):
+        with patch.object(agent,"model",return_value=dict(
+                summary="invalid",guard={"peak":float("nan")},orders=[])), self.assertLogs(agent.LOG, level="ERROR"):
+            self.assertEqual(self.scan(job="model")["state"], "error")
+        self.assertFalse(agent.overview()["fills"])
+
+    def test_account_and_api_consent(self):
+        from backend.app import app
+        client = TestClient(app)  # no lifespan or production scheduler
+        self.addCleanup(client.close)
+        url = "/api/paper/intraday"
+        self.assertEqual(client.get(url).status_code, 200)
+        body = dict(account_id=1, revision="", mode="auto")
+        self.assertEqual(client.post(url+"/start", json=body).status_code, 400)
+        body["acknowledge_auto"] = True
+        self.assertEqual(client.post(url+"/start", json=body, headers={"Origin":"https://other.test"}).status_code, 403)
+        self.assertEqual(client.post(url+"/start", json={**body,"account_id":999}).status_code, 409)
+        self.assertTrue(client.post(url+"/start", json=body).json()["active"])
+        self.assertFalse(client.post(url+"/stop").json()["active"])
+
+    def test_radar_and_auction(self):
+        with patch("backend.quant_universe.get_pool_symbols",return_value=[]), \
+             patch.object(board_service, "_catalog", return_value={"boards":{
+                 "x":{"members":["sh600519","sz000001"],"kind":"行业","name":"测试行业"}}}):
+            data = market.radar([KEY,OTHER], agent.now)
+            self.assertIn("测试行业", data["notes"][0])
+            self.quote.update(price=9.1,amount=2e4)
+            result = market.radar([KEY,OTHER], agent.now, data)
+            self.assertEqual(result["alerts"], 2)
+            self.at = self.at.replace(hour=9,minute=26)
+            self.quote.update(quoted_at=self.at.isoformat())
+            self.assertIn("跳空", market.radar([KEY], agent.now, auction=True)["notes"][0])
+
+    def test_quant_buy_and_gate(self):
+        import time
+        self.enterContext(patch("backend.sentiment_service._recent_trade_date_str",return_value=DAY))
+        self.enterContext(patch("backend.sentiment_service.sentiment_is_fresh",return_value=True))
+        self.enterContext(patch("backend.sentiment_service.ensure_fresh_sentiment", return_value=(
+            dict(trade_date=DAY, cycle_stage="修复启动", sentiment_score=50), False, "cache")))
+        self.enterContext(patch("backend.evolution_hub.get_meta_alpha_trade_gate",
+                                return_value={"active":False, "symbol_signals":{}}))
+        self.enterContext(patch("backend.fundamentals_store.load_fundamentals_df", return_value=pd.DataFrame([
+            dict(symbol=KEY, updated_ts=time.time(), source="test", industry="同行业", has_risk_flag=False)])))
+        validation = dict(grade="B", passed=False, reasons=["拦截"])
+        pick = dict(canonical_key=KEY, name="测试", last_close=10, last_date=DAY, rank=1,
+                    score=0.8, ret_5d_pct=1, ann_vol_20d_pct=15.)
+        screen = dict(as_of_date=DAY, model_type="prism_moe", pool_id="ashare_core",
+                      market_risk=dict(regime="choppy_neutral", ann_vol_pct=15., above_ma20_pct=50.),
+                      top_picks=[pick], all_ranks={KEY:dict(rank=1, score=.8)}, sync_errors_count=0,
+                      stale_symbols=[], backtest={"validation_gate":validation})
+        self.enterContext(patch("backend.backtest_engine.run_multi_factor_screener",return_value=screen))
+        self.quote.update(price=10,ask=10,bid=9.99)
+        blocked = self.scan(job="model")
+        self.assertFalse(blocked["orders"])
+        self.assertEqual(blocked["state"], "observed", blocked)
+        validation.update(passed=True,reasons=[])
+        row = self.scan(job="model")
+        self.assertEqual(row["state"], "filled", row)
+        self.assertEqual(agent.overview()["fills"][0]["side"], "buy")
+        self.assertGreater(agent._positions(1)[0]["locked_today_qty"], 0)
+        snapshot = paper.get_account_snapshot(1)
+        self.assertIn("prism_moe", str(snapshot["performance"]["sources"]))
+        self.assertNotIn("unlinked", str(snapshot["performance"]["sources"]))
+        self.assertEqual(snapshot["recent_rebalances"][0]["executed"], 1)
+        self.assertTrue(snapshot["recent_rebalances"][1]["dry_run"])
