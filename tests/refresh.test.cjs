@@ -737,3 +737,59 @@ test("desk distinguishes a simulated fill, expires prices and labels ETF units",
   assert.doesNotMatch(run("tradeReference.board(deskSample,null,10)"),/买入参考/);
   assert.doesNotMatch(run("tradeReference.board({...deskSample,phase:'lunch'},null,0)"),/买入参考/);
 });
+
+test("intraday renders every job against real page IDs, even before the first scan", async () => {
+  const {context,load}=loadPage();
+  const html=readFileSync(path.join(__dirname,"../frontend/index.html"),"utf8");
+  const ids=new Set(Array.from(html.matchAll(/\bid="([^"]+)"/g), m=>m[1]));
+  const doc=context.document, lookup=doc.getElementById.bind(doc);
+  const el=doc.getElementById=id=>ids.has(id) ? lookup(id) : null;
+  context.setTimeout=context.clearTimeout=()=>{};
+  context.MutationObserver=class {observe(){}};
+  doc.querySelector=()=>el("tab-paper");
+  el("tab-paper").classList.contains=()=>true;
+  el("paper-account-select").value="1";
+  el("day-budget").validity={badInput:false};
+  el("day-budget").value="";
+  el("day-info").classList.toggle=()=>{};
+  const snapshot={
+    active:true,phase:"closed",next_model:null,updates:[],fills:[],
+    config:{revision:"initial",enabled:true,account_id:1,mode:"auto",pool_id:"mixed_all",limit:6,cooldown:30},
+    desk:{cash:5000,next_scan:"09:30",positions:[],signals:[],wait:[]}
+  };
+  context.fetch=async()=>({ok:true,json:async()=>snapshot});
+  load("trade-reference.js");
+  load("intraday.js");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(el("day-status").textContent,/已启动/);
+  assert.equal(el("day-desk").hidden,false);
+  for (const job of ["forecast","risk","model","radar","auction","morning"]) {
+    assert.match(el("day-"+job).innerHTML,/首次扫描/);
+  }
+  snapshot.updates.push({job:"forecast",state:"observed",stamp:"2026-12-18T10:00:00+08:00",
+    summary:"持仓双周期 5/5",orders:[],notes:[],fills:[],errors:[]});
+  context.switchTab=()=>{};
+  el("day-panel").scrollIntoView=()=>{};
+  el("day-open").onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(el("day-forecast").innerHTML,/持仓双周期 5\/5/);
+  assert.match(el("day-fills").innerHTML,/暂无盘中模拟成交/);
+
+  // Reproduce the settings submission path without POSTing to a real account.
+  context.showConfirmModal=async()=>true;
+  el("paper-account-select").selectedOptions=[{textContent:"测试账户"}];
+  for (const key of ["limit","cooldown"]) {
+    el("day-"+key).valueAsNumber=snapshot.config[key];
+    el("day-"+key).reportValidity=()=>true;
+  }
+  let posted=false;
+  context.fetch=async(url,opts)=>{
+    if (url.endsWith("/start") && opts.method==="POST") posted=true;
+    return {ok:true,json:async()=>snapshot};
+  };
+  await el("day-start").onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(posted,true);
+  assert.equal(el("day-message").hidden,true);
+  assert.match(el("day-status").textContent,/已启动/);
+});

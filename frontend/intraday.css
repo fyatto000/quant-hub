@@ -19,7 +19,7 @@
 #day-panel #day-start { height:36px; min-width:144px }
 #day-panel p { font-size:13px; line-height:1.6; margin:8px 0; overflow-wrap:anywhere }
 #day-panel .day-warn, #day-message { color:#ffae91 }
-.day-layout { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin:12px 0 }
+.day-layout { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin:12px 0 }
 .day-layout article {
   padding:14px; border:var(--edge); border-radius:14px;
   background:linear-gradient(125deg,#ffedc511,#14131150); box-shadow:inset 0 1px #fff1;
@@ -42,6 +42,9 @@
 #day-dock button { font:13px system-ui; background:transparent; border:0; border-radius:9px; color:inherit; cursor:pointer; padding:8px 12px; transition:background .18s }
 #day-dock button:hover, #day-dock #day-abort:hover { background:#ffda8d21 }
 #day-toast { bottom:74px; padding:12px; font-size:13px; width:max-content; max-width:min(390px,calc(100vw - 36px)); pointer-events:none; overflow-wrap:anywhere }
+@media(max-width:1160px) {
+  .day-layout { grid-template-columns:repeat(2,minmax(0,1fr)) }
+}
 @media(max-width:860px) {
   .day-layout { grid-template-columns:1fr }
   .day-layout article > div { height:114px }

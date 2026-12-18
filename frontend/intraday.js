@@ -35,7 +35,7 @@
   }
   function put(id, html) {
     const node = el(id);
-    if (node._html === html) return;
+    if (!node || node._html === html) return;
     node.innerHTML = html;
     node._html = html;
   }
@@ -162,7 +162,22 @@
       }
     };
   }
+  function hideAdvice(status) {
+    el("status").textContent = status;
+    el("guide").hidden = true;
+    clearTimeout(ageTimer);
+    if (data) delete data.desk;
+    el("desk").hidden = true;
+  }
   function render(next) {
+    try {
+      renderSnapshot(next);
+    } catch (error) {
+      console.error("盘中助手显示异常", error);
+      hideAdvice("已收到服务数据，页面显示异常，请刷新页面");
+    }
+  }
+  function renderSnapshot(next) {
     const c = next.config;
     if (data?.config.revision !== c.revision) {
       for (const key of ["mode","limit","cooldown","pool_id"]) el(key).value = c[key] ?? "ashare_core";
@@ -218,11 +233,7 @@
       }
     } catch {
       if (request === sequence) {
-        el("status").textContent = "状态未知，请核对服务连接";
-        el("guide").hidden = true;
-        clearTimeout(ageTimer);
-        if (data) delete data.desk;
-        el("desk").hidden = true;
+        hideAdvice("状态未知，请核对服务连接");
       }
     } finally {
       if (request === sequence) timer = setTimeout(refresh, data?.config.enabled ? 8000 : 25000);
