@@ -387,10 +387,17 @@ class IntradayTests(unittest.TestCase):
         self.assertTrue(ideas["reasons"])
         self.assertNotIn("qty", ideas["cards"][0])
         self.assertFalse(agent.overview()["fills"])
+        self.assertFalse(agent.overview(guide=True)["desk"]["signals"])
         validation.update(passed=True,reasons=[])
         row = self.scan(job="model")
         self.assertEqual(row["state"], "filled", row)
         self.assertEqual(agent.overview()["fills"][0]["side"], "buy")
+        report = agent.overview(guide=True)
+        signal, = report["desk"]["signals"]
+        self.assertEqual(signal["side"], "buy")
+        self.assertEqual(signal["amount"], -report["fills"][0]["net_amount"])
+        self.assertEqual(signal["stop"], row["orders"][0]["stop_loss_price"])
+        self.assertFalse(report["desk"]["positions"][0]["available"])
         self.assertEqual(row["ideas"]["cards"][0]["stop"], row["orders"][0]["stop_loss_price"])
         self.assertEqual(row["ideas"]["cards"][0]["target"], row["orders"][0]["take_profit_price"])
         self.assertGreater(agent._positions(1)[0]["locked_today_qty"], 0)
@@ -399,6 +406,52 @@ class IntradayTests(unittest.TestCase):
         self.assertNotIn("unlinked", str(snapshot["performance"]["sources"]))
         self.assertEqual(snapshot["recent_rebalances"][0]["executed"], 1)
         self.assertTrue(snapshot["recent_rebalances"][1]["dry_run"])
+
+    def test_reference_only_after_gate_and_recheck(self):
+        self.hold()
+        row = self.scan("confirm")
+        report = agent.overview(guide=True)
+        signal, = report["desk"]["signals"]
+        self.assertEqual((signal["qty"],signal["price"],signal["side"]),(1000,8.8,"sell"))
+        self.assertLess(signal["amount"],8800)
+        self.assertEqual(signal["seconds"],45)
+        self.assertFalse(report["fills"])
+        self.assertIsNone(signal["filled"])
+        self.quote.update(bid=8.2)
+        self.assertIn("偏离",agent.overview(guide=True)["desk"]["wait"][0])
+        self.quote.update(bid=8.8, bid_qty=100)
+        self.assertIn("可见数量",agent.overview(guide=True)["desk"]["wait"][0])
+        self.quote.update(bid_qty=2000)
+        self.at += timedelta(seconds=46)
+        self.assertFalse(agent.overview(guide=True)["desk"]["signals"])
+        self.at += timedelta(seconds=45)
+        self.quote.update(quoted_at=self.at.isoformat())
+        self.assertFalse(agent.overview(guide=True)["desk"]["signals"])
+        self.assertFalse(agent.overview()["fills"])
+
+    def test_reference_etf_filled_and_closed(self):
+        self.hold("XSHG:510300")
+        self.scan()
+        report = agent.overview(guide=True)
+        signal, = report["desk"]["signals"]
+        self.assertTrue(signal["etf"])
+        self.assertEqual(signal["filled"],report["fills"][0]["order_id"])
+        self.assertEqual(signal["amount"],report["fills"][0]["net_amount"])
+        self.assertFalse(report["desk"]["positions"])
+        self.at = self.at.replace(hour=15)
+        self.feed.reset_mock()
+        desk = agent.overview(guide=True)["desk"]
+        self.assertFalse(desk["signals"])
+        self.assertEqual(desk["next_scan"],"12-18 09:30")
+        self.feed.assert_not_called()
+
+    def test_reference_switch_or_pause_invalidates_quote(self):
+        self.hold()
+        self.scan("advice")
+        self.assertTrue(agent.overview(guide=True)["desk"]["signals"])
+        self.feed.side_effect = lambda keys: agent.stop() and {KEY:self.quote}
+        self.assertNotIn("desk",agent.overview(guide=True))
+        self.assertFalse(agent.overview()["fills"])
 
     def test_mixed_etf_cards_only_use_current_picks(self):
         plan = dict(execution_gate={"allow_buy":False, "reasons":["组合未通过"]},

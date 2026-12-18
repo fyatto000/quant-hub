@@ -10,7 +10,8 @@
   const labels = {running:"分析中", observed:"已评估", pending:"待确认", executing:"正在模拟成交",
     filled:"模拟已成交", expired:"已过期", interrupted:"任务超时", error:"数据异常", blocked:"有委托被拦截"};
   const esc = s => escapeHtml(String(s));
-  const line = o => (o.side === "sell" ? "卖出 " : "买入 ") + o.name + " " + o.qty + " 股 @ " + (o.fill_price ?? o.ref_price);
+  const isETF = o => o.etf ?? /:(50|51|52|56|58|15|16|18)/.test(o.symbol);
+  const line = o => (o.side === "sell" ? "卖出 " : "买入 ") + o.name + " " + o.qty + (isETF(o) ? " 份 @ " : " 股 @ ") + (o.fill_price ?? o.ref_price);
   const clock = stamp => stamp.slice(11,19);
   let data, busy = false, stopping = false, sequence = 0, timer, toastTimer, lastFill;
   const seen = new Set();
@@ -52,9 +53,36 @@
   }
   const money = n => Number(n).toLocaleString("zh-CN",{maximumFractionDigits:2});
   const units = etf => etf ? "份" : "股";
-  let ageTimer;
-  function renderGuide(next) {
+  let ageTimer, requestedAt = 0;
+  function drawDesk() {
     clearTimeout(ageTimer);
+    const node = el("desk");
+    node.hidden = document.hidden || !data?.active || !data.desk || !data.config.enabled ||
+      data.config.account_id !== selected();
+    if (node.hidden) return;
+    const field = el("budget");
+    const budget = field.validity.badInput ? 0 : field.value === "" ? null : Math.max(0,field.valueAsNumber);
+    const elapsed = Math.max(0, (Date.now()-requestedAt)/1000);
+    const desk = data.desk;
+    el("scan").textContent = "模拟账户 #" + data.config.account_id + " · 北京时间 · 下次选股 " + desk.next_scan;
+    put("tickets", tradeReference.board(data,budget,elapsed));
+    put("levels", tradeReference.levels(data));
+    const future = desk.signals.map(x => x.seconds-elapsed).filter(t => t>0);
+    if (future.length) ageTimer = setTimeout(drawDesk, Math.min(...future)*1000 + 10);
+  }
+  el("budget").addEventListener("input",drawDesk);
+  account.addEventListener("change",drawDesk);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      el("desk").hidden = true;
+      clearTimeout(ageTimer);
+    } else {
+      el("desk").hidden = true;
+      refresh();
+    }
+  });
+  function renderGuide(next) {
+    drawDesk();
     const cfg = next.config;
     el("guide").hidden = !cfg.enabled || !("next_model" in next);
     if (el("guide").hidden) return;
@@ -62,11 +90,6 @@
     const model = find("model"), radar = find("radar"), risk = find("risk");
     const ideas = model?.ideas || {};
     const live = next.active && next.phase === "live";
-    const recent = run => live && run?.remaining > 0 && (run.state === "pending" ||
-      (run.state === "observed" && cfg.mode === "advice"));
-    const actionable = run => cfg.mode !== "auto" && recent(run) ? run.orders : [];
-    const buys = actionable(model).filter(o => o.side === "buy");
-    const sales = [...actionable(risk),...actionable(model)].filter(o => o.side === "sell");
     const nextCheck = next.next_model ? "下轮 " + next.next_model : "等待下个交易时段";
     el("review").textContent = "#" + cfg.account_id + " · " + pools[cfg.pool_id] +
       (model ? " · " + clock(model.stamp) : "") + " · " + nextCheck + "（北京）";
@@ -77,9 +100,9 @@
     else if (model?.state === "error") status = "本轮暂停 · " + model.summary;
     else if (model?.state === "executing" || (model?.state === "pending" && cfg.mode === "auto")) status = "正在复核模拟委托";
     else if (model?.state === "filled") status = "本轮已模拟成交，勿重复下单";
-    else if (buys.length) status = "本轮可核对 " + buys.length + " 笔模拟买入";
+    else if (["observed","pending"].includes(model?.state) && model.orders.some(o => o.side === "buy") && model.remaining > 0) status = "有模拟买入方案 · 以顶部盘口复核结果为准";
     else if (model) status = "当前不新增仓位 · " + (alert || (model.orders.length ? "无有效买入方案" : "未选出可买标的"));
-    if (sales.length) status += " · 有持仓触发卖出，请看持仓与卖点";
+
     put("decision", "<b>" + esc(status) + "</b>" +
       (ideas.grade ? "<span>组合 " + esc(ideas.grade) + " 级 · 买入需 A/B 级且通过账户风控</span>" : ""));
     const cards = ideas.cards || [];
@@ -87,12 +110,10 @@
     const label = item => "<b>" + esc(item.name) + "</b> <small>" + esc(item.symbol.split(":").pop()) + "</small>";
     function candidate(item) {
       const key = item.symbol, unit = units(item.etf);
-      const order = buys.find(o => o.symbol === key);
       const fill = next.fills.find(f => f.symbol === key && f.side === "buy");
       const radarOnly = item.rank == null;
       const role = radarOnly ? "成交额观察" : "模型 #" + item.rank;
-      const qty = order ? "建议模拟买入 " + order.qty + unit :
-        fill ? "今日已买 " + fill.qty + unit : "观察 · 买入 0" + unit;
+      const qty = fill ? "今日模拟已买 " + fill.qty + unit : "仅观察";
       let body = "<div>" + label(item) + "<em>" + esc(qty) + "</em></div>";
       if (fill) body += "<p>" + clock(fill.created) + " 模拟成交 ¥" + fill.fill_price + " · 金额 ¥" + money(fill.fill_price * fill.qty) + "</p>";
       body += "<p>" + esc(role) + " · 参考 ¥" + esc(item.price);
@@ -100,17 +121,12 @@
         body += " · 日内 " + esc(item.pct) + "% · 成交 " + esc(item.turnover) + " 亿</p><p>仅看活跃度，未进入本轮量化候选</p>";
       } else {
         body += esc(item.drivers?.length ? " · " + item.drivers.join("、") : "") + "</p>";
-        if (order) {
-          const precision = item.etf ? 1000 : 100;
-          const low = Math.ceil(order.ref_price * (1-next.drift) * precision - 1e-8) / precision;
-          const high = Math.floor(order.ref_price * (1+next.drift) * precision + 1e-8) / precision;
-          const size = ideas.equity > 0 ? " · 占净值 " + (100 * order.est_amount / ideas.equity).toFixed(1) + "%" : "";
-          body += "<p>本轮复核 ¥" + low + "–" + high + " · 预计含费 ¥" + money(order.cash_required) + size + "</p>";
-        } else if (item.reason) body += "<p>" + esc(item.reason) + "</p>";
+        if (item.reason) body += "<p>" + esc(item.reason) + "</p>";
         body += "<p>按参考价测算 · 止损 ≤ " + esc(item.stop) + " · 止盈 ≥ " + esc(item.target) + "</p>";
       }
-      body += '<small class="day-calc" data-price="' + Number(item.price) + '" data-unit="' + unit + '"></small>';
-      return '<article class="' + (order ? "day-ready" : "") + '">' + body + "</article>";
+      const lot = /^XSHG:68[89]/.test(key) ? 200 : 100;
+      body += "<small>按 " + lot + unit + " 估算 ¥" + money(lot*item.price) + "（未含费，仅观察）</small>";
+      return "<article>" + body + "</article>";
     }
     const groups = [false,true].map(etf => {
       const list = cards.filter(x => x.etf === etf);
@@ -120,57 +136,30 @@
         "</small></h4>" + (items.map(candidate).join("") || "<p>等待有效行情和排名</p>") + "</section>";
     });
     put("entry", groups.join(""));
-    updateBudget();
     const holds = risk?.holdings || [];
-    const sellText = sales.map(o => "<p><b>" + esc(line(o)) + "</b> · " + esc(o.reason) + "</p>").join("");
     const held = holds.map(h => {
       const sold = next.fills.find(f => f.symbol === h.symbol && f.side === "sell" && f.created >= risk.stamp);
       const triggered = h.price != null && ((h.stop && h.price <= h.stop) || (h.target && h.price >= h.target));
-      const action = sales.find(o => o.symbol === h.symbol);
-      const state = sold ? "已模拟卖出 " + sold.qty : !live || risk.age > 45 ? "历史快照" : risk.state === "running" ? "复核中" :
-        h.price == null ? "报价缺失" : !h.available ? "T+1 冻结" : action ? "建议模拟卖出 " + action.qty :
+      const signal = risk.orders.find(o => o.symbol === h.symbol);
+      const unit = units(isETF(h));
+      const state = sold ? "已模拟卖出 " + sold.qty + unit : !live || risk.age > 45 ? "历史快照" : risk.state === "running" ? "复核中" :
+        h.price == null ? "报价缺失" : !h.available ? "T+1 冻结" : signal ? "触发风控 · 请看顶部复核状态" :
         triggered ? (risk.errors[0] || "已触线，等待复核") : "继续持有 · 卖出 0";
       return "<article><div>" + label(h) + "<em>" + esc(state) + "</em></div><p>现价 " +
-        esc(h.price ?? "—") + " · 持有 " + h.qty + " · 可卖 " + h.available +
+        esc(h.price ?? "—") + " · 持有 " + h.qty + unit + " · 可卖 " + h.available + unit +
         "</p><p>止损 ≤ " + esc(h.stop ?? "未设") + " · 止盈 ≥ " + esc(h.target ?? "未设") + "</p>" +
         (h.pair ? "<p>1 日 " + esc(h.pair[0]) + "%　2 日 " + esc(h.pair[1]) + "%</p><p>" +
           esc(h.forecast_note || "") + "</p>" : "") + "</article>";
     }).join("");
-    put("exit", sellText + '<div class="day-pair">' + (held || "<p>暂无持仓快照</p>") + "</div>");
+    put("exit", '<div class="day-pair">' + (held || "<p>暂无持仓快照</p>") + "</div>");
     el("foot").textContent = "仅限模拟 · 自动模式只执行通过风控的方案。入场需最新价、卖一价均在方案参考价 ±0.5% 内，最长 90 秒有效。持仓触及止损或止盈时复核全部可卖数量，受 T+1、冷却和每日笔数限制。";
-    const expires = [risk,model].filter(recent).filter(r => r.orders.length).map(r => r.remaining);
-    if (expires.length) ageTimer = setTimeout(() => {
-      if (data !== next) return;
-      for (const r of [risk,model]) if (r) r.remaining = 0;
-      renderGuide(next);
-      refresh();
-    }, 1000 * Math.min(...expires));
   }
-  function updateBudget() {
-    const budget = el("budget").valueAsNumber;
-    const ideas = data?.updates.find(x => x.job === "model")?.ideas;
-    const fees = ideas?.fees;
-    for (const box of el("entry").querySelectorAll(".day-calc")) {
-      const price = Number(box.dataset.price);
-      let text = "每 100 " + box.dataset.unit + " 约 ¥" + money(price * 100) + "（未含费）";
-      if (fees && budget > 0 && price > 0) {
-        const cap = Math.min(ideas.cash, budget);
-        const fill = Math.round(price * (1 + fees.slippage_bps / 10000) * 1e4) / 1e4;
-        const gross = Math.min(cap - fees.min_commission, cap / (1 + fees.commission_rate));
-        const qty = Math.max(0, Math.floor(gross / (fill * 100)) * 100);
-        text = "按预算和可用现金估算 " + qty + box.dataset.unit + " · 仅试算";
-      }
-      if (box.textContent !== text) box.textContent = text;
-    }
-  }
-  el("budget").addEventListener("input", updateBudget);
   for (const button of el("guide").querySelectorAll("[data-guide]")) {
     button.onclick = () => {
       for (const tab of el("guide").querySelectorAll("[data-guide]")) {
         el(tab.dataset.guide).hidden = button !== tab;
         tab.setAttribute("aria-pressed", String(button === tab));
       }
-      el("budget").parentElement.hidden = button.dataset.guide === "exit";
     };
   }
   function render(next) {
@@ -205,10 +194,12 @@
         seen.add(run.id);
       }
     }
-    put("fills", next.fills.map(f => "<p>" + clock(f.created) + " · #" + f.order_id + " " + esc(line(f)) + "</p>").join("") || "今日暂无盘中模拟成交");
+    const net = f => Number.isFinite(f.net_amount) ?
+      (f.side === "buy" ? " · 含费支出 ¥" : " · 净收 ¥") + money(Math.abs(f.net_amount)) : "";
+    put("fills", next.fills.map(f => "<p>" + clock(f.created) + " · #" + f.order_id + " " + esc(line(f)) + net(f) + "</p>").join("") || "今日暂无盘中模拟成交");
     const latest = next.fills[0];
     if (latest && lastFill?.account === c.account_id && latest.order_id > lastFill.id) {
-      toast("账户 #" + c.account_id + " 模拟成交 · " + line(latest));
+      toast("账户 #" + c.account_id + " 模拟成交 · " + line(latest) + net(latest));
       if (selected() === c.account_id && document.getElementById("tab-paper").classList.contains("active")) loadPaperSnapshot(c.account_id);
     }
     lastFill = {account:c.account_id, id:latest?.order_id || 0};
@@ -218,12 +209,20 @@
     if (busy || stopping) return;
     const request = ++sequence;
     try {
-      const result = await api();
-      if (request === sequence) render(result);
+      const start = Date.now();
+      const show = !document.hidden && document.getElementById("tab-paper").classList.contains("active");
+      const result = await api(show ? "?guide=true" : "");
+      if (request === sequence) {
+        requestedAt = start;
+        render(result);
+      }
     } catch {
       if (request === sequence) {
         el("status").textContent = "状态未知，请核对服务连接";
         el("guide").hidden = true;
+        clearTimeout(ageTimer);
+        if (data) delete data.desk;
+        el("desk").hidden = true;
       }
     } finally {
       if (request === sequence) timer = setTimeout(refresh, data?.config.enabled ? 8000 : 25000);
@@ -288,8 +287,8 @@
     el("panel").scrollIntoView({block:"center"});
     refresh();
   };
-  new MutationObserver(controls).observe(account,{childList:true});
+  new MutationObserver(() => {controls(); drawDesk();}).observe(account,{childList:true});
   account.addEventListener("change", controls);
-  document.querySelector('[data-tab="paper"]').addEventListener("click", refresh);
+  document.querySelector('[data-tab="paper"]').addEventListener("click", () => setTimeout(refresh,0));
   refresh();
 })();

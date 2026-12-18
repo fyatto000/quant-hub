@@ -707,3 +707,33 @@ test("P21 health calendar distinguishes offline years and keeps untrusted text i
   await run('$("ops-sync").onclick()');
   assert.deepEqual(urls[1],["/api/system/calendar/refresh","POST"]);
 });
+
+test("read-only desk caps single-ticket sizing, never enlarges a buy or scales a sale", () => {
+  const {run,load}=loadPage();
+  load("trade-reference.js");
+  run(`const fees={slippage_bps:5, commission_rate:0.00025, min_commission:5};
+    const buy={side:"buy",symbol:"XSHG:510300",qty:1000,price:4,amount:4007,etf:true};`);
+  assert.equal(run("tradeReference.size(buy,2000,fees).qty"),400);
+  assert.equal(run("tradeReference.size(buy,10000,fees).qty"),1000);
+  assert.equal(run("tradeReference.size(buy,400,fees).qty"),0);
+  assert.equal(run("tradeReference.size({...buy,symbol:'XSHG:688008'},700,fees).qty"),0);
+  assert.equal(run("tradeReference.size({...buy,side:'sell'},0,fees).qty"),1000);
+  assert.equal(run("tradeReference.size(buy,null,fees).amount"),4007);
+});
+
+test("desk distinguishes a simulated fill, expires prices and labels ETF units", () => {
+  const {run,load}=loadPage();
+  load("trade-reference.js");
+  run(`const deskSample={drift:0.005,active:true,phase:"live",updates:[],fills:[],
+    desk:{next_scan:"10:15",positions:[],cash:3000,wait:[],fees:{slippage_bps:0,min_commission:5,commission_rate:.00025},
+      signals:[{symbol:"XSHG:510300",name:"<ETF>",side:"buy",etf:true,ref:4,price:4,last:4,
+      qty:500,amount:2005,seconds:10,filled:13,stop:3.8,target:4.4,quote_time:"10:01:00",until:"10:01:10",reason:"回测"}]}};`);
+  const html=run("tradeReference.board(deskSample,null,0)");
+  assert.match(html,/500 份/);
+  assert.match(html,/模拟已成交 #13/);
+  assert.match(html,/3.980.*4.020/);
+  assert.match(html,/2,005.00/);
+  assert.doesNotMatch(html,/<ETF>/);
+  assert.doesNotMatch(run("tradeReference.board(deskSample,null,10)"),/买入参考/);
+  assert.doesNotMatch(run("tradeReference.board({...deskSample,phase:'lunch'},null,0)"),/买入参考/);
+});

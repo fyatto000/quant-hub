@@ -1464,9 +1464,9 @@ class IntradayOptions(BaseModel):
 
 
 @app.get("/api/paper/intraday")
-def intraday_status(request: Request):
+def intraday_status(request: Request, guide: bool = False):
     _workbench_only(request)
-    return intraday.overview()
+    return intraday.overview(guide=guide)
 
 
 @app.post("/api/paper/intraday/start")

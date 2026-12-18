@@ -10,7 +10,8 @@ import sqlite3
 from uuid import uuid4
 
 from . import holding_forecasts, intraday_market as market, paper_trading as paper, research_session
-from .trading_calendar import CST
+from .trading_calendar import CST, verified_session
+from . import trade_reference
 
 LOG = logging.getLogger(__name__)
 DEFAULT = dict(pool_id="ashare_core", enabled=False, account_id=None, mode="advice", limit=6, cooldown=30, revision="")
@@ -221,7 +222,8 @@ def execute(run_id, *, automatic=False):
                     source="auto_quant", rationale=f"[盘中模拟 #{run_id}] {order['reason']}",
                     portfolio_guard=guard, intraday_ticket=ticket)
                 filled = result["order"]
-                fills.append(f"#{filled['id']} {filled['name']} {filled['qty']} 股 @ {filled['fill_price']}")
+                unit = "份" if market.parse_symbol(key).is_etf else "股"
+                fills.append(f"#{filled['id']} {filled['name']} {filled['qty']} {unit} @ {filled['fill_price']}")
                 if guard:
                     guard["last_order"] = filled["id"]
             except ValueError as exc:
@@ -442,7 +444,27 @@ def tick(cfg, job, slot):
         execute(run_id, automatic=True)
 
 
-def overview():
+def overview(guide=False):
+    status = _overview(guide)
+    if not guide or "desk" not in status:
+        return status
+    keys = [order["symbol"] for _, order, _ in trade_reference.candidates(status)]
+    if not keys:
+        return status
+    # Never keep the SQLite read transaction open during the network request.
+    try:
+        prices = market.quotes(keys)
+    except Exception:
+        LOG.warning("参考卡暂时无法复核行情", exc_info=True)
+        prices = {}
+    # A stop, new run, fill or account change during the quote invalidates old plans.
+    current = _overview(True)
+    if "desk" in current and current["config"]["revision"] == status["config"]["revision"]:
+        trade_reference.check(current, prices, now(), _check_limits)
+    return current
+
+
+def _overview(guide):
     at = now()
     phase = market.phase(at)
     with db() as c:
@@ -451,9 +473,11 @@ def overview():
         active = cfg["enabled"] and research_session.present()
         account = cfg["account_id"]
         args = (account,str(at.date()))
-        fills = [dict(x) for x in c.execute("""SELECT f.order_id,f.symbol,f.side,f.created,o.name,o.qty,o.fill_price
+        fills = [dict(x) for x in c.execute("""SELECT f.order_id,f.run_id,f.symbol,f.side,f.created,o.name,o.qty,o.fill_price,o.net_amount,o.rationale
             FROM intraday_fills f JOIN paper_orders o ON o.id=f.order_id
             WHERE f.account_id=? AND f.day=? ORDER BY f.order_id DESC""",args)]
+        for f in fills:
+            f["etf"] = market.parse_symbol(f["symbol"]).is_etf
         updates = []
         for job in ("risk","model","forecast","radar","auction","morning"):
             row = c.execute("""SELECT * FROM intraday_runs WHERE account_id=? AND day=? AND revision=?
@@ -481,9 +505,23 @@ def overview():
                 summary=r.get("summary",""), orders=r.get("orders",[]), notes=r.get("notes",[]),
                 fills=r.get("fills",[]), errors=r.get("errors",[]), notify=r.get("notify") and elapsed<=60,
                 remaining=max(0,int(TTL-elapsed))))
-        return dict(config=cfg, phase=phase, active=active, day=str(at.date()), updates=updates, fills=fills,
+        status = dict(config=cfg, phase=phase, active=active, day=str(at.date()), updates=updates, fills=fills,
                     next_model=next_model(at), drift=market.DRIFT,
                     calendar_ready=at.year in market.CLOSURES)
+        if guide and active:
+            acc = c.execute("SELECT * FROM paper_accounts WHERE id=? AND status='active'", (account,)).fetchone()
+            if acc:
+                fees = {k:acc[k] for k in ("commission_rate", "min_commission", "slippage_bps", "stamp_duty_rate")}
+                positions = []
+                for p in c.execute("SELECT * FROM paper_positions WHERE account_id=? AND total_qty>0", (account,)):
+                    prior = p["last_buy_date"] and p["last_buy_date"] < str(at.date())
+                    qty = p["total_qty"] if prior and verified_session(at.date()) else p["available_qty"]
+                    positions.append(dict(symbol=p["canonical_key"], name=p["name"], qty=p["total_qty"],
+                        available=qty, stop=p["stop_loss_price"], target=p["take_profit_price"],
+                        etf=market.parse_symbol(p["canonical_key"]).is_etf))
+                status["desk"] = dict(fees=fees, cash=acc["cash"], signals=[], wait=[], positions=positions,
+                                      next_scan=trade_reference.next_scan(at, status["next_model"]))
+        return status
 
 
 def _read_config():

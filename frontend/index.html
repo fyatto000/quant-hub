@@ -10,7 +10,7 @@
   <link rel="stylesheet" href="/static/liquid.css?v=boards-1" />
   <link rel="stylesheet" href="/static/boards.css?v=boards-1" />
   <link rel="stylesheet" href="/static/evolution.css?v=p21" />
-  <link rel="stylesheet" href="/static/intraday.css?v=p17b" />
+  <link rel="stylesheet" href="/static/intraday.css?v=desk1" />
   <script src="/static/motion.js?v=stable2" defer></script>
   <script src="/static/atlas.js?v=stable2" defer></script>
   <script src="/static/vendor/echarts.min.js"></script>
@@ -869,6 +869,15 @@
           <span id="day-status" role="status">正在读取状态…</span>
           <button id="day-stop" class="btn" type="button">紧急停止</button>
         </div>
+        <section id="day-desk" aria-label="盘中买卖参考" hidden>
+          <header>
+            <div><h4>盘中买卖参考</h4><span id="day-scan"></span></div>
+            <label>单笔买入上限 ¥ <input id="day-budget" type="number" min="0" step="100" placeholder="按模拟方案" inputmode="decimal"></label>
+          </header>
+          <div id="day-tickets"></div>
+          <div id="day-levels"></div>
+          <footer>仅按模拟账户测算，不读取券商持仓，不代下单。预算只下调每笔买入数量，多笔合计请核对可用资金。卖出以你实际可卖数量为限。</footer>
+        </section>
         <div class="day-controls">
           <label>运行模式<select id="day-mode">
             <option value="advice">只给建议</option>
@@ -887,12 +896,11 @@
         <p id="day-info" class="muted">使用上方选中的模拟账户。工作台打开时运行，关闭页面后暂停。</p>
         <p id="day-message" role="status" hidden></p>
         <section id="day-guide" hidden aria-label="模拟交易建议">
-          <header><h4>模拟交易建议</h4><span id="day-review"></span></header>
+          <header><h4>模型与持仓明细</h4><span id="day-review"></span></header>
           <div id="day-decision"></div>
           <div class="day-tabs">
             <button type="button" data-guide="entry" aria-pressed="true">买入候选</button>
             <button type="button" data-guide="exit" aria-pressed="false">持仓与卖点</button>
-            <label>试算预算 ¥ <input id="day-budget" type="number" min="0" step="100" placeholder="输入金额"></label>
           </div>
           <div id="day-entry" class="day-pair"></div>
           <div id="day-exit" hidden></div>
@@ -1713,7 +1721,8 @@
   <script src="/static/app.js?v=p21"></script>
   <script src="/static/boards.js?v=boards-2"></script>
   <script src="/static/evolution.js?v=p21"></script>
-  <script src="/static/intraday.js?v=p19"></script>
+  <script src="/static/trade-reference.js?v=desk1"></script>
+  <script src="/static/intraday.js?v=desk1"></script>
   <script src="/static/nebula_ui.js?v=boards-1"></script>
 </body>
 </html>
