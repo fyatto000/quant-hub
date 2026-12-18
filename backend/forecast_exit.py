@@ -28,7 +28,7 @@ def reduced_today(conn: sqlite3.Connection, account_id: int, symbol: str, day: s
 
 
 def forecast_exit(conn: sqlite3.Connection, pos: dict, account: dict, *, mode: str, is_etf: bool,
-                  day: str, now: datetime, equity: float) -> dict:
+                  day: str, now: datetime, equity: float, pair=None) -> dict:
     symbol = pos["canonical_key"]
     result = dict(symbol=symbol, name=pos["name"], mode=mode, triggered=False, qty=0)
     if reduced_today(conn, account["id"], symbol, day):
@@ -40,7 +40,7 @@ def forecast_exit(conn: sqlite3.Connection, pos: dict, account: dict, *, mode: s
     if any(dt.year not in CLOSURES for dt in targets):
         return dict(result, note="预测跨出已核对交易日历，暂停提前止盈")
     try:
-        rows = conn.execute(
+        rows = pair if pair is not None else conn.execute(
             """SELECT id,batch_key,created_at,horizon_days,target_date,direction,base_close,
                       expected_return_pct,up_probability FROM predictions
                WHERE symbol=? AND base_date=? AND status='pending' AND source_engine='Kronos-GPU'

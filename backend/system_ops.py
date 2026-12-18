@@ -651,7 +651,7 @@ async def scheduler_loop() -> None:
             now_cst = datetime.now(CST)
             if (cfg["full_evolution"] or cfg.get("weekdays_only", True)) and not is_session(now_cst.date()):
                 continue
-            if not audit.due(cfg, now_cst):
+            if not await asyncio.to_thread(audit.due, cfg, now_cst):
                 continue
             try:
                 await asyncio.to_thread(run_after_close_pipeline, None, "scheduled")

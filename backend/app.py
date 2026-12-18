@@ -1397,6 +1397,9 @@ def research_status():
 
 
 class EvolutionOptions(BaseModel):
+    ai_research: bool = False
+    ai_limit: int = Field(4, ge=0, le=20)
+    ai_units: int = Field(60000, ge=0, le=500000)
     ai_events: bool = False
     reflection: bool = False
     analysis: bool = False

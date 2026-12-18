@@ -64,6 +64,81 @@ class EvolutionTests(TestCase):
         self.run_at(15)
         self.assertEqual(self.effects, ["kronos","meta_predict","preview"])
 
+    def test_coverage_repair_only_missing_jobs(self):
+        from backend import autonomy, pipeline_audit
+        day = "2026-12-16"
+        self.run_at(scheduled=True)
+        self.effects.clear()
+        cfg = ops.get_scheduler_config()
+        self.assertFalse(pipeline_audit.due(cfg,self.now))
+        self.watch.return_value.append("XSHG:512800")
+        self.assertTrue(pipeline_audit.due(cfg,self.now))
+        cfg["evolution_options"].update(analysis=True,paper_execute=True,account_id=1)
+        result = full.run(cfg,"scheduled")["result"]
+        self.assertEqual(self.effects,["kronos","meta_predict","preview"])
+        self.assertIn("XSHG:512800",result["targets"])
+        self.assertFalse(autonomy.needs_update(day))
+        picks = [dict(canonical_key=str(n)) for n in range(6)]
+        self.assertEqual(autonomy.targets(["1","9"],dict(picks=picks)),list("012349"))
+
+    def test_ai_precharge_survives_retries_and_blocks_unselected_features(self):
+        from backend import autonomy as a
+        day = str(datetime.now(CST).date())
+        o = dict(ai_limit=1,ai_units=4000,ai_research=True)
+        with a.ai_scope(day,o,"reflection"), self.assertRaises(ValueError):
+            a.bounded({})
+        with a.ai_scope(day,o,"daily_evolution"):
+            with self.assertRaises(ValueError):
+                a.bounded({"text":"字"*1000})
+            self.assertEqual(a.bounded({})["max_tokens"],3072)
+        with a.ai_scope(day,o,"daily_evolution"), self.assertRaises(ValueError):
+            a.bounded({})
+        self.assertEqual(a.budget(day)["calls"],1)
+        self.assertEqual(a.bounded({}),{})
+
+    def test_memory_release_after_heavy_work_only(self):
+        with patch.object(research_session,"_reclaim_idle_memory") as trim:
+            research_session.release_after_research()
+            trim.assert_not_called()
+            self.memory.return_value = 800
+            research_session.release_after_research()
+            trim.assert_called_once()
+
+    def test_ai_can_only_choose_existing_hypotheses(self):
+        import asyncio
+        from backend import rd_agent_service as rd
+        with patch.object(rd,"_call_deepseek") as api:
+            api.return_value = {"name":"invalid","code":"arbitrary"}
+            with self.assertRaises(ValueError):
+                asyncio.run(rd._daily_proposal([],"key","test",""))
+            pick = next(rd._hypotheses([]))
+            api.return_value = {"name":pick["name"],"code":"arbitrary"}
+            self.assertEqual(asyncio.run(rd._daily_proposal([],"key","test","")),pick)
+
+    def test_freeze_research_once_per_week(self):
+        from backend import autonomy as a
+        day = str(datetime.now(CST).date())
+        rolling = dict(asof=day,winner=None,qualified=False)
+        fusion = dict(asof=day,dates=650,size=60,delta={},rows=[dict(id="ensemble",grade="B",passed=False)])
+        with patch("backend.research_history.load_history",return_value={}) as load, \
+                patch("backend.strategy_lab.run_comparison",return_value=rolling), \
+                patch("backend.ensemble_lab.run_experiment",return_value=fusion):
+            self.assertFalse(a.weekly(day)["qualified"])
+            self.assertTrue(a.weekly(day)["research_only"])
+            load.assert_called_once()
+
+    def test_new_hypotheses_safe_and_unique(self):
+        import pandas as pd
+        from backend import rd_agent_service as rd, factor_engine as engine
+        proposals = list(rd._hypotheses([]))
+        self.assertGreater(len(proposals),365)
+        self.assertEqual(len({p["code"] for p in proposals}),len(proposals))
+        self.assertEqual(list(rd._hypotheses(proposals)),[])
+        frame = pd.DataFrame({k:range(1,151) for k in ("open","high","low","close","volume","amount")})
+        for p in proposals[:24]:
+            engine.validate_factor_ast(p["code"])
+            self.assertEqual(len(engine.execute_factor_safe(p["code"],frame)),len(frame))
+
     def test_extended_recovery_and_no_false_completion(self):
         self.fail.add("market_quality")
         for minute in (0,5,20):
@@ -303,11 +378,12 @@ class EvolutionTests(TestCase):
         preview=service("paper_trading.run_auto_quant_rebalance",dict(data_freshness_ok=True,
             mtm_refreshed=True,executed_orders=[],buy_plan=[],sell_plan=[],no_trade_reasons=[],audit_id=11))
         service("strategy_lab.scheduled_comparison",dict(action="hold"))
+        service("autonomy.weekly",dict(action="weekly"))
         service("shadow_lab.run_shadow",dict(action="ok"))
         backup=service("system_ops.create_db_backup",dict(filename="test.db",size_kb=12))
         report=self.run_at()
-        self.assertEqual(report["ok_count"],17,report["steps"])
-        self.assertEqual(self.run_at(10)["reused_count"],17)
+        self.assertEqual(report["ok_count"],18,report["steps"])
+        self.assertEqual(self.run_at(10)["reused_count"],18)
         self.assertTrue(preview.call_args.kwargs["dry_run"])
         self.assertFalse(predict.call_args.kwargs["auto_prereq"])
         self.assertFalse(events.call_args.kwargs["use_ai"])

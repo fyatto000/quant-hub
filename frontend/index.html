@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="/static/terminal.css?v=stable2" />
   <link rel="stylesheet" href="/static/liquid.css?v=boards-1" />
   <link rel="stylesheet" href="/static/boards.css?v=boards-1" />
-  <link rel="stylesheet" href="/static/evolution.css?v=p18" />
+  <link rel="stylesheet" href="/static/evolution.css?v=p19" />
   <link rel="stylesheet" href="/static/intraday.css?v=p17b" />
   <script src="/static/motion.js?v=stable2" defer></script>
   <script src="/static/atlas.js?v=stable2" defer></script>
@@ -1479,14 +1479,20 @@
         </div>
         <div id="evo-options">
           <label><input id="evo-full" type="checkbox">使用全系统进化流程</label>
-          <p id="evo-description">在工作台打开的交易日执行。包含资讯、行情核验、复盘学习、选股、预测、模拟盘估值与调仓预览、对照验证和热备份。</p>
+          <p id="evo-description">在工作台打开的交易日执行。自动复盘、探索因子、跟踪影子策略，每周做滚动与融合验证。为自选、模拟持仓、选股前五名去重补齐预测。盘中自动模拟交易由盘中助手独立控制。</p>
           <div class="evo-opt-grid">
             <label><input id="evo-ai-events" type="checkbox">AI 筛选政策与传闻</label>
             <label><input id="evo-reflection" type="checkbox">AI 错题反思</label>
             <label><input id="evo-analysis" type="checkbox">AI 研判前 5 名并入库</label>
-            <label><input id="evo-execute" type="checkbox">允许每日自动模拟买卖</label>
+            <label><input id="evo-ai-research" type="checkbox">AI 选择候选因子</label>
+            <label><input id="evo-execute" type="checkbox">允许盘后自动模拟买卖</label>
             <select id="evo-account" aria-label="进化使用的模拟账户"><option value="">首个账户 · 仅预览</option></select>
           </div>
+          <div class="evo-opt-grid">
+            <label>每日 AI 请求上限<input id="evo-ai-limit" type="number" min="0" max="20" value="4"></label>
+            <label>每日用量上限<input id="evo-ai-units" type="number" min="0" max="500000" value="60000"></label>
+          </div>
+          <p>仅限全系统进化中的付费 AI。按请求 JSON 字节数加 3072 个输出令牌预扣，失败也计入。用量不等于费用，设为 0 可禁止调用。</p>
           <p>以上可选项同时适用于顶部一键进化与全系统定时任务。AI 会将对应研究数据发送至 DeepSeek 并消耗额度。模拟买卖只适用于所选模拟账户，每个交易日最多执行一次。保存后生效。</p>
         </div>
         <div id="evo-custom" class="sched-tasks-grid">
@@ -1692,10 +1698,10 @@
       </main>
     </div>
   </dialog>
-  <script src="/static/app.js?v=p18c"></script>
+  <script src="/static/app.js?v=p19"></script>
   <script src="/static/boards.js?v=boards-2"></script>
-  <script src="/static/evolution.js?v=p18"></script>
-  <script src="/static/intraday.js?v=p17b"></script>
+  <script src="/static/evolution.js?v=p19"></script>
+  <script src="/static/intraday.js?v=p19"></script>
   <script src="/static/nebula_ui.js?v=boards-1"></script>
 </body>
 </html>

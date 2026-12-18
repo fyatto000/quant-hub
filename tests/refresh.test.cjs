@@ -643,3 +643,21 @@ test("late replies and fallback bars cannot overwrite the latest history or cros
   assert.equal(state.historyCache.size, 2);
   assert.equal(state.historyCache.has("000001"), false);
 });
+
+test("P19 renders account change, watch coverage, weekly validation and reserved AI use", async () => {
+  const {run,context,load} = loadPage();
+  context.clearTimeout = context.setTimeout = () => {};
+  context.fetch = async () => ({ok:true,json:async()=>({
+    today:"2026-12-18",report:{p19:true,selected:["weekly_validation"],fail_count:0,
+      finished_at:"2026-12-18T16:00:00+08:00",steps:{weekly_validation:{ok:true}},
+      accounts:[{account_id:1,change:125,previous:"2026-12-17",total_equity:999,max_drawdown_pct:-1}],
+      ai_usage:{calls:2,units:7900},targets:["a","b"]}
+  })});
+  load("evolution.js");
+  run('$("evo-dialog").showModal=function(){this.open=true};$("evo-history").onclick()');
+  await new Promise(resolve=>setImmediate(resolve));
+  const html=run('$("evo-list").innerHTML');
+  assert.match(html,/预测目标 2 只 · AI 请求 2 次 · 预扣用量 7900/);
+  assert.match(html,/较 2026-12-17 \+¥125.00/);
+  assert.match(html,/每周滚动与融合验证/);
+});

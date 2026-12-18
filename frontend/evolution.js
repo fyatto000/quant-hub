@@ -1,7 +1,7 @@
 (() => {
   const by = id => document.getElementById(id);
   const dialog = by("evo-dialog"), date = by("evo-date"), run = by("evo-run");
-  const optIds = {ai_events:"evo-ai-events", reflection:"evo-reflection", analysis:"evo-analysis", paper_execute:"evo-execute"};
+  const optIds = {ai_research:"evo-ai-research",ai_events:"evo-ai-events", reflection:"evo-reflection", analysis:"evo-analysis", paper_execute:"evo-execute"};
   const label = key => researchTasks[key] || key;
   const esc = value => escapeHtml(String(value ?? ""));
   let timer, version=0, busy=false, saved, message="", loading=0;
@@ -23,6 +23,8 @@
     const options=cfg.evolution_options || {};
     by("evo-full").checked=!!cfg.full_evolution;
     for (const [k,id] of Object.entries(optIds)) by(id).checked=!!options[k];
+    by("evo-ai-limit").value=options.ai_limit ?? 4;
+    by("evo-ai-units").value=options.ai_units ?? 60000;
     toggle();
     const select=by("evo-account");
     select.replaceChildren(new Option("首个账户 · 仅预览",""));
@@ -42,6 +44,13 @@
     if (!saved) { alert("定时设置尚未加载，请重新打开设置。"); return null; }
     const o={account_id:Number(by("evo-account").value)||null};
     for (const [k,id] of Object.entries(optIds)) o[k]=by(id).checked;
+    for (const [field,id,max] of [["ai_limit","evo-ai-limit",20],["ai_units","evo-ai-units",500000]]) {
+      const raw=by(id).value;
+      o[field]=Number(raw);
+      if (raw==="" || !Number.isInteger(o[field]) || o[field]<0 || o[field]>max) {
+        alert("请填写 0 至 "+max+" 的整数上限。"); by(id).focus(); return null;
+      }
+    }
     if (o.paper_execute && !o.account_id) { alert("请先选择模拟账户。"); return null; }
     const notice=optional(o);
     if (notice && !confirm("保存后，手动和定时全系统进化均会启用"+notice+"。确认保存？")) return null;
@@ -49,7 +58,7 @@
   }
 
   function optional(o) {
-    return [o.ai_events && "付费资讯筛选",o.reflection && "付费反思",o.analysis && "付费研判",
+    return [o.ai_research && "付费因子筛选",o.ai_events && "付费资讯筛选",o.reflection && "付费反思",o.analysis && "付费研判",
       o.paper_execute && "模拟账户 #"+o.account_id+" 自动买卖"].filter(Boolean).join("、");
   }
 
@@ -58,6 +67,20 @@
     const data=await resp.json();
     if (!resp.ok) throw new Error(typeof data.detail==="string"?data.detail:"请求失败，请检查服务");
     return data;
+  }
+
+  function daily(r) {
+    if (!r.p19 || !r.finished_at) return "";
+    const money = n => "¥" + Number(n).toLocaleString("zh-CN",{minimumFractionDigits:2,maximumFractionDigits:2});
+    const lines = (r.accounts || []).map(a => {
+      const change = a.change==null ? "首条净值记录" :
+        "较 "+a.previous+" "+(a.change>0?"+":"")+money(a.change);
+      return "<div>模拟账户 #"+esc(a.account_id)+" · 权益 "+money(a.total_equity)+" · "+esc(change)+
+        " · 最大回撤 "+esc(a.max_drawdown_pct)+"%</div>";
+    });
+    const ai=r.ai_usage || {};
+    return '<section class="evo-daily"><b>盘后摘要</b>预测目标 '+(r.targets || []).length+
+      ' 只 · AI 请求 '+esc(ai.calls ?? 0)+' 次 · 预扣用量 '+esc(ai.units ?? 0)+lines.join("")+'</section>';
   }
 
   function render(data) {
@@ -80,7 +103,7 @@
     by("evo-note").textContent=message || info.join(" · ") || (today?
       (data.scheduled?"定时 "+data.time+" · ":"")+"交易日 15:10 后可执行，请保持工作台打开":"请选择其他日期");
     const box=by("evo-list");
-    const html=(!today && !r.selected ? [] : plan).map((key,i)=>{
+    const html=daily(r)+(!today && !r.selected ? [] : plan).map((key,i)=>{
       const s=steps[key], running=active && r.current===key;
       const status=running?"执行中":s?.reused && s.ok?"沿用":s?.ok?"完成":s?.blocked_by?"等待":s?.exhausted?"需核对":s?"失败":"待执行";
       const detail=s?.blocked_by?"等待"+s.blocked_by.map(label).join("、"):s?.error||s?.summary?.action||"";
@@ -104,7 +127,7 @@
       box.innerHTML=html;
       box.scrollTop=scroll;
     }
-    by("evo-mode").textContent=optional(data.options||{}) || "本地研究 · 模拟盘仅预览";
+    by("evo-mode").textContent=optional(data.options||{}) || "本地研究 · 盘后调仓仅预览";
     run.disabled=busy || active || !today;
     run.textContent=active||busy?"执行中":complete?"检查缺口":r.selected?"接续未完成项":"执行今日进化";
     date.disabled=busy;

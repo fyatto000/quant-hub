@@ -1134,6 +1134,7 @@ def refresh_statistical_rules(cal: dict | None = None) -> list[dict[str, Any]]:
 
 
 async def run_llm_reflexion(llm_model: str = "deepseek-flash") -> dict[str, Any]:
+    from .autonomy import bounded
     """Use DeepSeek to synthesize recent prediction mistakes & paper-trading losses into structured IF-THEN rules."""
     from .rd_agent_service import DEEPSEEK_API_URL, _extract_json_obj, _read_deepseek_key
     from .review_db import get_review_summary
@@ -1178,7 +1179,7 @@ async def run_llm_reflexion(llm_model: str = "deepseek-flash") -> dict[str, Any]
         resp = await client.post(
             DEEPSEEK_API_URL,
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json={
+            json=bounded({
                 "model": llm_model,
                 "messages": [
                     {"role": "system", "content": "你是严谨的量化系统反思专家，只输出合法 JSON。"},
@@ -1186,7 +1187,7 @@ async def run_llm_reflexion(llm_model: str = "deepseek-flash") -> dict[str, Any]
                 ],
                 "response_format": {"type": "json_object"},
                 "temperature": 0.25,
-            },
+            }),
         )
         resp.raise_for_status()
         raw_text = resp.json()["choices"][0]["message"]["content"]

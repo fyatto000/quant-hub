@@ -47,6 +47,9 @@ def previous(cfg, now):
 
 def due(cfg, now):
     if cfg.get("last_run_date") == now.date().isoformat():
+        if cfg.get("full_evolution") and now.strftime("%H:%M") >= cfg["run_time"]:
+            from .autonomy import needs_update
+            return needs_update(now.date().isoformat())
         return False
     if now.strftime("%H:%M") < cfg["run_time"]:
         return False

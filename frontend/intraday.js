@@ -6,7 +6,7 @@
   const modes = {advice:"只给建议", confirm:"确认后模拟交易", auto:"全自动模拟交易"};
   const pools = {ashare_core:"A 股",mixed_all:"股票 + ETF",etf_core:"ETF"};
   const phases = {pre:"盘前", auction:"竞价观察", live:"盘中", lunch:"午休", closed:"非运行时段"};
-  const jobs = {risk:"持仓风控", radar:"市场雷达", model:"量化方案", morning:"盘前快讯", auction:"竞价观察"};
+  const jobs = {forecast:"持仓预测", risk:"持仓风控", radar:"市场雷达", model:"量化方案", morning:"盘前快讯", auction:"竞价观察"};
   const labels = {running:"分析中", observed:"已评估", pending:"待确认", executing:"正在模拟成交",
     filled:"模拟已成交", expired:"已过期", interrupted:"任务超时", error:"数据异常", blocked:"有委托被拦截"};
   const esc = s => escapeHtml(String(s));
@@ -47,7 +47,7 @@
     const mismatch = c.enabled && selected() && selected() !== c.account_id;
     el("info").textContent = (mismatch ? "正在监控其他账户，更新设置才会切换。 " : "") +
       (c.account_id ? "账户 #" + c.account_id + " · 今日盘中成交 " + data.fills.length + "/" + c.limit + " 笔 · 冷却 " + c.cooldown + " 分钟。 " : "") +
-      "仅在工作台打开时运行，设置跨日保留。";
+      "仅在工作台打开时运行。连续交易时每 5 分钟检查持仓预测，满足条件可提前减仓。";
     el("info").classList.toggle("day-warn", Boolean(mismatch));
   }
   const money = n => Number(n).toLocaleString("zh-CN",{maximumFractionDigits:2});
@@ -132,7 +132,9 @@
         triggered ? (risk.errors[0] || "已触线，等待复核") : "继续持有 · 卖出 0";
       return "<article><div>" + label(h) + "<em>" + esc(state) + "</em></div><p>现价 " +
         esc(h.price ?? "—") + " · 持有 " + h.qty + " · 可卖 " + h.available +
-        "</p><p>止损 ≤ " + esc(h.stop ?? "未设") + " · 止盈 ≥ " + esc(h.target ?? "未设") + "</p></article>";
+        "</p><p>止损 ≤ " + esc(h.stop ?? "未设") + " · 止盈 ≥ " + esc(h.target ?? "未设") + "</p>" +
+        (h.pair ? "<p>1 日 " + esc(h.pair[0]) + "%　2 日 " + esc(h.pair[1]) + "%</p><p>" +
+          esc(h.forecast_note || "") + "</p>" : "") + "</article>";
     }).join("");
     put("exit", sellText + '<div class="day-pair">' + (held || "<p>暂无持仓快照</p>") + "</div>");
     el("foot").textContent = "仅限模拟 · 自动模式只执行通过风控的方案。入场需最新价、卖一价均在方案参考价 ±0.5% 内，最长 90 秒有效。持仓触及止损或止盈时复核全部可卖数量，受 T+1、冷却和每日笔数限制。";

@@ -58,8 +58,19 @@ def _reclaim_idle_memory():
             pass  # Recheck actual free memory, regardless of OS support.
 
 
+def release_after_research():
+    """Keep a long-running workbench ready for the next session."""
+    try:
+        free = available_mb()
+        if free is not None and free < 1024:
+            _reclaim_idle_memory()
+    except Exception:
+        import logging
+        logging.getLogger(__name__).warning("无法回收空闲模型内存", exc_info=True)
+
+
 def check_memory(step, *, after_close=False):
-    if step in ("daily_evolution", "strategy_comparison", "shadow_forward", "screen", "kronos", "meta_predict", "preview"):
+    if step in ("weekly_validation", "daily_evolution", "strategy_comparison", "shadow_forward", "screen", "kronos", "meta_predict", "preview"):
         free = available_mb()
         if after_close and free is not None and free < 1024:
             _reclaim_idle_memory()

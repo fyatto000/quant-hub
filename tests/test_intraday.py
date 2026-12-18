@@ -54,6 +54,74 @@ class IntradayTests(unittest.TestCase):
         agent.tick(cfg, job, agent.schedule(self.at)[job])
         return agent.overview()["updates"][0]
 
+    def rolling(self, locked=False, **overrides):
+        from backend.trading_calendar import future_sessions
+        self.hold(locked=locked)
+        self.quote.update(price=11., bid=11., ask=11.01, previous=11.)
+        data = dict(canonical_key=KEY, base_date=DAY, base_close=11., fallback_bar=False,
+                    horizons=[dict(horizon_days=h, target_date=t.date().isoformat(), up_probability=.2,
+                                   expected_return_pct=-3., direction="bearish")
+                              for h,t in enumerate(future_sessions(DAY,2),1)])
+        data.update(overrides)
+        self.infer = self.enterContext(patch("backend.kronos_service.kronos_service.forecast_multi_horizon",
+                                             return_value=data))
+        return agent.configure(1,"auto",6,30,agent.overview()["config"]["revision"])
+
+    def run_job(self, cfg, job, minutes=0):
+        self.at += timedelta(minutes=minutes)
+        self.quote.update(quoted_at=self.at.isoformat())
+        agent.tick(cfg,job,agent.schedule(self.at)[job])
+        return agent.overview()
+
+    def test_rolling_profit_exit_and_reuse(self):
+        cfg = self.rolling()
+        self.run_job(cfg,"forecast")
+        self.run_job(cfg,"forecast",5)
+        self.assertEqual(self.infer.call_count,1)
+        report = self.run_job(cfg,"risk")
+        self.assertEqual([f["qty"] for f in report["fills"]],[500],report)
+        self.run_job(cfg,"forecast",31)
+        self.assertEqual(len(self.run_job(cfg,"risk")["fills"]),1)
+
+    def test_rolling_locked_position(self):
+        cfg = self.rolling(locked=True)
+        self.run_job(cfg,"forecast")
+        self.assertFalse(self.run_job(cfg,"risk")["fills"])
+
+    def test_rolling_invalid_forecast_and_expiry(self):
+        cfg = self.rolling(fallback_bar=True)
+        self.run_job(cfg,"forecast")
+        self.assertFalse(self.run_job(cfg,"risk")["fills"])
+        self.infer.return_value.update(fallback_bar=False)
+        self.run_job(cfg,"forecast",5)
+        self.assertFalse(self.run_job(cfg,"risk",31)["fills"])
+        self.quote.update(price=8.8,bid=8.8,ask=8.81)
+        self.assertEqual(self.run_job(cfg,"risk",1)["fills"][0]["qty"],1000)
+
+    def test_rolling_recheck_at_bid_before_confirmed_sale(self):
+        cfg = self.rolling()
+        cfg = agent.configure(1,"confirm",6,30,cfg["revision"])
+        for h in self.infer.return_value["horizons"]:
+            h["expected_return_pct"] = -2.1
+        self.run_job(cfg,"forecast")
+        plan = self.run_job(cfg,"risk")["updates"][0]
+        self.assertEqual(plan["state"],"pending")
+        self.quote.update(bid=10.96)  # within price tolerance, but loses the 2% signal
+        result = agent.execute(plan["id"])
+        self.assertFalse(result["fills"])
+        self.assertIn("取消模拟减仓",str(result["errors"]))
+
+    def test_rolling_abort_during_inference(self):
+        cfg = self.rolling()
+        def abort(*args,**kwargs):
+            self.lease.return_value=False
+            return self.infer.return_value
+        self.infer.side_effect=abort
+        self.run_job(cfg,"forecast")
+        self.infer.assert_called_once()
+        with agent.db() as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM holding_forecasts").fetchone()[0],0)
+
     def test_phases_unknown_calendar_and_late_review(self):
         for hour, minute, expected in [(9,14,"closed"),(9,15,"pre"),(9,25,"auction"),(9,30,"live"),
                                        (11,30,"lunch"),(13,0,"live"),(14,57,"closed")]:
@@ -217,6 +285,7 @@ class IntradayTests(unittest.TestCase):
                 await sleep(.02)
 
             with patch.object(agent.asyncio, "sleep", fast_poll), \
+                 patch.object(agent.holding_forecasts, "refresh", return_value={"summary":"ready"}) as refresh, \
                  patch.object(agent, "model", return_value={"summary":"test"}) as model, \
                  patch.object(market, "radar", return_value={"summary":"test"}) as radar:
                 task = asyncio.create_task(agent.loop())
@@ -224,11 +293,12 @@ class IntradayTests(unittest.TestCase):
                     for _ in range(100):
                         await sleep(.05)
                         status = agent.overview()
-                        if status["fills"] and len(status["updates"]) == 3:
+                        if status["fills"] and len(status["updates"]) == 4:
                             break
                     await sleep(.1)
                     self.assertEqual(len(status["fills"]), 1)
-                    self.assertEqual(len(status["updates"]), 3)
+                    self.assertEqual(len(status["updates"]), 4)
+                    refresh.assert_called_once()
                     model.assert_called_once()
                     radar.assert_called_once()
                 finally:

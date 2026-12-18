@@ -6,10 +6,10 @@ claim precedes any billable call, notification, backup or simulated order.
 from datetime import timedelta
 from time import perf_counter
 
-from . import evolution_steps, pipeline_audit as audit, research_session, system_ops as ops
+from . import autonomy, evolution_steps, pipeline_audit as audit, research_session, system_ops as ops
 from .trading_calendar import CST, is_session
 
-OPTIONS = dict(ai_events=False, reflection=False, analysis=False, paper_execute=False, account_id=None)
+OPTIONS = dict(ai_research=False, ai_limit=4, ai_units=60000, ai_events=False, reflection=False, analysis=False, paper_execute=False, account_id=None)
 DELAYS = (5, 15, 30, 60, 90, 120, 120)
 DEPENDENCIES = {
     "market_quality": (), "events": (), "global": (), "sentiment": (),
@@ -28,6 +28,7 @@ DEPENDENCIES = {
     "paper_execute": ("preview",),
     "strategy_comparison": ("daily_evolution",),
     "shadow_forward": ("daily_evolution",),
+    "weekly_validation": ("daily_evolution", "market_quality"),
     "monitor_scan": (),
     "auto_backup": ("kronos", "meta_predict", "strategy_comparison", "shadow_forward", "screen"),
 }
@@ -70,7 +71,7 @@ def _retry(steps, finished, attempt, day):
 
 def _watchlist():
     from .review_db import list_watchlist
-    return sorted(x["canonical_key"] for x in list_watchlist())
+    return sorted({x["canonical_key"] for x in list_watchlist()} | autonomy.holdings())
 
 
 def _unaffected(key, steps):
@@ -114,8 +115,18 @@ def run(cfg, trigger):
     resumed = bool(old.get("running"))
     attempt = max(1, old.get("attempt", 0) + int(not resumed))
     watch = _watchlist()
-    if watch != old.get("watch"):
+    # Completion repairs must not enable new paid jobs or trades, even after settings change.
+    repair = scheduled and (old.get("repair") or (old.get("finished_at") and not old.get("fail_count")))
+    if repair:
+        selected = [k for k in selected if k in old["selected"] or k == "weekly_validation"]
+    previous_picks = ledger.get("screen", {}).get("summary", {})
+    if (watch != old.get("watch") or not old.get("p19") or
+            (ledger.get("kronos", {}).get("ok") and ledger.get("meta_predict", {}).get("ok")
+             and autonomy.missing(day, autonomy.targets(watch, previous_picks)))):
         for k in ("meta_predict", "kronos", "preview"):
+            ledger.pop(k, None)
+    if not ledger.get("screen", {}).get("ok") and "screen" in old.get("steps", {}):
+        for k in ("kronos", "meta_predict", "preview"):
             ledger.pop(k, None)
     if old.get("account_id") != options["account_id"]:
         ledger.pop("preview", None)
@@ -129,11 +140,13 @@ def run(cfg, trigger):
             ledger[key] = dict(ok=False, interruptions=n, exhausted=n >= 3,
                                elapsed_ms=0, error="执行中断，请核对")
     once = ONCE | ({"events"} if options["ai_events"] else set())
+    if options.get("ai_research"):
+        once = once | {"daily_evolution"}
     steps = {}
     started = perf_counter()
     start_iso = now.isoformat(timespec="seconds")
     cfg["last_run_date"] = None
-    info = dict(day=day, full=True, attempt=attempt, selected=selected, ledger=ledger,
+    info = dict(day=day, full=True, p19=True, repair=bool(repair), attempt=attempt, selected=selected, ledger=ledger,
                 started_at=start_iso, trigger=trigger, resumed=resumed, watch=watch,
                 account_id=options["account_id"], running=True, steps=steps)
 
@@ -170,8 +183,15 @@ def run(cfg, trigger):
         try:
             research_session.check_memory(key, after_close=True)
             summaries = {k: v["summary"] for k, v in steps.items() if v["ok"]}
-            result = evolution_steps.perform(key, day, options, summaries)
+            if key in ("kronos", "meta_predict"):
+                summaries["targets"] = autonomy.targets(watch, summaries.get("screen", {}))
+            with autonomy.ai_scope(day, options, key):
+                result = evolution_steps.perform(key, day, options, summaries)
             problem = audit.incomplete(key, result)
+            if key == "meta_predict" and steps["kronos"]["ok"]:
+                gaps = autonomy.missing(day, summaries["targets"])
+                if gaps:
+                    problem = f"预测入库复核仍缺 {len(gaps)} 只，含 {min(gaps)}"
             row = dict(ok=not problem, summary=result)
             if problem:
                 row["error"] = problem
@@ -191,6 +211,9 @@ def run(cfg, trigger):
                 elapsed_ms=round((perf_counter()-started)*1000), ok_count=len(steps)-failures,
                 fail_count=failures, retry_at=retry, blocked_count=sum(bool(x.get("blocked_by")) for x in steps.values()),
                 reused_count=sum(bool(x.get("reused")) for x in steps.values()))
+    info["ai_usage"] = autonomy.budget(day)
+    info["accounts"] = autonomy.performance(day) if steps.get("paper_mtm", {}).get("ok") else []
+    info["targets"] = autonomy.targets(watch, steps.get("screen", {}).get("summary", {}))
     summary = {k:v for k,v in info.items() if k not in ("ledger","watch")}
     if not failures:
         cfg["last_run_date"] = day
@@ -200,4 +223,6 @@ def run(cfg, trigger):
     cfg.update(last_run_at=summary["finished_at"], last_trigger=trigger, last_result=summary,
                run_history=(cfg["run_history"] + [audit.history_entry(day, summary)])[-90:])
     ops._write_documents({"p16:" + day: info, "scheduler_config": cfg})
+    if any(k in steps and not steps[k].get("reused") for k in ("weekly_validation", "kronos")):
+        research_session.release_after_research()
     return {"result": summary, "scheduler": cfg}

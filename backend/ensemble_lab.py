@@ -267,13 +267,13 @@ def _fusion(panel, horizon, factors=None):
     return _Fusion(start, active, seeds, current, ics, coverage, states, refits, blend, equal, weights, similar)
 
 
-def run_experiment(pool="ashare_peer", horizon=5):
+def run_experiment(pool="ashare_peer", horizon=5, *, _frames=None):
     if pool not in ("ashare_core", "ashare_peer") or horizon not in (5, 10):
         raise ValueError("仅支持核心池、同业扩展池及 5 / 10 日周期")
     if not lab._LOCK.acquire(blocking=False):
         raise ValueError("策略实验运行中，请稍后重试")
     try:
-        frames = load_history(pool)
+        frames = load_history(pool) if _frames is None else _frames
         panel = bt._build_panel(frames, {}, horizon)
         dates = panel["dates"]
         (start, active, seeds, current, ics, coverage, states, refits,

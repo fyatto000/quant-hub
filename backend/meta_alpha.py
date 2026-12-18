@@ -251,15 +251,16 @@ def _ai_score_event(title: str, raw_text: str, event_type: str) -> tuple[float, 
             f'- "half_life_days": float，市场消化半衰期天数（小作文 1~2，行业催化 3~5，重磅政策 5~10）\n'
             f'- "reasoning": 一句简洁中文逻辑'
         )
+        from .autonomy import bounded
         resp = httpx.post(
             DEEPSEEK_API_URL,
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json={
+            json=bounded({
                 "model": "deepseek-chat",
                 "messages": [{"role": "user", "content": prompt}],
                 "response_format": {"type": "json_object"},
                 "temperature": 0.2,
-            },
+            }),
             timeout=18.0,
         )
         resp.raise_for_status()
@@ -1111,6 +1112,7 @@ def run_meta_predict_watchlist(
     auto_prereq: bool = True,
     required_base_date: str | None = None,
     macro_snapshot=None,
+    symbols: list[str] | None = None,
 ) -> dict[str, Any]:
     from .review_db import list_watchlist
 
@@ -1126,7 +1128,7 @@ def run_meta_predict_watchlist(
         except Exception:
             pass
 
-    items = list_watchlist()
+    items = list_watchlist() if symbols is None else [{"canonical_key": s} for s in dict.fromkeys(symbols)]
     horizon = max(1, min(int(horizon_days or 1), 20))
 
     with _connect() as conn:
@@ -1451,6 +1453,7 @@ def _fetch_yahoo_news_headlines(yahoo_symbol: str | None) -> list[str]:
 
 
 def auto_fetch_meta_events(symbol: str | None = None, custom_query: str = "", *, use_ai: bool = True) -> dict[str, Any]:
+    from .autonomy import bounded
     init_meta_db()
     parsed = None
     sym_name = ""
@@ -1536,12 +1539,12 @@ def auto_fetch_meta_events(symbol: str | None = None, custom_query: str = "", *,
                 resp = client.post(
                     DEEPSEEK_API_URL,
                     headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                    json={
+                    json=bounded({
                         "model": "deepseek-chat",
                         "messages": [{"role": "user", "content": prompt}],
                         "response_format": {"type": "json_object"},
                         "temperature": 0.2,
-                    },
+                    }),
                 )
                 resp.raise_for_status()
                 parsed_json = _extract_json_obj(resp.json()["choices"][0]["message"]["content"])

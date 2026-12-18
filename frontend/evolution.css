@@ -56,3 +56,7 @@ body:has(#evo-dialog[open]) {overflow:hidden}
 #quote-modes button[aria-pressed=true] {color:#ffe1a6;background:#d9b26021;border-color:#d9b26099}
 #quote-mode-state {color:#ceb990}
 .evo-issue {color:#f7c7ae;line-height:1.65;font-size:12px;border-left:2px solid #d78965;padding:6px 10px;overflow-wrap:anywhere;margin:6px 0;background:#d789650a}
+
+.evo-opt-grid input[type=number] {width:106px;padding:6px 9px;border-radius:8px;color:#ffe1a1;background:#16140f;border:1px solid #ebc78552}
+.evo-daily {padding:12px 15px;margin:0 0 10px;border-radius:12px;border:1px solid #eccc7e30;background:linear-gradient(115deg,#c9964221,#211e181a);font-size:13px;line-height:1.9;color:#d1c5ae;font-variant-numeric:tabular-nums}
+.evo-daily b {color:#ffe1a1;margin-right:14px}

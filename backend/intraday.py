@@ -9,7 +9,7 @@ import logging
 import sqlite3
 from uuid import uuid4
 
-from . import intraday_market as market, paper_trading as paper, research_session
+from . import holding_forecasts, intraday_market as market, paper_trading as paper, research_session
 from .trading_calendar import CST
 
 LOG = logging.getLogger(__name__)
@@ -35,7 +35,7 @@ def db(write=False):
 
 def init():
     with db() as c:
-        c.executescript("""
+        c.executescript(holding_forecasts.SCHEMA + """
         CREATE TABLE IF NOT EXISTS intraday_runs (
             id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, day TEXT NOT NULL,
             revision TEXT NOT NULL, job TEXT NOT NULL, slot INTEGER NOT NULL,
@@ -89,7 +89,7 @@ def reset_account(c, account_id):
         return
     if config(c)["account_id"] == account_id:
         _save(c, dict(DEFAULT))
-    for table in ("intraday_runs","intraday_fills"):
+    for table in ("intraday_runs","intraday_fills","holding_forecasts"):
         c.execute(f"DELETE FROM {table} WHERE account_id=?", (account_id,))
 
 
@@ -128,11 +128,25 @@ def check_ticket(c, ticket, account, pos, symbol, side, qty, px, day, guard):
         raise ValueError("对手价发生变化")
     if side == "buy" and (not guard or row["job"] != "model"):
         raise ValueError("买入缺少组合风控")
+    if side == "buy" and pos:
+        active = holding_forecasts.signal(c, cfg, pos, account, at, ticket["quote"]["price"])
+        if active.get("avoid_add"):
+            raise ValueError("持仓双周期预测触发减仓保护，取消加仓")
     if row["job"] == "risk":
-        column = "stop_loss_price" if order["reason"] == "止损" else "take_profit_price"
-        if (not pos or pos["id"] != order["position_id"] or pos[column] != order["threshold"]
-                or pos["total_qty"] != order["position_qty"] or pos["avg_cost"] != order["position_cost"]):
+        if (not pos or pos["id"] != order["position_id"] or
+                pos["total_qty"] != order["position_qty"] or pos["avg_cost"] != order["position_cost"]):
             raise ValueError("持仓或风控线已变化")
+        if order.get("forecast_batch"):
+            for price in (ticket["quote"]["price"], px):
+                active = holding_forecasts.signal(c, cfg, pos, account, at, price)
+                if (not active.get("triggered") or active.get("batch_key") != order["forecast_batch"]
+                        or active["qty"] != qty or (pos["stop_loss_price"] and price <= pos["stop_loss_price"])
+                        or (pos["take_profit_price"] and price >= pos["take_profit_price"])):
+                    raise ValueError("预测、可卖数量或止盈条件变化，取消模拟减仓")
+        else:
+            column = "stop_loss_price" if order["reason"] == "止损" else "take_profit_price"
+            if pos[column] != order["threshold"]:
+                raise ValueError("持仓或风控线已变化")
     _check_limits(_fills_today(c, cfg, at), cfg, at, order)
 
 
@@ -247,6 +261,21 @@ def risk(account):
             continue
         sl, tp = p["stop_loss_price"], p["take_profit_price"]
         reason = "止损" if sl and q["price"] <= sl else "止盈" if tp and q["price"] >= tp else None
+        if not reason:
+            try:
+                with db() as c:
+                    cfg = config(c)
+                    account_row = c.execute("SELECT * FROM paper_accounts WHERE id=?", (account,)).fetchone()
+                    active = holding_forecasts.signal(c, cfg, dict(p, available_qty=qty), account_row, at, q["price"])
+                if active:
+                    holdings[-1]["pair"] = active.get("returns_pct")
+                    holdings[-1]["forecast_note"] = active.get("note")
+                if active.get("triggered") and active["qty"] > 0:
+                    orders.append(dict(symbol=key,name=p["name"],side="sell",qty=active["qty"],
+                        ref_price=q["price"],reason=active["note"],forecast_batch=active["batch_key"],
+                        position_id=p["id"],position_qty=p["total_qty"],position_cost=p["avg_cost"]))
+            except (ValueError, KeyError, TypeError, sqlite3.Error):
+                notes.append(f"{p['name']} · 预测无法核对，保留独立止损止盈")
         levels.append(f"{p['name']} · 现价 {q['price']} · 止损 {sl or '未设'} · 止盈 {tp or '未设'}")
         if reason:
             if qty > 0:
@@ -264,7 +293,9 @@ def risk(account):
 def model(account, at, pool_id="ashare_core"):
     research_session.check_memory("screen")
     plan = paper.run_auto_quant_rebalance(account_id=account, pool_id=pool_id, top_n=4,
-        model_type="prism_moe", dry_run=True, intraday_preview=True, allow_odd_lots=False)
+        # The risk worker owns rolling exits and validates their batch again before a fill.
+        model_type="prism_moe", dry_run=True, intraday_preview=True, allow_odd_lots=False,
+        forecast_exit_mode="off")
     guard = plan["intraday_guard"]
     gate = plan["execution_gate"]
     orders = list(plan["sell_plan"])
@@ -291,7 +322,7 @@ def schedule(at):
         return {"auction": 1}
     if phase != "live":
         return {}
-    return {"risk":minutes*2+at.second//30, "radar":minutes//5,
+    return {"risk":minutes*2+at.second//30, "radar":minutes//5, "forecast":minutes//5,
             "model":100 if minutes >= 14*60+50 else minutes//15}
 
 
@@ -322,6 +353,8 @@ def _previous(c, account, day, job):
 
 def _work(cfg, job, at):
     account = cfg["account_id"]
+    if job == "forecast":
+        return holding_forecasts.refresh(cfg, at)
     if job == "risk":
         return risk(account)
     if job == "model":
@@ -422,7 +455,7 @@ def overview():
             FROM intraday_fills f JOIN paper_orders o ON o.id=f.order_id
             WHERE f.account_id=? AND f.day=? ORDER BY f.order_id DESC""",args)]
         updates = []
-        for job in ("risk","model","radar","auction","morning"):
+        for job in ("risk","model","forecast","radar","auction","morning"):
             row = c.execute("""SELECT * FROM intraday_runs WHERE account_id=? AND day=? AND revision=?
                                AND job=? AND state!='cancelled' ORDER BY id DESC LIMIT 1""",
                             (*args,cfg["revision"],job)).fetchone()

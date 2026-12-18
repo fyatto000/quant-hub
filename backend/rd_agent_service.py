@@ -132,6 +132,7 @@ async def _call_deepseek(
     llm_model: str,
     messages: list[dict[str, str]],
 ) -> dict[str, Any]:
+    from .autonomy import bounded
     async with httpx.AsyncClient(timeout=90.0) as client:
         resp = await client.post(
             DEEPSEEK_API_URL,
@@ -139,12 +140,12 @@ async def _call_deepseek(
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
             },
-            json={
+            json=bounded({
                 "model": llm_model,
                 "messages": messages,
                 "response_format": {"type": "json_object"},
                 "temperature": 0.4,
-            },
+            }),
         )
         resp.raise_for_status()
         payload = resp.json()
@@ -233,6 +234,61 @@ def _local_proposal(factors):
                 return dict(name=f"local_{key}_{window}", title=f"{window}日{title}",
                             hypothesis=f"检验{window}日{title}与后续持有期收益的正向关系", code=code)
     return None
+
+
+def _hypotheses(factors):
+    """Predeclared causal search space. Never recycle a rejected expression."""
+    seen = {f["code"].strip() for f in factors}
+    signals = {
+        "flow": ("量价协同", "r * (v / (v.rolling(n).mean() + 1e-8)).clip(0, 3)"),
+        "range": ("收盘强度", "(2*c - h - l) / (h - l + 1e-8)"),
+        "body": ("日内动量", "c / o - 1"),
+        "gap": ("隔夜回补", "1 - o / c.shift(1)"),
+        "liquid": ("流动性", "-r.abs() / (a + 1)"),
+        "draw": ("回撤修复", "c / c.rolling(n).max() - 1"),
+        "tail": ("下行保护", "-r.clip(upper=0).abs()"),
+        "pressure": ("抛压", "-(h - c) / (h - l + 1e-8) * v / (v.rolling(n).mean() + 1e-8)"),
+    }
+    transforms = {
+        "mean": ("均值", "x.rolling(m).mean()"),
+        "stable": ("稳定度", "x.rolling(m).mean() / (x.rolling(m).std() + 1e-8)"),
+        "change": ("变化", "x.rolling(m).mean() - x.rolling(n).mean()"),
+    }
+    for n in (20, 40, 60, 30, 50, 80, 90, 120):
+        for m in (5, 10, 3, 15, 8, 12):
+            for op, (label, aggregate) in transforms.items():
+                for family, (title, expr) in signals.items():
+                    if "rolling(n)" not in expr and op != "change" and n != 20:
+                        continue
+                    code = ("def compute_factor(df):\n"
+                            "    c = df['close'].astype(float)\n    r = c.pct_change()\n"
+                            "    o = df['open']\n    h = df['high']\n    l = df['low']\n"
+                            "    v = df['volume']\n    a = df['amount']\n"
+                            f"    n = {n}\n    m = {m}\n    x = {expr}\n    return {aggregate}")
+                    if code not in seen:
+                        yield dict(name=f"local_{family}_{op}_{n}_{m}", title=f"{title} · {m}日{label}",
+                                   hypothesis=f"检验{title}的{m}日{label}是否能区分后续持有期收益", code=code)
+
+
+async def _daily_proposal(factors, api_key, model, feedback):
+    from itertools import islice
+    choices = list(islice(_hypotheses(factors), 12))
+    original = _local_proposal(factors)
+    if original:
+        choices.insert(0, original)
+    if not choices:
+        return None
+    if not api_key:
+        # Alternate hypothesis families before the original library is exhausted.
+        return choices[min(1, len(choices)-1) if original and len(factors) % 2 else 0]
+    menu = [{"name": x["name"], "title": x["title"]} for x in choices]
+    result = await _call_deepseek(api_key, model, [
+        {"role":"system","content":"参考历史失误，从候选中选择一个可检验假设。仅返回 JSON，字段 name。不要生成代码。"},
+        {"role":"user","content":json.dumps(dict(context=feedback[:1800], candidates=menu), ensure_ascii=False)}])
+    for choice in choices:
+        if result.get("name") == choice["name"]:
+            return choice
+    raise ValueError("AI 未选择合法候选")
 
 
 def _eligible_for_promotion(gate, health):
@@ -374,11 +430,11 @@ async def stream_rd_evolution(
             )
 
             try:
-                proposal = _local_proposal(all_factors_snapshot) if _local else await _call_deepseek(
-                    api_key,
-                    llm_model,
-                    [system_msg, {"role": "user", "content": user_prompt}],
-                )
+                if _nested or _local:
+                    proposal = await _daily_proposal(all_factors_snapshot, api_key, llm_model, paper_feedback)
+                else:
+                    proposal = await _call_deepseek(api_key, llm_model,
+                                                    [system_msg, {"role":"user","content":user_prompt}])
             except Exception as exc:
                 err_msg = f"第 {rno} 轮调用 {llm_model} 失败: {exc}"
                 yield _sse({"type": "rd_error", "message": err_msg})
@@ -426,7 +482,7 @@ async def stream_rd_evolution(
                     break
                 except (FactorSecurityError, LookaheadBiasError, FactorExecutionError, Exception) as exc:
                     last_err = str(exc)
-                    if _local or attempt >= 2:
+                    if _nested or _local or attempt >= 2:
                         break
                     yield _sse(
                         {
@@ -699,7 +755,7 @@ async def stream_daily_evolve(
 
 
 async def run_daily_research(*, research_only=False, use_ai=False) -> dict:
-    """Consume the same workflow as the manual SSE endpoint, without a paid LLM."""
+    """Use the daily workflow with local proposals unless AI selection is explicitly enabled."""
     result = None
     async for chunk in stream_daily_evolve(_research_only=research_only, use_ai=use_ai):
         event = json.loads(chunk.removeprefix("data: "))
