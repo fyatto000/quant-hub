@@ -7,7 +7,6 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
-import torch
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -115,6 +114,14 @@ async def lifespan(_app: FastAPI):
     intraday.init()
     from . import exchange_calendar
     exchange_calendar.restore()
+    async def reclaim_predictor():
+        from .research_session import present
+        while True:
+            await asyncio.sleep(30)
+            if kronos_service.is_loaded:
+                await asyncio.to_thread(kronos_service.release_idle, 600 if present() else 90)
+
+    reclaim_task = asyncio.create_task(reclaim_predictor())
     calendar_task = asyncio.create_task(exchange_calendar.loop())
     assistant = asyncio.create_task(intraday.loop())
     sched_task = asyncio.create_task(scheduler_loop())
@@ -124,7 +131,9 @@ async def lifespan(_app: FastAPI):
         sched_task.cancel()
         assistant.cancel()
         calendar_task.cancel()
-        await asyncio.gather(assistant, sched_task, calendar_task, return_exceptions=True)
+        reclaim_task.cancel()
+        await asyncio.gather(assistant, sched_task, calendar_task, reclaim_task, return_exceptions=True)
+        await asyncio.to_thread(kronos_service.release_idle)
 
 
 app = FastAPI(title="Quant-Hub API", version="0.2.0", lifespan=lifespan)
@@ -249,11 +258,12 @@ def serve_favicon():
 
 @app.get("/health")
 def health():
+    device, gpu_name = kronos_service.device_info()
     default_llm, configured_llm_providers = _read_llm_status()
     return {
         "status": "ok",
-        "cuda_available": torch.cuda.is_available(),
-        "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+        "cuda_available": device.startswith("cuda"),
+        "gpu_name": gpu_name,
         "kronos_model": KRONOS_MODEL_ID,
         "kronos_loaded": kronos_service.is_loaded,
         "default_llm": default_llm,

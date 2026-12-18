@@ -7,7 +7,6 @@ from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-import akshare as ak
 import httpx
 import pandas as pd
 
@@ -696,6 +695,7 @@ def fetch_and_save_daily_sentiment(
     is_latest_day = target_date == _recent_trade_date_str()
     sources: list[str] = []
 
+    import akshare as ak
     pool = ThreadPoolExecutor(max_workers=9)
     f_zt = pool.submit(_fetch_em_pool_with_fallback, "getTopicZTPool", ymd, ak.stock_zt_pool_em, "fbt:asc")
     f_zb = pool.submit(_fetch_em_pool_with_fallback, "getTopicZBGCPool", ymd, ak.stock_zt_pool_zbgc_em, "fbt:asc")

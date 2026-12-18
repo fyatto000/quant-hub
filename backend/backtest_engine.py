@@ -4,12 +4,13 @@ import hashlib
 import math
 import sqlite3
 from contextlib import closing
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
-from lightgbm import LGBMRegressor
-from scipy.stats import spearmanr
+
+if TYPE_CHECKING:
+    from lightgbm import LGBMRegressor
 
 from .config import DB_PATH
 from .factor_engine import (
@@ -693,6 +694,7 @@ def compute_max_factor_corr(
     cand_matrix: pd.DataFrame,
     active_matrices: dict[str, pd.DataFrame],
 ) -> tuple[float, str | None]:
+    from scipy.stats import spearmanr
     max_corr = 0.0
     max_name: str | None = None
     for name, ref_mat in active_matrices.items():
@@ -1064,6 +1066,7 @@ def _build_prism_moe_scores(
 
 
 def _new_lgbm(n_jobs=None):
+    from lightgbm import LGBMRegressor
     return LGBMRegressor(
         n_estimators=80,
         max_depth=4,

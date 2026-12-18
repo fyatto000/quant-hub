@@ -5,7 +5,6 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.stats import kurtosis, norm, rankdata, skew
 
 
 def _sanitize_float(val: Any, default: float = 0.0, digits: int = 4) -> float:
@@ -18,8 +17,31 @@ def _sanitize_float(val: Any, default: float = 0.0, digits: int = 4) -> float:
     return round(f, digits)
 
 
+def _rank_pairs(x, y):
+    """Batch the sorting, retaining paired finite observations, average ties and row order."""
+    for start in range(0, len(x), 256):
+        a, b = x[start:start+256], y[start:start+256]
+        valid = np.isfinite(a) & np.isfinite(b)
+        rows = np.flatnonzero(valid.sum(axis=1) >= 5)
+        if not len(rows):
+            continue
+        def ranks(values):
+            paired = np.where(valid[rows], values[rows], np.nan)
+            return pd.DataFrame(paired).rank(axis=1, method="average").to_numpy()
+
+        left, right = ranks(a), ranks(b)
+        for j, i in enumerate(rows):
+            mask = valid[i]
+            if np.std(a[i, mask]) < 1e-12 or np.std(b[i, mask]) < 1e-12:
+                continue
+            rx, ry = left[j, mask], right[j, mask]
+            rx -= rx.mean()
+            ry -= ry.mean()
+            yield start + i, rx, ry
+
+
 def compute_fast_rank_ic(score_df: pd.DataFrame, target_df: pd.DataFrame) -> pd.Series:
-    """Compute exact per-date Spearman RankIC across cross-section using scipy rankdata."""
+    """Compute exact per-date Spearman RankIC across cross-section with average ranks."""
     common_cols = score_df.columns.intersection(target_df.columns)
     common_idx = score_df.index.intersection(target_df.index)
     if len(common_cols) < 5 or len(common_idx) == 0:
@@ -27,21 +49,9 @@ def compute_fast_rank_ic(score_df: pd.DataFrame, target_df: pd.DataFrame) -> pd.
 
     x_mat = score_df.loc[common_idx, common_cols].to_numpy(dtype="float64")
     y_mat = target_df.loc[common_idx, common_cols].to_numpy(dtype="float64")
-    valid_mask = np.isfinite(x_mat) & np.isfinite(y_mat)
-
     ics: dict[pd.Timestamp, float] = {}
-    for row_i, dt in enumerate(common_idx):
-        mask = valid_mask[row_i]
-        if int(mask.sum()) < 5:
-            continue
-        xv = x_mat[row_i, mask]
-        yv = y_mat[row_i, mask]
-        if np.std(xv) < 1e-12 or np.std(yv) < 1e-12:
-            continue
-        rx = rankdata(xv, method="average")
-        ry = rankdata(yv, method="average")
-        rx -= rx.mean()
-        ry -= ry.mean()
+    for row_i, rx, ry in _rank_pairs(x_mat, y_mat):
+        dt = common_idx[row_i]
         denom = math.sqrt(float(np.dot(rx, rx) * np.dot(ry, ry)))
         if denom > 1e-12:
             rho = float(np.dot(rx, ry) / denom)
@@ -74,24 +84,12 @@ def run_permutation_test(
 
     x_sub = score_df.loc[dates, common_cols].to_numpy(dtype="float64")
     y_sub = target_df.loc[dates, common_cols].to_numpy(dtype="float64")
-    valid_mask = np.isfinite(x_sub) & np.isfinite(y_sub)
 
     zx_rows: list[np.ndarray] = []
     zy_rows: list[np.ndarray] = []
     obs_ics: list[float] = []
 
-    for i in range(len(dates)):
-        mask = valid_mask[i]
-        if int(mask.sum()) < 5:
-            continue
-        xv = x_sub[i, mask]
-        yv = y_sub[i, mask]
-        if np.std(xv) < 1e-12 or np.std(yv) < 1e-12:
-            continue
-        rx = rankdata(xv, method="average")
-        ry = rankdata(yv, method="average")
-        rx -= rx.mean()
-        ry -= ry.mean()
+    for _, rx, ry in _rank_pairs(x_sub, y_sub):
         nx = math.sqrt(float(np.dot(rx, rx)))
         ny = math.sqrt(float(np.dot(ry, ry)))
         if nx < 1e-12 or ny < 1e-12:
@@ -159,6 +157,7 @@ def compute_deflated_sharpe(
             "n_periods": t_obs,
         }
 
+    from scipy.stats import kurtosis, norm, skew
     sr_per_period = float(np.mean(arr) / np.std(arr))
     g3 = float(skew(arr, bias=False)) if t_obs >= 6 else 0.0
     g4_excess = float(kurtosis(arr, fisher=True, bias=False)) if t_obs >= 6 else 0.0

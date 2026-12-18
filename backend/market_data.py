@@ -12,10 +12,8 @@ from datetime import datetime, timedelta, timezone
 from statistics import median
 from typing import Any
 
-import akshare as ak
 import httpx
 import pandas as pd
-import yfinance as yf
 from pytdx.config.hosts import hq_hosts
 from pytdx.hq import TdxHq_API
 
@@ -314,6 +312,7 @@ def _fetch_yfinance_ohlcv(parsed: ParsedSymbol, lookback_days: int) -> tuple[str
     if not parsed.yahoo_symbol:
         return None, pd.DataFrame()
     period = "5y" if lookback_days > 490 else ("2y" if lookback_days > 250 else "1y")
+    import yfinance as yf
     ticker = yf.Ticker(parsed.yahoo_symbol)
     hist = ticker.history(period=period, interval="1d", auto_adjust=True)
     if hist is None or hist.empty:
@@ -588,6 +587,7 @@ def _fetch_akshare_ohlcv(parsed: ParsedSymbol) -> pd.DataFrame:
             pass
 
     # 2. AkShare fallback
+    import akshare as ak
     if parsed.is_etf:
         raw = ak.fund_etf_hist_em(symbol=parsed.code, period="daily", adjust="qfq")
     elif parsed.is_index:
@@ -1239,6 +1239,7 @@ def get_benchmark_index_info(parsed: ParsedSymbol, latest_etf_close: float) -> d
             and provider_registry.available_ohlcv("yfinance")
         ):
             try:
+                import yfinance as yf
                 hist = yf.Ticker(yahoo_sym).history(period="5d", interval="1d", timeout=5)
                 if hist is not None and not hist.empty:
                     closes = hist["Close"].dropna()
@@ -1399,6 +1400,7 @@ def _fetch_domestic_global_markets() -> dict[str, dict[str, Any]]:
 def _fetch_one_global(item: tuple[str, str, str]) -> dict[str, Any] | None:
     ticker_sym, label, category = item
     try:
+        import yfinance as yf
         hist = yf.Ticker(ticker_sym).history(period="10d", interval="1d", timeout=5)
         if hist is None or hist.empty:
             return None

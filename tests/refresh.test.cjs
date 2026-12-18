@@ -793,3 +793,32 @@ test("intraday renders every job against real page IDs, even before the first sc
   assert.equal(el("day-message").hidden,true);
   assert.match(el("day-status").textContent,/已启动/);
 });
+
+test("nebula particle frames stop off-tab and resume once on redraw", () => {
+  const {context,load}=loadPage();
+  const doc=context.document, frames=[];
+  const el=id=>doc.getElementById(id);
+  const block={getBoundingClientRect:()=>({left:0,top:0,width:100,height:100}),closest:()=>null};
+  let active=true;
+  el("tab-nebula").classList.contains=()=>active;
+  Object.assign(el("nebula-stage"),block,{offsetWidth:100});
+  Object.assign(el("nebula-core-wrap"),block);
+  el("nebula-svg").appendChild=()=>{};
+  doc.createElementNS=()=>({setAttribute(){}});
+  doc.querySelectorAll=q=>q===".nebula-hub-node" ? [{...block,classList:{contains:()=>true}}] : [];
+  context.requestAnimationFrame=f=>frames.push(f);
+  context.getComputedStyle=()=>({translate:"none"});
+  context.matchMedia=context.window.matchMedia=()=>({matches:false});
+  load("nebula_ui.js");
+  const draw=context.window.nebulaUI.scheduleDraw;
+  draw(); draw(); frames.shift()(0);
+  assert.equal(frames.length,1);
+  frames.shift()(16);
+  assert.equal(frames.length,1);
+  active=false;
+  frames.shift()(32);
+  assert.equal(frames.length,0);
+  active=true;
+  draw(); frames.shift()(48);
+  assert.equal(frames.length,1);
+});

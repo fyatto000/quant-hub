@@ -24,7 +24,7 @@ class LimitTests(unittest.TestCase):
                      "_compute_index_turnover_metrics"):
             self.enterContext(patch.object(sentiment, name, return_value=None))
         for name in ("stock_board_concept_name_em", "stock_board_industry_name_em", "stock_zh_a_spot_em"):
-            self.enterContext(patch.object(sentiment.ak, name, return_value=None))
+            self.enterContext(patch("akshare." + name, return_value=None))
         self.enterContext(patch.object(sentiment, "_fetch_sector_etf_proxies", return_value=([], [])))
 
     def test_union_and_closing_cache(self):

@@ -160,9 +160,9 @@ class Diagnostics(TestCase):
 
     def test_gpu_failure_backs_off_before_lock(self):
         from backend.kronos_service import kronos_service as ks
-        import torch
-        with patch.object(ks,"forecast_multi_horizon",side_effect=[torch.cuda.OutOfMemoryError(),{}]) as predict, \
-             patch.object(ks,"release_idle",return_value=True), patch.object(torch.cuda,"empty_cache"), \
+        from backend.kronos_worker import InferenceOOM
+        with patch.object(ks,"forecast_multi_horizon",side_effect=[InferenceOOM(),{}]) as predict, \
+             patch.object(ks,"release_idle",return_value=True), \
              patch.object(ex.research_session,"present",return_value=True):
             ks.resilient_forecast("test",horizons=[1,2],sample_count=12,force_refresh=True)
             self.assertEqual([c.kwargs["sample_count"] for c in predict.call_args_list],[12,6])

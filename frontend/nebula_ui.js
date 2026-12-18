@@ -245,7 +245,13 @@
     const tab = el("tab-nebula");
     if (!tab || !tab.classList.contains("active")) return;
 
-    if (window.matchMedia("(max-width: 900px)").matches) { svg.replaceChildren(); uiState.flowDots=[]; return; }
+    if (window.matchMedia("(max-width: 900px)").matches) {
+      svg.replaceChildren();
+      uiState.edges = [];
+      uiState.activePaths = [];
+      uiState.flowDots = [];
+      return;
+    }
     const vertical = uiState.orientation === "vertical";
     const srcSide = vertical ? "bottom" : "right";
     const dstSide = vertical ? "top" : "left";
@@ -325,9 +331,11 @@
         svg.appendChild(dot);
         uiState.flowDots.push({ geom: edge.geom, dot, offset: (idx * 0.31) % 1 });
       });
+      if (uiState.flowDots.length && !flowFrame) flowFrame = requestAnimationFrame(animateFlowDots);
     }
   }
 
+  let flowFrame = 0;
   let drawQueued = false;
   function scheduleDraw() {
     if (drawQueued) return;
@@ -339,6 +347,7 @@
   }
 
   function animateFlowDots(now) {
+    flowFrame = 0;
     const tab = el("tab-nebula");
     if (tab && tab.classList.contains("active") && uiState.prefs.particles && uiState.flowDots.length) {
       const base = now * 0.00038;
@@ -357,8 +366,8 @@
         item.dot.setAttribute("cx", x.toFixed(1));
         item.dot.setAttribute("cy", y.toFixed(1));
       }
+      flowFrame = requestAnimationFrame(animateFlowDots);
     }
-    requestAnimationFrame(animateFlowDots);
   }
 
   function quoteDigits(key) {
@@ -1312,7 +1321,6 @@
     bindNebulaCanvasInteractions();
     bindOverlays();
     refresh();
-    requestAnimationFrame(animateFlowDots);
   }
 
   window.nebulaUI = { init, refresh, scheduleDraw, updateQuote };

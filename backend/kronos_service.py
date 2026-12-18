@@ -2,39 +2,25 @@ from __future__ import annotations
 
 import hashlib
 import uuid
-import os
-import random
-import sys
 import threading
 import time
 from typing import Any
 
 import numpy as np
 import pandas as pd
-import torch
 
 from .trading_calendar import future_sessions
-from .config import (
-    KRONOS_DIR,
-    KRONOS_MAX_CONTEXT,
-    KRONOS_MODEL_ID,
-    KRONOS_TOKENIZER_ID,
-    LOCAL_MODEL_DIR,
-    LOCAL_TOKENIZER_DIR,
-)
+from .config import KRONOS_MODEL_ID
+from .kronos_worker import InferenceOOM, PredictorProcess
 from .market_data import fetch_daily_ohlcv
-
-if str(KRONOS_DIR) not in sys.path:
-    sys.path.insert(0, str(KRONOS_DIR))
-
-from model import Kronos, KronosPredictor, KronosTokenizer  # noqa: E402
 
 
 class KronosService:
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._predictor: KronosPredictor | None = None
-        self._device: str = "cuda:0" if torch.cuda.is_available() else "cpu"
+        self._predictor: PredictorProcess | None = None
+        self._info: tuple[str, str | None] | None = None
+        self._last_used = 0.0
 
     @property
     def is_loaded(self) -> bool:
@@ -42,36 +28,49 @@ class KronosService:
 
     @property
     def device(self) -> str:
-        return self._device
+        return self.device_info()[0]
 
-    def release_idle(self) -> bool:
-        """Release cached weights only between predictions and never wait for inference."""
+    def device_info(self):
+        # Probe once using the same Python environment as inference. Never import CUDA in the API.
+        if self._info is None:
+            with self._lock:
+                if self._info is None:
+                    probe = PredictorProcess()
+                    try:
+                        self._info = probe.info
+                    finally:
+                        probe.close()
+        return self._info
+
+    def _discard(self):
+        predictor, self._predictor = self._predictor, None
+        if predictor is not None:
+            predictor.close()
+
+    def release_idle(self, min_idle=0) -> bool:
+        """Never interrupt a prediction, even when the browser closes during inference."""
         if not self._lock.acquire(blocking=False):
             return False
         try:
-            self._predictor = None
+            if time.monotonic() - self._last_used < min_idle:
+                return False
+            self._discard()
             return True
         finally:
             self._lock.release()
 
-    def _load_predictor(self) -> KronosPredictor:
-        if self._predictor is not None:
-            return self._predictor
-
-        if LOCAL_TOKENIZER_DIR.exists() and LOCAL_MODEL_DIR.exists():
-            tok = KronosTokenizer.from_pretrained(str(LOCAL_TOKENIZER_DIR))
-            mdl = Kronos.from_pretrained(str(LOCAL_MODEL_DIR))
-        else:
-            tok = KronosTokenizer.from_pretrained(KRONOS_TOKENIZER_ID)
-            mdl = Kronos.from_pretrained(KRONOS_MODEL_ID)
-
-        self._predictor = KronosPredictor(
-            model=mdl,
-            tokenizer=tok,
-            device=self._device,
-            max_context=KRONOS_MAX_CONTEXT,
-        )
-        return self._predictor
+    def _predict(self, seed, **kwargs):
+        with self._lock:
+            try:
+                if self._predictor is None:
+                    self._predictor = PredictorProcess()
+                    self._info = self._predictor.info
+                return self._predictor.predict_batch(seed, **kwargs)
+            except BaseException:
+                self._discard()
+                raise
+            finally:
+                self._last_used = time.monotonic()
 
     def forecast(
         self,
@@ -106,24 +105,17 @@ class KronosService:
             )
             seed = int(hashlib.sha256(seed_key.encode("utf-8")).hexdigest()[:8], 16)
 
-        with self._lock:
-            predictor = self._load_predictor()
-            if seed is not None:
-                random.seed(seed)
-                np.random.seed(seed)
-                torch.manual_seed(seed)
-                if torch.cuda.is_available():
-                    torch.cuda.manual_seed_all(seed)
-            pred_dfs = predictor.predict_batch(
-                df_list=[x_df] * sample_count,
-                x_timestamp_list=[x_timestamp] * sample_count,
-                y_timestamp_list=[y_timestamp] * sample_count,
-                pred_len=pred_len,
-                T=temperature,
-                top_p=top_p,
-                sample_count=1,
-                verbose=False,
-            )
+        pred_dfs = self._predict(
+            seed,
+            df_list=[x_df] * sample_count,
+            x_timestamp_list=[x_timestamp] * sample_count,
+            y_timestamp_list=[y_timestamp] * sample_count,
+            pred_len=pred_len,
+            T=temperature,
+            top_p=top_p,
+            sample_count=1,
+            verbose=False,
+        )
 
         last_close = float(hist_slice["close"].iloc[-1])
         prev_close = float(hist_slice["close"].iloc[-2]) if len(hist_slice) >= 2 else last_close
@@ -203,8 +195,8 @@ class KronosService:
             "name": name,
             "is_etf": parsed.is_etf,
             "model": KRONOS_MODEL_ID,
-            "device": self._device,
-            "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU",
+            "device": self.device,
+            "gpu_name": self.device_info()[1] or "CPU",
             "last_date": last_date.strftime("%Y-%m-%d"),
             "fallback_bar": bool(df.attrs.get("fallback_bar")),
             "last_close": round(last_close, decimals),
@@ -267,24 +259,17 @@ class KronosService:
             )
             seed = int(hashlib.sha256(seed_key.encode("utf-8")).hexdigest()[:8], 16)
 
-        with self._lock:
-            predictor = self._load_predictor()
-            if seed is not None:
-                random.seed(seed)
-                np.random.seed(seed)
-                torch.manual_seed(seed)
-                if torch.cuda.is_available():
-                    torch.cuda.manual_seed_all(seed)
-            pred_dfs = predictor.predict_batch(
-                df_list=[x_df] * sample_count,
-                x_timestamp_list=[x_timestamp] * sample_count,
-                y_timestamp_list=[y_timestamp] * sample_count,
-                pred_len=max_h,
-                T=temperature,
-                top_p=top_p,
-                sample_count=1,
-                verbose=False,
-            )
+        pred_dfs = self._predict(
+            seed,
+            df_list=[x_df] * sample_count,
+            x_timestamp_list=[x_timestamp] * sample_count,
+            y_timestamp_list=[y_timestamp] * sample_count,
+            pred_len=max_h,
+            T=temperature,
+            top_p=top_p,
+            sample_count=1,
+            verbose=False,
+        )
 
         last_close = float(hist_slice["close"].iloc[-1])
         close_paths = np.stack([pdf["close"].to_numpy(dtype=np.float64) for pdf in pred_dfs], axis=0)
@@ -367,14 +352,13 @@ class KronosService:
         try:
             return self.forecast_multi_horizon(symbol, horizons=horizons, sample_count=sample_count,
                                                force_refresh=force_refresh)
-        except torch.cuda.OutOfMemoryError:
+        except InferenceOOM:
             if sample_count <= 3:
                 raise
-        # Leave the exception block first so its traceback can release device tensors.
+        # The failed worker has exited, releasing its CUDA context before the retry.
         from .research_session import present
         if not present() or not self.release_idle():
             raise RuntimeError("显存不足，已暂停本次预测")
-        torch.cuda.empty_cache()
         return self.forecast_multi_horizon(symbol, horizons=horizons, sample_count=max(3,sample_count//2),
                                            force_refresh=force_refresh)
 

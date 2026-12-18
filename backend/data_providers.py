@@ -11,7 +11,6 @@ from typing import Any, Callable
 
 import httpx
 import pandas as pd
-import yfinance as yf
 
 from .config import DATA_PROVIDERS_CONFIG_PATH
 
@@ -525,6 +524,7 @@ def _fetch_one_yfinance_fundamental(parsed: Any) -> tuple[str, dict[str, Any]] |
     if not getattr(parsed, "yahoo_symbol", None):
         return None
     try:
+        import yfinance as yf
         info = yf.Ticker(parsed.yahoo_symbol).info or {}
     except Exception:
         return None
