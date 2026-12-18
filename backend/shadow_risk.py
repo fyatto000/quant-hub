@@ -191,6 +191,8 @@ def review(state, books, allocation, frames, frozen, day, now):
     baskets = {}
     for key, book in books.items():
         cycle = book["cycle"]
+        if not cycle:
+            continue
         plan = cycle["plans"]["guard"]
         if key in free and plan["target"] > 0:
             picks = cycle["snapshot"]["picks"]

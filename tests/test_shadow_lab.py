@@ -58,6 +58,16 @@ class TestShadow(unittest.TestCase):
         self.assertEqual(d["status"], "collecting")
         self.assertTrue(all(b["weight"] == 25 and b["positions"] == {} for b in d["sleeves"]))
 
+    def test_unverified_year_keeps_long_book_in_cash(self):
+        sh.run_shadow()
+        self.at(13)
+        with patch.object(sh,"CLOSURES",{2026:[]}):
+            result = sh.run_shadow()
+        self.assertIn("2 组待核实跨年日历",result["action"])
+        self.assertEqual(self.signals.call_count,6)
+        self.assertEqual(sum(r["status"]=="待冻结" for r in sh.overview()["sleeves"]),2)
+
+    @patch.dict(sh.CLOSURES,{2027:[]})
     def test_no_historical_selection_and_fee_math(self):
         sh.run_shadow()
         self.at(13)

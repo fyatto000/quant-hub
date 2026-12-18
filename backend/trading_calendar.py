@@ -20,6 +20,10 @@ def is_session(day: date) -> bool:
     return day.weekday() < 5 and not any(a <= md <= b for a, b in CLOSURES.get(day.year, ()))
 
 
+def verified_session(day: date) -> bool:
+    return day.year in CLOSURES and is_session(day)
+
+
 def latest_session(now: datetime) -> date:
     local = now.astimezone(CST)
     day = local.date()
@@ -30,16 +34,27 @@ def latest_session(now: datetime) -> date:
     return day
 
 
-def future_sessions(base, count: int) -> pd.DatetimeIndex:
+def future_sessions(base, count: int, *, verified=False) -> pd.DatetimeIndex:
     day = pd.Timestamp(base).date()
     if pd.isna(day):
         raise ValueError("预测基准日无效")
+    if verified and not verified_session(day):
+        raise ValueError(f"{day} 非已核实的交易日，等待交易日历更新")
     dates = []
     while len(dates) < count:
         day += timedelta(days=1)
+        if verified and day.year not in CLOSURES:
+            raise ValueError(f"{day.year} 年交易日历待核实，暂停跨年预测")
         if is_session(day):
             dates.append(day)
     return pd.DatetimeIndex(dates)
+
+
+def matches_target(base, horizon, target):
+    try:
+        return str(future_sessions(base, int(horizon), verified=True)[-1].date()) == str(target)
+    except (IndexError, TypeError, ValueError):
+        return False
 
 
 def held_sessions(buy_date: str, through: str) -> int:

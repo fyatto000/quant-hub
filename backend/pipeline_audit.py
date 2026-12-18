@@ -56,6 +56,11 @@ def due(cfg, now):
     progress = previous(cfg, now)
     if not progress or progress.get("running"):
         return True
+    if progress.get("calendar_years") and any("日历" in v.get("error","") and not v.get("exhausted")
+                                              for v in progress.get("steps",{}).values()):
+        from .trading_calendar import CLOSURES
+        if set(CLOSURES) - set(progress["calendar_years"]):
+            return True
     retry = progress.get("retry_at")
     return bool(retry and now >= datetime.fromisoformat(retry))
 

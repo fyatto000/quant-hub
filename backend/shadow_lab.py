@@ -16,7 +16,7 @@ from .factor_engine import list_factors
 from .quant_universe import get_pool_symbols
 from .market_data import parse_symbol
 from .research_history import load_history
-from .trading_calendar import CST, CLOSURES, future_sessions, is_session
+from .trading_calendar import CST, CLOSURES, future_sessions, verified_session as is_session
 
 PATH = DB_PATH.with_name("shadow_forward.db")
 VERSION = "shadow-v1"
@@ -193,11 +193,11 @@ def _advance(state, frames, day, factors):
         # A missing full session must not shorten a holding period. Outside
         # the verified calendar use actual pool trading dates only.
         for dt in pd.date_range(previous, today)[1:]:
+            if dt.year not in CLOSURES:
+                raise ValueError("影子结算等待核实交易日历")
             if not is_session(dt.date()):
                 continue
             available = int(observed.get(dt, 0))
-            if not available and dt.year not in CLOSURES:
-                continue
             if available < len(symbols)*.8:
                 raise ValueError(f"{dt.date()} 行情覆盖不足，暂停整批入账")
             records = {}
@@ -217,6 +217,8 @@ def _advance(state, frames, day, factors):
         if book["cycle"]:
             continue
         selected = {s: frames[s] for s in state["spec"]["universe"][book["pool"]]}
+        if any(d.year not in CLOSURES for d in future_sessions(day, book["horizon"] + 1)):
+            continue
         snapshot = _signal(selected, book["horizon"], factors, day)
         _freeze(book, snapshot)
         allocation["rows"][key]["nav"] = book["accounts"]["guard"]["nav"]
@@ -360,6 +362,8 @@ def run_shadow():
                 conn.execute("INSERT INTO shadow_days VALUES(?,?,?,?,?)",
                              (day, finished.isoformat(timespec="seconds"), _dump(state), _dump(events), _dump(frozen)))
         closed = sum("returns" in r for e in events for r in e["records"].values())
-        return {"day": day, "action": f"结算 {closed} 组，冻结 {len(frozen)} 组，更新 {len(events)} 个交易日"}
+        waiting = sum(not b["cycle"] for b in state["books"].values())
+        note = f" · {waiting} 组待核实跨年日历" if waiting else ""
+        return {"day": day, "action": f"结算 {closed} 组，冻结 {len(frozen)} 组，更新 {len(events)} 个交易日"+note}
     finally:
         lab._LOCK.release()

@@ -70,6 +70,11 @@ def executable(q, order, now):
         raise ValueError("缺少有效对手盘或参考价")
     if max(abs(px / ref - 1), abs(q["price"] / ref - 1)) > DRIFT + 1e-12:
         raise ValueError("报价偏离计划超过 0.5%，等待重新评估")
+    if positive(q.get("bid")) and positive(q.get("ask")) and q["bid"] > q["ask"]:
+        raise ValueError("盘口买卖价倒挂，暂停模拟成交")
+    depth = q.get("ask_qty" if order["side"]=="buy" else "bid_qty")
+    if depth is not None and (not positive(depth) or order["qty"] > depth):
+        raise ValueError("对手盘可见数量不足，暂停整笔模拟成交")
     threshold = order.get("threshold")
     if threshold is not None:
         if order["reason"] == "止损" and q["price"] > threshold:

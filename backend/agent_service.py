@@ -380,7 +380,7 @@ async def extract_ta_forecast(
 
     future_dates = [
         d.strftime("%Y-%m-%d")
-        for d in future_sessions(last_date, pred_len)
+        for d in future_sessions(last_date, pred_len, verified=True)
     ]
 
     clipped_report = _clip_report_for_extract(report_text, max_chars=9000)

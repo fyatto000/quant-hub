@@ -42,14 +42,14 @@ def _pair(data, key, at, quote):
         raise ValueError("缺少同批次 1 / 2 日预测")
     batch = uuid4().hex
     rows = []
-    for item, target in zip(items, future_sessions(str(at.date()), 2)):
+    for item, target in zip(items, future_sessions(str(at.date()), 2, verified=True)):
         ret, prob = item["expected_return_pct"], item["up_probability"]
         if (not math.isfinite(ret) or ret <= -100 or not 0 <= prob <= 1
                 or item["direction"] not in ("bullish","bearish","neutral")
                 or item["target_date"] != target.date().isoformat()):
             raise ValueError("预测值或目标日无效")
         rows.append(dict(id=batch + "-" + str(item["horizon_days"]), batch_key=batch,
-                         created_at=at.isoformat(timespec="seconds"), base_close=base,
+                         created_at=at.isoformat(timespec="seconds"), base_close=base, samples=data.get("sample_count"),
                          **{k:item[k] for k in ("horizon_days","target_date","direction",
                                                "expected_return_pct","up_probability")}))
     return rows
@@ -85,7 +85,7 @@ def refresh(cfg, started):
                 continue
             research_session.check_memory("kronos")
             require_uncontested(key, day)
-            data = kronos_service.forecast_multi_horizon(key, horizons=[1,2], sample_count=12, force_refresh=True)
+            data = kronos_service.resilient_forecast(key, horizons=[1,2], sample_count=12, force_refresh=True)
             if not market.fresh(quote, agent.now()):
                 quote = market.quotes([key]).get(key)
             end = agent.now()

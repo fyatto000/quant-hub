@@ -9,7 +9,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from .trading_calendar import held_sessions, is_session
+from .trading_calendar import held_sessions, verified_session as is_session
 from .config import DATA_DIR, DB_PATH
 from .market_data import KNOWN_SYMBOL_NAMES, fetch_daily_ohlcv, parse_symbol
 from .performance import attribution, buy_amounts, roundtrip
@@ -724,6 +724,8 @@ def place_paper_order(
     today_str, now_iso = _today_cst()
     if source in ("auto_quant", "auto_stop_loss"):
         from .market_quality import require_uncontested
+        if not is_session(datetime.fromisoformat(today_str).date()):
+            raise ValueError("当日非已核实交易日，禁止自动模拟成交")
         require_uncontested(parsed.canonical_key, today_str)
     decimals = 3 if parsed.is_etf else 2
     explicit_name = (name or "").strip()

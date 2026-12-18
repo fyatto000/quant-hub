@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 from .bar_quality import settlement_prices
-from .trading_calendar import future_sessions
+from .trading_calendar import future_sessions, matches_target, verified_session
 from .config import DATA_DIR, DB_PATH
 from .kronos_service import kronos_service
 from .market_data import KNOWN_SYMBOL_NAMES, fetch_daily_ohlcv, fetch_global_markets, parse_symbol
@@ -483,7 +483,7 @@ def _compute_global_macro_signal() -> tuple[float, dict[str, Any]]:
 
 
 def _next_business_date(base_date: str, horizon_days: int) -> str:
-    dates = future_sessions(base_date, max(1, horizon_days))
+    dates = future_sessions(base_date, max(1, horizon_days), verified=True)
     return dates[-1].strftime("%Y-%m-%d")
 
 
@@ -753,6 +753,9 @@ def evolve_meta_weights(
                 continue
 
         due_count += 1
+        if not is_forced and not matches_target(row["base_date"],row["horizon_days"],t_date):
+            skipped_count += 1
+            continue
         if sym in overrides:
             actual_date = today_str if is_forced else t_date
             actual_close = float(overrides[sym])
@@ -782,6 +785,9 @@ def evolve_meta_weights(
                 continue
             actual_row = cand.iloc[0]
             actual_date = str(actual_row["date_str"])
+            if not verified_session(pd.Timestamp(actual_date).date()):
+                skipped_count += 1
+                continue
             if actual_date > today_str or (actual_date == today_str and hhmm < "15:10"):
                 skipped_count += 1
                 continue

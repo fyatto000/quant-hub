@@ -422,7 +422,7 @@ def _post_exit_follow_through(symbol: str, sell_date: str, sell_price: float) ->
         if df is None or df.empty:
             return None, "待验证"
         dts = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
-        target = future_sessions(sell_date, 5)[-1].date()
+        target = future_sessions(sell_date, 5, verified=True)[-1].date()
         now = datetime.now(CST)
         mature = target < now.date() or (target == now.date() and now.strftime("%H:%M") >= "15:10")
         observed = df[dts == target.isoformat()]
@@ -679,7 +679,7 @@ def get_meta_alpha_trade_gate(
     if now.date() == session and now.strftime("%H:%M") < "15:10":
         session = latest_session(now.replace(hour=0, minute=0))
     base = session.isoformat()
-    target = future_sessions(base, 1)[0].date().isoformat()
+    target = future_sessions(base, 1, verified=True)[0].date().isoformat()
     init_evolution_db()
     with _connect() as conn:
         w_row = conn.execute("SELECT * FROM meta_weights_history ORDER BY id DESC LIMIT 1").fetchone()

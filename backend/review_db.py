@@ -9,7 +9,7 @@ import pandas as pd
 
 from .prediction_quality import quality_report
 from .bar_quality import settlement_prices
-from .trading_calendar import future_sessions
+from .trading_calendar import future_sessions, matches_target, verified_session
 from .config import DATA_DIR, DB_PATH
 from .market_data import KNOWN_SYMBOL_NAMES, fetch_daily_ohlcv, parse_symbol, resolve_chinese_name
 
@@ -122,7 +122,7 @@ def init_db() -> None:
 
 
 def _next_business_date(base_date: str, horizon_days: int) -> str:
-    dates = future_sessions(base_date, max(1, horizon_days))
+    dates = future_sessions(base_date, max(1, horizon_days), verified=True)
     return dates[-1].strftime("%Y-%m-%d")
 
 
@@ -174,7 +174,9 @@ def record_prediction(payload: dict[str, Any], *, batch_key: str | None = None) 
     from .market_quality import require_uncontested
     require_uncontested(parsed.canonical_key, str(base_date))
     horizon = int(payload.get("horizon_days") or 5)
-    target_date = payload.get("target_date") or _next_business_date(base_date, horizon)
+    target_date = _next_business_date(base_date, horizon)
+    if payload.get("target_date") and str(payload["target_date"]) != target_date:
+        raise ValueError("预测目标日与已核实交易日历不一致")
     overwrite = bool(payload.get("overwrite", False))
     incoming_source = str(payload.get("source_engine") or "TradingAgents+Kronos")
     incoming_family = _engine_family(incoming_source)
@@ -308,6 +310,9 @@ def settle_due_predictions(horizon_days: int | None = None, *, refresh_rules: bo
     for row in pending:
         sym = row["symbol"]
         target_date = row["target_date"]
+        if not matches_target(row["base_date"],row["horizon_days"],target_date):
+            skipped_items.append({"id":row["id"],"symbol":sym,"reason":"目标日与已核实日历不一致，保留原记录"})
+            continue
         if target_date == today_str and hhmm < "15:10":
             skipped_items.append({"id": row["id"], "symbol": sym, "reason": "今日尚未收盘结算"})
             continue
@@ -338,6 +343,9 @@ def settle_due_predictions(horizon_days: int | None = None, *, refresh_rules: bo
 
         actual_row = candidates.iloc[0]
         actual_date = str(actual_row["date_str"])
+        if not verified_session(pd.Timestamp(actual_date).date()):
+            skipped_items.append({"id":row["id"],"symbol":sym,"reason":"实际结算日未核实"})
+            continue
         if actual_date > today_str or (actual_date == today_str and hhmm < "15:10"):
             skipped_items.append({"id": row["id"], "symbol": sym, "reason": "今日尚未收盘结算"})
             continue

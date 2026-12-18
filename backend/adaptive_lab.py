@@ -101,7 +101,7 @@ def _decision(state, day):
     state["changes"].append(dict(day=day, reason=reason))
 
 
-def _mark(state, frames, day):
+def _mark(state, frames, day, *, decision=_decision, observe=None):
     if not state["asof"]:
         return []
     data = {s:df.assign(date=pd.to_datetime(df.date).dt.normalize()).set_index("date")
@@ -127,6 +127,8 @@ def _mark(state, frames, day):
                         state["invested"] = True
         state["managed"] *= _nav(state, selected)/previous
         nav = _nav(state,"candidate")
+        if observe:
+            observe(state, stamp, nav)
         state["peak"] = max(state["peak"], nav)
         state["worst"] = min(state["worst"], nav/state["peak"]-1)
         if state.get("initial") and not any(b["cycle"] for g in state["books"].values() for b in g.values()):
@@ -135,7 +137,7 @@ def _mark(state, frames, day):
                 reference=_nav(state,"reference")/init["reference"]-1,
                 candidate=nav/init["candidate"]-1,
                 stress=_nav(state,"candidate","stress")/init["stress"]-1))
-            _decision(state, stamp)
+            decision(state, stamp)
     return events
 
 

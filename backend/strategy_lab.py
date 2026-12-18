@@ -19,7 +19,7 @@ from .factor_engine import SEED_FACTORS, get_active_factors, verify_no_lookahead
 from .fundamentals_store import point_in_time_fundamentals
 from .market_data import parse_symbol
 from .quant_universe import get_pool_symbols, load_pool_frames
-from .trading_calendar import CST, CLOSURES, future_sessions, is_session, latest_session
+from .trading_calendar import CST, CLOSURES, future_sessions, verified_session as is_session, latest_session
 from .validation_gate import compute_fast_rank_ic
 
 MODELS = {"seed": "种子 ICIR", "icir": "活跃 ICIR", "prism_moe": "PRISM", "lgbm": "LightGBM"}

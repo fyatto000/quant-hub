@@ -113,6 +113,9 @@ async def lifespan(_app: FastAPI):
     init_sentiment_db()
     init_meta_db()
     intraday.init()
+    from . import exchange_calendar
+    exchange_calendar.restore()
+    calendar_task = asyncio.create_task(exchange_calendar.loop())
     assistant = asyncio.create_task(intraday.loop())
     sched_task = asyncio.create_task(scheduler_loop())
     try:
@@ -120,7 +123,8 @@ async def lifespan(_app: FastAPI):
     finally:
         sched_task.cancel()
         assistant.cancel()
-        await asyncio.gather(assistant, sched_task, return_exceptions=True)
+        calendar_task.cancel()
+        await asyncio.gather(assistant, sched_task, calendar_task, return_exceptions=True)
 
 
 app = FastAPI(title="Quant-Hub API", version="0.2.0", lifespan=lifespan)
@@ -1491,6 +1495,23 @@ def intraday_confirm(request: Request, run_id: int):
         return intraday.execute(run_id)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/api/system/operations")
+def operations_status(request: Request):
+    from .operations import status
+    _workbench_only(request)
+    return status()
+
+
+@app.post("/api/system/calendar/refresh")
+def update_calendar(request: Request):
+    from . import exchange_calendar, research_session
+    _workbench_only(request)
+    if not research_session.present():
+        raise HTTPException(status_code=409,detail="请保持本机工作台连接")
+    exchange_calendar.refresh(force=True)
+    return exchange_calendar.status()
 
 
 @app.get("/api/system/evolution-report")

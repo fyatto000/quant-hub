@@ -114,6 +114,23 @@
         '<p>自 '+esc(live.start)+' 起 · 跟随组合 '+pct(live.managed)+' · 基准 '+pct(live.returns.reference)+' · 候选 '+pct(live.returns.candidate)+' · 候选最大回撤 '+pct(live.drawdown)+'</p>'+
         '<p>扩展池行业映射 '+esc(live.industry?.mapped)+'/'+esc(live.industry?.total)+' · 前瞻至少 12 期再评估切换，仅限影子组合。'+esc(live.latest?.reason||"")+'</p>'+cards+'</div></details>';
     }
+    const d=r.steps.daily_diagnostics?.summary;
+    if (d?.versions) {
+      const versions=d.versions.map(v=>'<p>'+esc(v.id)+' · '+(v.paused ? esc(v.paused) :
+        esc(v.selected)+' · '+esc(v.samples)+' 期 · 跟随收益 '+pct(v.managed)+
+        ' · 回撤 60 日 '+pct(v.dd60)+' / 120 日 '+pct(v.dd120)+' / 全期 '+pct(v.lifetime))+'</p>').join("");
+      const rows=d.scores.map(s=>'<tr><td>'+esc(s.model)+' · '+esc(s.horizon)+' 日</td><td>'+esc(s.n)+
+        '</td><td>'+pct(s.accuracy)+'</td><td>'+esc(s.brier)+'</td><td>'+pct(s.gap)+'</td></tr>').join("");
+      html+='<details class="evo-research"><summary>每日诊断 · '+esc(d.versions.length)+' 个前瞻版本 · 模拟成交 '+esc(d.count)+' 笔</summary><div>'+
+        versions+(d.pending?'<p>待评估新版本 '+esc(d.pending)+'</p>':'')+
+        '<h4>近 90 日预测 · 仅按期结算样本</h4><table><thead><tr><th>模型</th><th>样本</th><th>方向命中</th><th>Brier</th><th>校准误差</th></tr></thead><tbody>'+
+        rows+'</tbody></table><p>Brier 越低越好。校准误差按预测上涨概率分五组计算，样本少时仅供观察。</p>'+
+        '<h4>成交与离场复盘</h4><p>当日费税 ¥'+esc(d.costs)+' · 滑点成本 ¥'+esc(d.slip)+'</p>'+
+        '<p>最近 '+esc(d.exits.sample)+' 笔模拟卖出中可核对 '+esc(d.exits.checked)+' 笔，其中 '+esc(d.exits.higher)+
+        ' 笔在五个交易日后收盘价更高。按缓存收盘价比较，未模拟再次成交。</p>'+
+        d.exits.examples.map(x=>'<p>'+esc(x.symbol)+' · '+esc(x.day)+' → '+esc(x.end)+'　'+pct(x.change)+'</p>').join("")+
+        '</div></details>';
+    }
     return html;
   }
 
@@ -249,5 +266,45 @@
   date.onchange=()=>{message=""; update();};
   run.onclick=start;
   dialog.addEventListener("close",()=>{version++;clearTimeout(timer);});
+  const ops=by("ops-dialog");
+  let checking=false, retryOps;
+  const stamp=t=>t ? esc(t.slice(0,16).replace("T"," ")) : "待检查";
+  const md=n=>Math.floor(n/100)+" 月 "+n%100+" 日";
+  function showStatus(data) {
+    const c=data.calendar;
+    const cards=data.checks.map(x=>'<article class="'+(x.ok?"healthy":"attention")+'"><b>'+
+      esc(x.name)+'</b><p>'+esc(x.detail)+'</p></article>').join("");
+    const years=c.years.map(y=>'<section class="ops-year"><h3>'+esc(y.year)+' 年　'+
+      (y.sessions?esc(y.sessions)+' 个交易日 · 双源核实':'内置日历')+'</h3>'+
+      y.spans.map(([a,b,n])=>'<div><span>'+esc(n)+'</span><strong>'+md(a)+(a===b?'':' 至 '+md(b))+'</strong></div>').join("")+'</section>').join("");
+    by("ops-content").innerHTML='<div class="ops-cards">'+cards+'</div><div class="evo-daily"><b>'+
+      (c.ready?"当年日历可用":"当年日历未核实，自动交易暂停")+'</b>'+
+      (c.future_ready?"次年已核实":"次年待核实 · 暂停跨年预测")+
+      '<div>上次双源核验 '+stamp(c.verified)+'　下次检查 '+stamp(c.retry)+'</div>'+
+      '<a href="https://www.sse.com.cn/disclosure/dealinstruc/closed/list/" target="_blank" rel="noopener">上交所休市公告 ↗</a>　'+
+      '<a href="https://www.szse.cn/api/report/exchange/onepersistenthour/monthList?month='+encodeURIComponent(c.today.slice(0,7))+
+      '" target="_blank" rel="noopener">深交所当月日历 ↗</a></div>'+years;
+    by("ops-note").textContent=c.busy?"正在逐日核验…":"上次检查 "+stamp(c.checked);
+    if (c.busy && ops.open) retryOps=setTimeout(()=>inspect(false),3500);
+  }
+  async function inspect(sync) {
+    if (checking) return;
+    checking=by("ops-check").disabled=by("ops-sync").disabled=true;
+    clearTimeout(retryOps);
+    by("ops-note").textContent=sync?"正在核对沪深两所日历…":"正在自检…";
+    try {
+      if (sync) await request("/api/system/calendar/refresh",{method:"POST"});
+      showStatus(await request("/api/system/operations"));
+    } catch (err) {
+      by("ops-note").textContent=err.message;
+    } finally {
+      checking=by("ops-check").disabled=by("ops-sync").disabled=false;
+    }
+  }
+  by("ops-open").onclick=()=>{ops.showModal();inspect(false);};
+  by("ops-close").onclick=()=>ops.close();
+  ops.addEventListener("close",()=>clearTimeout(retryOps));
+  by("ops-check").onclick=()=>inspect(false);
+  by("ops-sync").onclick=()=>inspect(true);
   window.evolutionView={start, configure, settings, usesFull:()=>!!saved?.full_evolution};
 })();

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from . import pipeline_audit as audit, research_session
-from .trading_calendar import is_session, latest_session
+from .trading_calendar import verified_session as is_session, latest_session
 from .config import DATA_DIR, DB_PATH
 from .meta_alpha import evolve_meta_weights
 from .monitor_service import scan_monitor_rules

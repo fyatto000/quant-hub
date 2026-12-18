@@ -278,6 +278,11 @@ def _number(raw):
         return None
 
 
+def _lots(raw):
+    lots = _number(raw)
+    return int(lots)*100 if lots is not None and lots >= 0 and lots.is_integer() else None
+
+
 def _quotes(text, allowed):
     out = {}
     for symbol, value in re.findall(r'v_((?:sz|sh|bj)\d{6})="([^"]*)"', text):
@@ -295,7 +300,8 @@ def _quotes(text, allowed):
                            amount=amount, stamp=stamp.strftime("%Y-%m-%d %H:%M"),
                            quoted_at=stamp.replace(tzinfo=CST).isoformat(timespec="seconds"),
                            previous=prev, opening=_number(f[5]), volume=_number(f[6]),
-                           bid=_number(f[9]), ask=_number(f[19]))
+                           bid=_number(f[9]), ask=_number(f[19]),
+                           bid_qty=_lots(f[10]), ask_qty=_lots(f[20]))
     return out
 
 

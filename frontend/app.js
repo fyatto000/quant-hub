@@ -5881,7 +5881,7 @@ function connectResearchSession() {
   });
 }
 
-const researchTasks = {adaptive_forward:"股票与 ETF 前瞻对照",weekly_validation:"每周滚动与融合验证",events:"政策与传闻",global:"全球市场",attribution:"归因与校准",reflection:"AI 错题反思",
+const researchTasks = {daily_diagnostics:"前瞻版本与每日诊断",adaptive_forward:"股票与 ETF 前瞻对照",weekly_validation:"每周滚动与融合验证",events:"政策与传闻",global:"全球市场",attribution:"归因与校准",reflection:"AI 错题反思",
   screen:"量化选股与回测",conditions:"多条件选股",kronos:"Kronos 多周期入库",meta_predict:"五维预测入库",
   analysis:"AI 综合研判",preview:"调仓预览",paper_execute:"模拟买卖",market_quality:"行情核验",sentiment:"收盘情绪",settle_review:"复盘结算",meta_evolve:"五维进化",
   daily_evolution:"每日研究",strategy_comparison:"策略对照",shadow_forward:"影子记账",

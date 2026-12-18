@@ -7,7 +7,7 @@ from datetime import timedelta
 from time import perf_counter
 
 from . import autonomy, evolution_steps, pipeline_audit as audit, research_session, system_ops as ops
-from .trading_calendar import CST, is_session
+from .trading_calendar import CST, verified_session as is_session
 
 OPTIONS = dict(ai_research=False, ai_limit=4, ai_units=60000, ai_events=False, reflection=False, analysis=False, paper_execute=False, account_id=None)
 DELAYS = (5, 15, 30, 60, 90, 120, 120)
@@ -30,6 +30,7 @@ DEPENDENCIES = {
     "shadow_forward": ("daily_evolution",),
     "weekly_validation": ("daily_evolution", "market_quality"),
     "adaptive_forward": ("market_quality", "daily_evolution"),
+    "daily_diagnostics": ("adaptive_forward", "attribution"),
     "monitor_scan": (),
     "auto_backup": ("kronos", "meta_predict", "strategy_comparison", "shadow_forward", "screen"),
 }
@@ -119,7 +120,7 @@ def run(cfg, trigger):
     # Completion repairs must not enable new paid jobs or trades, even after settings change.
     repair = scheduled and (old.get("repair") or (old.get("finished_at") and not old.get("fail_count")))
     if repair:
-        selected = [k for k in selected if k in old["selected"] or k in ("weekly_validation", "adaptive_forward")]
+        selected = [k for k in selected if k in old["selected"] or k in ("weekly_validation", "adaptive_forward", "daily_diagnostics")]
     if old and not old.get("p20"):
         # Preserve the P19 weekly archive. Only the research report needs new diagnostics.
         ledger.pop("weekly_validation", None)
@@ -150,7 +151,7 @@ def run(cfg, trigger):
     started = perf_counter()
     start_iso = now.isoformat(timespec="seconds")
     cfg["last_run_date"] = None
-    info = dict(day=day, full=True, p19=True, p20=True, repair=bool(repair), attempt=attempt, selected=selected, ledger=ledger,
+    info = dict(day=day, full=True, p19=True, p20=True, p21=True, repair=bool(repair), attempt=attempt, selected=selected, ledger=ledger,
                 started_at=start_iso, trigger=trigger, resumed=resumed, watch=watch,
                 account_id=options["account_id"], running=True, steps=steps)
 
@@ -223,10 +224,12 @@ def run(cfg, trigger):
         cfg["last_run_date"] = day
         cfg["scheduled_progress"] = None
     else:
-        cfg["scheduled_progress"] = dict(day=day, attempt=attempt, full=True, retry_at=retry, steps=steps)
+        from .trading_calendar import CLOSURES
+        cfg["scheduled_progress"] = dict(day=day, attempt=attempt, full=True, retry_at=retry, steps=steps,
+                                         calendar_years=sorted(CLOSURES))
     cfg.update(last_run_at=summary["finished_at"], last_trigger=trigger, last_result=summary,
                run_history=(cfg["run_history"] + [audit.history_entry(day, summary)])[-90:])
     ops._write_documents({"p16:" + day: info, "scheduler_config": cfg})
-    if any(k in steps and not steps[k].get("reused") for k in ("weekly_validation", "adaptive_forward", "kronos")):
+    if any(k in steps and not steps[k].get("reused") for k in ("weekly_validation", "adaptive_forward", "daily_diagnostics", "kronos")):
         research_session.release_after_research()
     return {"result": summary, "scheduler": cfg}

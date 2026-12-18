@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="/static/terminal.css?v=stable2" />
   <link rel="stylesheet" href="/static/liquid.css?v=boards-1" />
   <link rel="stylesheet" href="/static/boards.css?v=boards-1" />
-  <link rel="stylesheet" href="/static/evolution.css?v=p20" />
+  <link rel="stylesheet" href="/static/evolution.css?v=p21" />
   <link rel="stylesheet" href="/static/intraday.css?v=p17b" />
   <script src="/static/motion.js?v=stable2" defer></script>
   <script src="/static/atlas.js?v=stable2" defer></script>
@@ -1657,8 +1657,20 @@
     <div id="evo-list"></div>
     <div class="evo-foot">
       <span id="evo-mode"></span>
+      <button type="button" class="btn btn-secondary" id="ops-open">健康与日历</button>
       <button type="button" class="btn btn-secondary" id="evo-settings">设置</button>
       <button type="button" class="btn btn-amber" id="evo-run">执行今日进化</button>
+    </div>
+  </dialog>
+  <dialog id="ops-dialog" aria-labelledby="ops-heading">
+    <div class="evo-head">
+      <div><small>北京时间 · 本机运行状态</small><h2 id="ops-heading">系统健康与交易日历</h2></div>
+      <button type="button" aria-label="关闭健康面板" id="ops-close">×</button>
+    </div>
+    <div id="ops-content"></div>
+    <div class="evo-foot"><span id="ops-note" role="status"></span>
+      <button type="button" class="btn btn-secondary" id="ops-check">重新自检</button>
+      <button type="button" class="btn btn-amber" id="ops-sync">同步日历</button>
     </div>
   </dialog>
   <dialog id="board-view" aria-labelledby="board-heading">
@@ -1698,9 +1710,9 @@
       </main>
     </div>
   </dialog>
-  <script src="/static/app.js?v=p20"></script>
+  <script src="/static/app.js?v=p21"></script>
   <script src="/static/boards.js?v=boards-2"></script>
-  <script src="/static/evolution.js?v=p20"></script>
+  <script src="/static/evolution.js?v=p21"></script>
   <script src="/static/intraday.js?v=p19"></script>
   <script src="/static/nebula_ui.js?v=boards-1"></script>
 </body>

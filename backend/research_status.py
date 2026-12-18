@@ -106,7 +106,7 @@ def overview(cfg, now=None):
     issues = []
     pairs = []
     shadow = {}
-    if expected.year not in CLOSURES:
+    if now.year not in CLOSURES or expected.year not in CLOSURES:
         issues.append("交易日历超出已核验年份")
     if not cfg.get("full_evolution") and not all(cfg["tasks"].get(k) for k in ("market_quality", "daily_evolution", "strategy_comparison", "shadow_forward")):
         issues.append("未启用全部研究步骤")
@@ -151,7 +151,7 @@ def overview(cfg, now=None):
     while cfg["weekdays_only"] and not is_session(next_day):
         next_day += timedelta(days=1)
     return {"state": state, "expected": str(expected), "interface_only": cfg.get("interface_only", False),
-            "time": cfg["run_time"], "next_day": str(next_day) if cfg["enabled"] else None,
+            "time": cfg["run_time"], "next_day": str(next_day) if cfg["enabled"] and next_day.year in CLOSURES else None,
             "current": progress.get("current"), "retry_at": progress.get("retry_at"),
             "last_success": cfg["last_run_date"], "pairs": pairs, "shadow": shadow,
             "issues": issues, "recent": history[-12:][::-1], "quality": quality,

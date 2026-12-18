@@ -685,3 +685,25 @@ test("P20 separates candidate selection from holdout and shows shadow diagnostic
   assert.match(html,/休眠/);
   assert.doesNotMatch(html,/<script>|<img/);
 });
+
+test("P21 health calendar distinguishes offline years and keeps untrusted text inert",async()=>{
+  const {run,load,context}=loadPage();
+  context.clearTimeout=()=>{};
+  const urls=[];
+  context.fetch=async(url,opts)=>{
+    urls.push([url,opts?.method]);
+    return {ok:true,json:async()=>({checks:[{name:"数据库结构",ok:true,detail:"<img>"}],
+      calendar:{today:"2026-12-18",ready:true,future_ready:false,
+        years:[{year:2026,spans:[[215,223,"春节"]],sessions:242}]}})};
+  };
+  load("evolution.js");
+  run('$("ops-dialog").showModal=function(){this.open=true};$("ops-open").onclick()');
+  await new Promise(resolve=>setImmediate(resolve));
+  const html=run('$("ops-content").innerHTML');
+  assert.match(html,/次年待核实/);
+  assert.match(html,/242 个交易日/);
+  assert.match(html,/2 月 15 日 至 2 月 23 日/);
+  assert.doesNotMatch(html,/<img>/);
+  await run('$("ops-sync").onclick()');
+  assert.deepEqual(urls[1],["/api/system/calendar/refresh","POST"]);
+});

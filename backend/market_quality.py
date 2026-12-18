@@ -13,7 +13,7 @@ from .quant_universe import KNOWN_NAMES
 from .bar_quality import validate
 from .config import DB_PATH, OHLCV_CACHE_DIR
 from .market_data import _fetch_sina_ohlcv, _fetch_tencent_ohlcv, parse_symbol, provider_registry
-from .trading_calendar import CST, is_session
+from .trading_calendar import CST, verified_session as is_session
 
 REPORT = DB_PATH.with_name("market_quality.json")
 _LOCK = threading.Lock()

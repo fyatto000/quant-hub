@@ -30,7 +30,7 @@ from .factor_engine import (
     save_rd_run,
 )
 from .quant_universe import POOLS, load_pool_frames, get_pool_symbols
-from .trading_calendar import CST, latest_session, is_session
+from .trading_calendar import CST, latest_session, verified_session as is_session
 from .review_db import get_review_summary, settle_due_predictions
 from .validation_gate import evaluate_validation_gate
 

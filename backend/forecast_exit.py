@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 import math
 import sqlite3
 
-from .trading_calendar import CST, CLOSURES, future_sessions, is_session
+from .trading_calendar import CST, CLOSURES, future_sessions, verified_session as is_session
 
 
 def sell_amounts(price: float, qty: int, account: dict, is_etf: bool) -> tuple:

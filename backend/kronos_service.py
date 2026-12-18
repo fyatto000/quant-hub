@@ -95,7 +95,7 @@ class KronosService:
         last_date = pd.Timestamp(hist_slice["date"].iloc[-1])
         from .market_quality import require_uncontested
         require_uncontested(parsed.canonical_key, str(last_date.date()))
-        future_dates = future_sessions(last_date, pred_len)
+        future_dates = future_sessions(last_date, pred_len, verified=True)
         y_timestamp = pd.Series(future_dates)
 
         seed: int | None = None
@@ -256,7 +256,7 @@ class KronosService:
         last_date = pd.Timestamp(hist_slice["date"].iloc[-1])
         from .market_quality import require_uncontested
         require_uncontested(parsed.canonical_key, str(last_date.date()))
-        future_dates = future_sessions(last_date, max_h)
+        future_dates = future_sessions(last_date, max_h, verified=True)
         y_timestamp = pd.Series(future_dates)
 
         seed: int | None = None
@@ -362,6 +362,22 @@ class KronosService:
             "fallback_bar": bool(df.attrs.get("fallback_bar")),
         }
 
+    def resilient_forecast(self, symbol, *, horizons, sample_count, force_refresh):
+        """Retry a CUDA allocation failure once before writing any forecast."""
+        try:
+            return self.forecast_multi_horizon(symbol, horizons=horizons, sample_count=sample_count,
+                                               force_refresh=force_refresh)
+        except torch.cuda.OutOfMemoryError:
+            if sample_count <= 3:
+                raise
+        # Leave the exception block first so its traceback can release device tensors.
+        from .research_session import present
+        if not present() or not self.release_idle():
+            raise RuntimeError("显存不足，已暂停本次预测")
+        torch.cuda.empty_cache()
+        return self.forecast_multi_horizon(symbol, horizons=horizons, sample_count=max(3,sample_count//2),
+                                           force_refresh=force_refresh)
+
     def batch_forecast_watchlist(
         self,
         horizons: list[int] | None = None,
@@ -397,7 +413,7 @@ class KronosService:
 
         for sym, w_name in targets:
             try:
-                res = self.forecast_multi_horizon(
+                res = self.resilient_forecast(
                     sym,
                     horizons=clean_horizons,
                     sample_count=sample_count,
