@@ -1,4 +1,4 @@
-﻿param([switch]$BuildOnly, [switch]$Software, [switch]$InstallShortcut)
+﻿param([switch]$BuildOnly, [switch]$Software, [switch]$InstallShortcut, [switch]$NoDialog)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
@@ -29,6 +29,17 @@ function New-QuantIcon($Destination) {
     } finally { $g.Dispose(); $pen.Dispose(); $png.Dispose(); $bitmap.Dispose() }
 }
 
+# Explorer and PowerShell 7 can pass different module paths to Windows
+# PowerShell. Keep the checksum independent of Get-FileHash auto-loading.
+function Get-QuantSha256([string]$Path) {
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [IO.File]::OpenRead($Path)
+        try { return [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-', '') }
+        finally { $stream.Dispose() }
+    } finally { $hash.Dispose() }
+}
+
 function Build-QuantDesktop {
     $cache = Join-Path $PSScriptRoot 'data\desktop-build'
     $bin = Join-Path $cache 'bin'
@@ -37,7 +48,7 @@ function Build-QuantDesktop {
     $stamp = Join-Path $bin 'verified.txt'
     $sdk = '1.0.3405.78'
     $expected = 'D035807B2AABA871E8C014759626F566E96934E6CE6F0587056EE81D5228C373'
-    $version = (Get-FileHash -LiteralPath $src).Hash + '-' + $sdk + '-icon1'
+    $version = (Get-QuantSha256 $src) + '-' + $sdk + '-icon1'
     $core = 'Microsoft.Web.WebView2.Core.dll'
     $forms = 'Microsoft.Web.WebView2.WinForms.dll'
     if ((Test-Path $stamp) -and (Get-Content -LiteralPath $stamp -Raw).Trim() -eq $version -and
@@ -46,11 +57,11 @@ function Build-QuantDesktop {
 
     New-Item -ItemType Directory -Path $bin -Force | Out-Null
     $file = Join-Path $cache 'sdk.zip'
-    if (!(Test-Path $file) -or (Get-FileHash $file).Hash -ne $expected) {
+    if (!(Test-Path $file) -or (Get-QuantSha256 $file) -ne $expected) {
         $url = "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/$sdk/microsoft.web.webview2.$sdk.nupkg"
         Invoke-WebRequest $url -OutFile $file -UseBasicParsing -TimeoutSec 90
     }
-    if ((Get-FileHash $file).Hash -ne $expected) { throw 'WebView2 SDK integrity check failed.' }
+    if ((Get-QuantSha256 $file) -ne $expected) { throw 'WebView2 SDK integrity check failed.' }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [IO.Compression.ZipFile]::OpenRead($file)
     try {
@@ -84,7 +95,8 @@ try {
     if ($BuildOnly) { Write-Output $app; return }
     $endpoint = 'http://127.0.0.1:8788/api/paper/intraday'
     $server = $null
-    if (!(Get-NetTCPConnection -LocalPort 8788 -State Listen -ErrorAction SilentlyContinue)) {
+    $ports = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+    if ($ports.Port -notcontains 8788) {
         & (Join-Path $PSScriptRoot 'start.ps1') -CheckOnly
         $python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
         $server = Start-Process -FilePath $python -WindowStyle Hidden -PassThru -WorkingDirectory $PSScriptRoot -ArgumentList @(
@@ -97,15 +109,19 @@ try {
             $status = Invoke-RestMethod $endpoint -TimeoutSec 3
             if ($status.config.pool_id -and $status.phase) { $ready = $true; break }
         } catch { }
-        if (!$server -or $server.HasExited) { break }
+        if (($server -and $server.HasExited) -or (!$server -and $i -ge 4)) { break }
         Start-Sleep -Milliseconds 750
     }
     if (!$ready) { throw 'Cannot reach Quant Hub on port 8788. Check data\desktop-server.err.log.' }
     if ($Software) { Start-Process -FilePath $app -ArgumentList '--software' -WindowStyle Normal }
     else { Start-Process -FilePath $app -WindowStyle Normal }
 } catch {
-    if ($BuildOnly) { throw }
+    $launchError = $_
+    try {
+        $launchError | Out-String | Set-Content -LiteralPath "$PSScriptRoot\data\desktop-launch.err.log" -Encoding UTF8
+    } catch { }
+    if ($BuildOnly -or $NoDialog) { throw $launchError }
     Add-Type -AssemblyName System.Windows.Forms
-    [Windows.Forms.MessageBox]::Show($_.Exception.Message, 'QuantHub') | Out-Null
+    [Windows.Forms.MessageBox]::Show($launchError.Exception.Message, 'QuantHub') | Out-Null
     exit 1
 }
