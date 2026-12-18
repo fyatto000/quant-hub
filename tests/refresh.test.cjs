@@ -9,6 +9,7 @@ function loadPage() {
   const elements = new Map();
   const context = vm.createContext({
     window: { addEventListener() {} },
+    matchMedia: () => ({matches:false,addEventListener(){}}),
     document: {
       addEventListener() {},
       body: {classList: {add(){}, remove(){}, toggle(){}}},
@@ -796,7 +797,10 @@ test("intraday renders every job against real page IDs, even before the first sc
 
 test("nebula particle frames stop off-tab and resume once on redraw", () => {
   const {context,load}=loadPage();
-  const doc=context.document, frames=[];
+  const doc=context.document, frames=[],timers=new Set(),motions=[];
+  context.performance={now:()=>123};
+  context.setTimeout=fn=>{timers.add(fn);return fn;};
+  context.clearTimeout=fn=>timers.delete(fn);
   const el=id=>doc.getElementById(id);
   const block={getBoundingClientRect:()=>({left:0,top:0,width:100,height:100}),closest:()=>null};
   let active=true;
@@ -804,6 +808,13 @@ test("nebula particle frames stop off-tab and resume once on redraw", () => {
   Object.assign(el("nebula-stage"),block,{offsetWidth:100});
   Object.assign(el("nebula-core-wrap"),block);
   el("nebula-svg").appendChild=()=>{};
+  el("nebula-core-wrap").getAnimations=()=>[];
+  Object.assign(el("nebula-flow"),{appendChild(){},getAnimations:()=>motions,replaceChildren(){motions.length=0;}});
+  doc.createElement=()=>({animate(points,options) {
+    const anim={points,options,pause(){this.paused=true;},cancel(){}};
+    motions.push(anim);
+    return anim;
+  }});
   doc.createElementNS=()=>({setAttribute(){}});
   doc.querySelectorAll=q=>q===".nebula-hub-node" ? [{...block,classList:{contains:()=>true}}] : [];
   context.requestAnimationFrame=f=>frames.push(f);
@@ -812,13 +823,41 @@ test("nebula particle frames stop off-tab and resume once on redraw", () => {
   load("nebula_ui.js");
   const draw=context.window.nebulaUI.scheduleDraw;
   draw(); draw(); frames.shift()(0);
-  assert.equal(frames.length,1);
-  frames.shift()(16);
-  assert.equal(frames.length,1);
-  active=false;
-  frames.shift()(32);
   assert.equal(frames.length,0);
+  assert.equal(timers.size,1);
+  assert.equal(motions[0].currentTime,123);
+  assert.equal(motions[0].points.length,129);
+  assert.equal(motions[0].options.duration,1/0.00038);
+  draw(); frames.shift()(16);
+  assert.equal(timers.size,1);
+  active=false;
+  context.window.nebulaUI.stopFlows();
+  assert.equal(timers.size,0);
+  assert.equal(motions.length,0);
   active=true;
   draw(); frames.shift()(48);
-  assert.equal(frames.length,1);
+  assert.equal(timers.size,1);
+});
+
+test("hidden tab draws coalesce without losing latest hub data",()=>{
+  const {run,context,state}=loadPage();
+  let active=false;
+  context.document.getElementById("tab-alpha").classList.contains=name=>name==="tab-panel"||active;
+  let drawn=0;
+  context.window.echarts={init:()=>({setOption(){drawn++;}})};
+  for (const n of [10,21]) run('renderSentimentDashboard({latest:{sentiment_score:'+n+'},history:[{}]})');
+  assert.equal(state.sentimentData.latest.sentiment_score,21);
+  assert.equal(drawn,0);
+  active=true;
+  run('flushPanel("alpha");flushPanel("alpha")');
+  assert.equal(drawn,1);
+});
+
+test("long browsing sessions keep watchlist bars and bound unrelated price history",()=>{
+  const {run,state}=loadPage();
+  state.watchlist=[{canonical_key:"XSHG:600000"}];
+  run('for(let i=600000;i<600150;i++){const key="XSHG:"+i;cacheSymbolBars(key,{canonical_key:key,bars:[{date:"2026-12-18"}]},Date.now())}');
+  assert.equal(state.historyCache.size,96);
+  assert.ok(state.historyCache.has("XSHG:600000"));
+  assert.ok(state.historyCache.has("XSHG:600149"));
 });

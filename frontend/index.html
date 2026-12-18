@@ -6,13 +6,13 @@
   <title>Quant-Hub · 星云量化工作台</title>
   <link rel="icon" href="/static/mark.svg?v=stable2" />
   <link rel="stylesheet" href="/static/style.css?v=stable2" />
-  <link rel="stylesheet" href="/static/terminal.css?v=stable2" />
-  <link rel="stylesheet" href="/static/liquid.css?v=boards-1" />
+  <link rel="stylesheet" href="/static/terminal.css?v=idle2" />
+  <link rel="stylesheet" href="/static/liquid.css?v=idle4" />
   <link rel="stylesheet" href="/static/boards.css?v=boards-1" />
   <link rel="stylesheet" href="/static/evolution.css?v=p21" />
   <link rel="stylesheet" href="/static/intraday.css?v=desk2" />
   <script src="/static/motion.js?v=stable2" defer></script>
-  <script src="/static/atlas.js?v=stable2" defer></script>
+  <script src="/static/atlas.js?v=idle4" defer></script>
   <script src="/static/vendor/echarts.min.js"></script>
   <script src="/static/vendor/marked.umd.js"></script>
 </head>
@@ -88,9 +88,10 @@
       <div id="nebula-viewport" class="nebula-viewport">
         <div id="nebula-stage" class="nebula-stage">
           <svg id="nebula-svg" class="nebula-svg"></svg>
+          <div id="nebula-flow" aria-hidden="true"></div>
           <div id="nebula-layout" class="nebula-layout layout-horizontal">
             <div id="nebula-core-wrap" class="nebula-core-wrap">
-              <canvas id="nebula-core-canvas" width="200" height="200"></canvas>
+              <div class="core-motion"><canvas id="nebula-core-canvas" width="200" height="200"></canvas></div>
               <div class="core-caption"><b>量化核心</b>QUANT CORE</div>
             </div>
             <div id="nebula-hub-col" class="nebula-hub-col"></div>
@@ -1719,11 +1720,11 @@
       </main>
     </div>
   </dialog>
-  <script src="/static/app.js?v=p21"></script>
+  <script src="/static/app.js?v=idle2"></script>
   <script src="/static/boards.js?v=boards-2"></script>
   <script src="/static/evolution.js?v=p21"></script>
   <script src="/static/trade-reference.js?v=desk1"></script>
   <script src="/static/intraday.js?v=desk2"></script>
-  <script src="/static/nebula_ui.js?v=idle1"></script>
+  <script src="/static/nebula_ui.js?v=idle3"></script>
 </body>
 </html>

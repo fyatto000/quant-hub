@@ -123,6 +123,19 @@ window.Atlas = (() => {
     ray(111,-17,.76);
     ray(-77,61,.67);
     ray(23,-81,.73);
+
+    // The glow follows the disk. Rasterize it once in the original 960px
+    // texture rather than filtering an animated full-resolution layer.
+    if ("filter" in c) {
+      c.resetTransform();
+      c.globalCompositeOperation = "copy";
+      const scale = canvas.width / (canvas.clientWidth || 480);
+      c.filter = "drop-shadow(0 0 " + 24*scale + "px #ffad311c)";
+      c.drawImage(canvas,0,0);
+      c.filter = "none";
+      c.globalCompositeOperation = "source-over";
+      canvas.classList.add("baked-halo");
+    }
   }
 
   function stars(canvas) {

@@ -42,7 +42,6 @@
     activePaths: [],
     edges: [],
     floatNodes: [],
-    flowDots: [],
     prefs: { stardust: true, particles: true, drag: true, float: true, cardStyle: "aurora" },
     inited: false,
     refreshTimer: null,
@@ -249,7 +248,7 @@
       svg.replaceChildren();
       uiState.edges = [];
       uiState.activePaths = [];
-      uiState.flowDots = [];
+      stopFlows();
       return;
     }
     const vertical = uiState.orientation === "vertical";
@@ -320,22 +319,57 @@
       });
     }
 
-    // Create flowing particles along active edges (analytical Bezier, zero layout thrash)
-    uiState.activePaths = activeEdges.map((e) => e.path);
-    uiState.flowDots = [];
-    if (uiState.prefs.particles && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      activeEdges.forEach((edge, idx) => {
-        const dot = document.createElementNS(ns, "circle");
-        dot.setAttribute("r", "2.6");
-        dot.setAttribute("class", "flow-dot");
-        svg.appendChild(dot);
-        uiState.flowDots.push({ geom: edge.geom, dot, offset: (idx * 0.31) % 1 });
+    // Precompute the same cubic motion once per geometry change. Composited
+    // transforms leave the static SVG glow and glass surfaces undisturbed.
+    uiState.activePaths = activeEdges.map(e => e.path);
+    const layer = el("nebula-flow");
+    stopFlows();
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const motions = el("nebula-core-wrap").getAnimations({subtree:true})
+      .filter(motion => motion.animationName === "spin" || motion.animationName === "breathe");
+    if (reduced) return;
+    if (!uiState.prefs.particles) return runAmbient(motions);
+    const duration = 1 / 0.00038;
+    activeEdges.forEach(({geom},idx) => {
+      const dot = document.createElement("span");
+      dot.className = "flow-dot";
+      layer.appendChild(dot);
+      const {p0,c1,c2,p3} = geom;
+      const frames = Array.from({length:129}, (_, i) => {
+        const t = i / 128, u = 1-t;
+        const pos = axis => (u*u*u*p0[axis] + 3*u*u*t*c1[axis] +
+                          3*u*t*t*c2[axis] + t*t*t*p3[axis]).toFixed(2);
+        return {transform:"translate3d(" + pos("x") + "px," + pos("y") + "px,0)"};
       });
-      if (uiState.flowDots.length && !flowFrame) flowFrame = requestAnimationFrame(animateFlowDots);
-    }
+      const animation = dot.animate(frames, {duration, iterations:Infinity, delay:-duration*((idx*.31)%1)});
+      motions.push(animation);
+    });
+    runAmbient(motions);
   }
 
-  let flowFrame = 0;
+  // Advance only the decorative orbits and dots, never the chart or pointer effects.
+  // Sample the real timeline so pausing or skipping a tick does not slow the motion.
+  let ambientTimer;
+  function runAmbient(motions) {
+    if (!motions.length) return;
+    for (const motion of motions) motion.pause();
+    function tick() {
+      if (document.hidden || !el("tab-nebula").classList.contains("active")) return;
+      const now = performance.now();
+      for (const motion of motions) motion.currentTime = now;
+      ambientTimer = setTimeout(tick, 1000/30);
+    }
+    tick();
+  }
+
+  function stopFlows() {
+    clearTimeout(ambientTimer);
+    const layer = el("nebula-flow");
+    if (!layer) return;
+    for (const motion of layer.getAnimations({subtree:true})) motion.cancel();
+    layer.replaceChildren();
+  }
+
   let drawQueued = false;
   function scheduleDraw() {
     if (drawQueued) return;
@@ -344,30 +378,6 @@
       drawQueued = false;
       drawConnections();
     });
-  }
-
-  function animateFlowDots(now) {
-    flowFrame = 0;
-    const tab = el("tab-nebula");
-    if (tab && tab.classList.contains("active") && uiState.prefs.particles && uiState.flowDots.length) {
-      const base = now * 0.00038;
-      for (const item of uiState.flowDots) {
-        const t = (base + item.offset) % 1;
-        const u = 1 - t;
-        const u2 = u * u;
-        const t2 = t * t;
-        const a = u2 * u;
-        const b = 3 * u2 * t;
-        const c = 3 * u * t2;
-        const d = t2 * t;
-        const { p0, c1, c2, p3 } = item.geom;
-        const x = a * p0.x + b * c1.x + c * c2.x + d * p3.x;
-        const y = a * p0.y + b * c1.y + c * c2.y + d * p3.y;
-        item.dot.setAttribute("cx", x.toFixed(1));
-        item.dot.setAttribute("cy", y.toFixed(1));
-      }
-      flowFrame = requestAnimationFrame(animateFlowDots);
-    }
   }
 
   function quoteDigits(key) {
@@ -1271,6 +1281,7 @@
       uiState.prefs.float = e.target.checked;
       savePrefs();
       applyFloatPref();
+      scheduleDraw();
     });
     el("opt-card-style")?.addEventListener("change", (e) => {
       uiState.prefs.cardStyle = e.target.value;
@@ -1312,6 +1323,11 @@
     loadPrefs();
     initStardust();
     initNebulaCore();
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) clearTimeout(ambientTimer);
+      else if (el("tab-nebula").classList.contains("active")) scheduleDraw();
+    });
+    matchMedia("(prefers-reduced-motion: reduce)").addEventListener("change",scheduleDraw);
     el("nebula-col-2").addEventListener("keydown",e=>{
       if(e.target.matches(".quote-row") && ["Enter"," "].includes(e.key)){
         e.preventDefault();
@@ -1323,5 +1339,5 @@
     refresh();
   }
 
-  window.nebulaUI = { init, refresh, scheduleDraw, updateQuote };
+  window.nebulaUI = { init, refresh, scheduleDraw, updateQuote, stopFlows };
 })();

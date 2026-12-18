@@ -89,6 +89,10 @@ button:enabled:active,.nebula-node-card[data-act]:active {scale:.956;translate:0
 
 /* Orbital navigation and the market tape */
 #nebula-core-canvas {filter:drop-shadow(0 0 24px #ffad311c)}
+#nebula-core-canvas.baked-halo {filter:none}
+.nebula-stage .core-motion,
+.nebula-core-wrap::before,.nebula-core-wrap::after,
+.flow-dot {will-change:transform}
 .nebula-core-wrap::before {inset:-10%;border-color:#efc17549;border-style:dotted}
 .nebula-core-wrap::after {inset:-2%;border-color:#efc17526;border-left-color:#efc17590;border-bottom-color:#efc17560}
 .core-caption {color:#ccad71;font-size:10px;letter-spacing:.32em}
@@ -96,7 +100,7 @@ button:enabled:active,.nebula-node-card[data-act]:active {scale:.956;translate:0
 .nebula-edge.soft {stroke:#e2b56866;stroke-width:1}
 .nebula-edge.active {stroke:#ffdb91;stroke-width:1.45}
 .nebula-edge-glow {stroke:#ffc655;opacity:.38}
-.flow-dot {fill:#fff6d9;filter:drop-shadow(0 0 5px #ffc148)}
+.flow-dot {background:#fff6d9;box-shadow:0 0 10px #ffc148}
 .nebula-hub-node {border-radius:40px;padding-inline:clamp(10px,1.12vw,22px)}
 .hub-icon {color:#edd19c;background:none}
 .hub-icon .glyph {width:clamp(19px,1.5vw,26px);height:auto;stroke-width:1.5}

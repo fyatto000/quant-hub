@@ -620,7 +620,32 @@ function updateMaStrip(hist, ma5, ma10, ma20, ma60, scale, decimals) {
     `<span style="color:#34d399;">MA60 ${fmtM(ma60)}</span>`;
 }
 
+function inactivePanel(tab) {
+  const panel = $("tab-" + tab);
+  return panel?.classList.contains("tab-panel") && !panel.classList.contains("active");
+}
+
+// Other views still consume each response. Only build charts/tables on the
+// destination tab, keeping at most the latest pending draw for each section.
+const deferredPanels = new Map();
+function deferPanel(tab, draw, data) {
+  if (!inactivePanel(tab)) return false;
+  deferredPanels.set(draw,{tab,data});
+  window.nebulaUI?.refresh();
+  maybeRenderDashboard();
+  return true;
+}
+
+function flushPanel(tab) {
+  for (const [draw,item] of deferredPanels) {
+    if (item.tab !== tab) continue;
+    deferredPanels.delete(draw);
+    draw(item.data);
+  }
+}
+
 function renderChart({ preserveZoom = false } = {}) {
+  if (inactivePanel("workbench")) return;
   const chart = ensureChart();
   const hist = state.histBars || [];
   if (!hist.length) return;
@@ -1048,6 +1073,17 @@ function updateWatchButton() {
   });
 }
 
+function trimHistoryCache() {
+  const cache = state.historyCache;
+  if (cache.size <= 96) return;
+  const keep = new Set([state.canonicalKey, state.dashFocusSymbol,
+    ...state.watchlist.map(item => item.canonical_key || item.code)]);
+  for (const [key, entry] of cache) {
+    if (cache.size <= 96) break;
+    if (!keep.has(key) && !keep.has(entry.data?.canonical_key)) cache.delete(key);
+  }
+}
+
 function cacheSymbolBars(key, data, requestedAt) {
   if (!data?.bars?.length || data.fallback_bar) return;
   const canonical = (data.canonical_key || "").toUpperCase();
@@ -1060,8 +1096,10 @@ function cacheSymbolBars(key, data, requestedAt) {
     const previous = state.historyCache.get(alias);
     if (previous && ((previous.requestedAt ?? previous.ts) > requestedAt ||
         previous.data?.bars?.at(-1)?.date > data.bars.at(-1)?.date)) continue;
+    state.historyCache.delete(alias);
     state.historyCache.set(alias, entry);
   }
+  trimHistoryCache();
 }
 
 function historyCacheTtlMs() {
@@ -2783,6 +2821,13 @@ async function loadReviewDashboard() {
     const res = await fetch(`/api/predictions/review?limit=${limit}&status=${encodeURIComponent(status)}&engine=${encodeURIComponent(engine)}`);
     const data = await res.json();
     state.reviewData = data;
+    if (!deferPanel("review", renderReviewPanel, data)) renderReviewPanel(data);
+  } catch {
+    // ignore transient load failure
+  }
+}
+
+function renderReviewPanel(data) {
     $("review-quality").innerHTML = qualityHtml(data.analytics?.quality || []);
 
     const pStats = data.analytics?.period_stats || {};
@@ -2896,9 +2941,6 @@ async function loadReviewDashboard() {
     renderReviewAnalytics(data);
     window.nebulaUI?.refresh();
     maybeRenderDashboard();
-  } catch {
-    // ignore transient load failure
-  }
 }
 
 async function settlePredictions() {
@@ -4352,6 +4394,7 @@ function ensurePaperChart() {
 }
 
 function renderPaperNavChart(navRows) {
+  if (inactivePanel("paper")) return;
   const chart = ensurePaperChart();
   if (!chart || !navRows?.length) return;
   chart.setOption(
@@ -5329,8 +5372,9 @@ function ensureMetaAccuracyChart() {
 
 function renderSentimentDashboard(data) {
   if (!data) return;
-  if (unchangedResult($("sent-cycle-badge"), data)) return;
   state.sentimentData = data;
+  if (deferPanel("alpha", renderSentimentDashboard, data)) return;
+  if (unchangedResult($("sent-cycle-badge"), data)) return;
   const lat = data.latest || {};
   const hist = data.history || [];
 
@@ -5458,8 +5502,9 @@ async function refreshSentiment() {
 
 function renderMetaOverview(data) {
   if (!data) return;
-  if (unchangedResult($("meta-dim-bars"), data)) return;
   state.metaOverview = data;
+  if (deferPanel("alpha", renderMetaOverview, data)) return;
+  if (unchangedResult($("meta-dim-bars"), data)) return;
   const w = data.latest_weights || {};
   const latestFc = (data.forecasts || [])[0] || null;
 
@@ -6173,6 +6218,8 @@ function switchTab(tabId) {
   if ($("tab-" + tabId)?.classList.contains("active")) return;
   document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === tabId));
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabId}`));
+  if (tabId !== "nebula") window.nebulaUI?.stopFlows?.();
+  flushPanel(tabId);
   if (tabId === "nebula") {
     window.nebulaUI?.refresh();
     window.nebulaUI?.scheduleDraw();
@@ -6893,10 +6940,10 @@ async function loadDashboardFocusSymbol(sym) {
     const res = await fetch(`/api/market/history?symbol=${encodeURIComponent(sym)}&days=60`);
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "加载失败");
-    state.historyCache.set(cacheKey, { ts: Date.now(), data });
-    if (data.canonical_key) {
-      state.historyCache.set(data.canonical_key.toUpperCase(), { ts: Date.now(), data });
-    }
+    const entry = { ts:Date.now(), data };
+    state.historyCache.set(cacheKey,entry);
+    if (data.canonical_key) state.historyCache.set(data.canonical_key.toUpperCase(),entry);
+    trimHistoryCache();
     state.dashFocusData = {
       canonical_key: data.canonical_key,
       name: data.name,

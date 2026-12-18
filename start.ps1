@@ -1,4 +1,5 @@
-﻿$ErrorActionPreference = "Stop"
+﻿param([switch]$CheckOnly)
+$ErrorActionPreference = "Stop"
 $RootDir = $PSScriptRoot
 Set-Location $RootDir
 $PythonExe = Join-Path $RootDir ".venv\Scripts\python.exe"
@@ -18,6 +19,8 @@ if ($revision -and (!(Test-Path -LiteralPath $stamp) -or (Get-Content -LiteralPa
     New-Item -ItemType Directory -Path (Join-Path $RootDir "data") -Force | Out-Null
     Set-Content -LiteralPath $stamp -Value $revision -Encoding ASCII
 }
+
+if ($CheckOnly) { return }
 
 $existingConns = Get-NetTCPConnection -LocalPort 8788 -State Listen -ErrorAction SilentlyContinue
 if ($existingConns) {

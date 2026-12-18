@@ -97,14 +97,16 @@ input::placeholder,textarea::placeholder {color:#aea799}
 .nebula-edge,.nebula-edge-glow {fill:none;stroke:var(--focus);stroke-width:1.55px}
 .nebula-edge.soft {stroke:#deb87860;stroke-width:1.1px}
 .nebula-edge-glow {stroke-width:5px;filter:blur(4px);opacity:.42}
-.flow-dot {fill:#fff5e0; filter:drop-shadow(0 0 4px #ffd38a)}
+#nebula-flow { position:absolute; inset:0; pointer-events:none }
+.flow-dot { position:absolute; left:-2.6px; top:-2.6px; width:5.2px; height:5.2px; border-radius:50% }
 .nebula-layout {
   position:relative;width:100%;height:100%; display:grid;
   grid-template-columns:minmax(0,1.02fr) minmax(155px,.9fr) minmax(225px,1.26fr) minmax(336px,1.92fr);
   grid-template-rows:100%; padding:12px 2.8vw 12px 2.2vw; column-gap:5vw; align-items:center;
 }
 .nebula-core-wrap { position:relative;display:grid;place-items:center;aspect-ratio:1; width:100%;pointer-events:none }
-#nebula-core-canvas { position:absolute; width:161%; max-width:560px; filter:drop-shadow(0 0 18px #f9ce8653) }
+.core-motion { position:absolute; width:161%; max-width:560px; aspect-ratio:1 }
+#nebula-core-canvas { display:block; width:100%; filter:drop-shadow(0 0 18px #f9ce8653) }
 .nebula-core-wrap::before, .nebula-core-wrap::after {content:"";position:absolute;inset:-1%;border:1px dashed #ffd38a40;border-radius:50%;animation:spin 95s linear infinite}
 .nebula-core-wrap::after {inset:11%;border:1px solid #fff5e02e;border-top-color:#ffd38ac7;animation:spin 27s linear infinite reverse}
 @keyframes spin {to {transform:rotate(360deg)}}
@@ -145,7 +147,7 @@ input::placeholder,textarea::placeholder {color:#aea799}
 .node-title,.node-sub,.detail-kpi { overflow-wrap:anywhere }
 .node-sub {font-size:12px}
 .detail-actions .btn {min-height:30px}
-.nebula-float-on .nebula-core-wrap canvas { animation:breathe 5s ease-in-out infinite alternate }
+.nebula-float-on .core-motion { animation:breathe 5s ease-in-out infinite alternate }
 @keyframes breathe {to {transform:scale(1.036) rotate(2deg)}}
 /* Watchlist and instrument inspector */
 .quote-row {display:flex;align-items:center;justify-content:space-between; gap:7px; height:var(--hub-height);padding-block:4px}
