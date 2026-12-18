@@ -449,3 +449,26 @@ def point_in_time_fundamentals(
             if row["industry"]:
                 industries.setdefault(day, {})[sym] = str(row["industry"])
     return flags, industries
+
+
+def observed_industries(symbols, dates, *, asof, days=30, store_path=FUNDAMENTALS_PARQUET_PATH):
+    """P20 industry history only. Do not extend the 24h life of risk flags."""
+    tables = [_read_raw_fundamentals(p) for p in (store_path.with_suffix(".history.parquet"), store_path)]
+    if not any(not t.empty for t in tables) or not len(dates):
+        return {}
+    data = pd.concat([t for t in tables if not t.empty], ignore_index=True)
+    data = data[data.symbol.isin(symbols) & ~data.is_etf & ~data.is_index].copy()
+    data = data[data.source.fillna("").str.strip().ne("") & data.source.ne("stub")]
+    data["industry"] = data.industry.fillna("").str.strip()
+    data = data[~data.industry.isin(["", "-", "--", "未知", "其他"])]
+    cutoffs = [dt.timestamp() + 15*3600 for dt in dates.tz_localize("UTC+08:00")]
+    if dates[-1].date() == asof.date():
+        cutoffs[-1] = asof.timestamp()
+    mappings = {}
+    for sym, group in data.sort_values("updated_ts", kind="stable").groupby("symbol"):
+        times = group.updated_ts.to_numpy(dtype=float)
+        names = group.industry.to_numpy()
+        for dt, end, i in zip(dates, cutoffs, times.searchsorted(cutoffs, side="right") - 1):
+            if i >= 0 and 0 <= end - times[i] <= min(30,days)*86400 and end <= asof.timestamp():
+                mappings.setdefault(dt, {})[sym] = str(names[i])
+    return mappings

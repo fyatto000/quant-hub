@@ -224,6 +224,8 @@ def _evaluate(panel, scores, states, horizon):
         else:
             gate = metrics["validation_gate"]
             row.update(grade=gate["grade"], passed=gate["passed"], reasons=gate["reasons"],
+                       gate=gate, icir=metrics["oos_icir"], excess=metrics["oos_excess_ann_return_pct"],
+                       holdout_excess=metrics["holdout_excess_ann_return_pct"],
                        ic=metrics["oos_rank_ic"], holdout_ic=metrics["holdout_rank_ic"],
                        p=metrics["perm_p_value"], dsr=metrics["dsr_prob"],
                        windows=metrics["validation_windows"])

@@ -60,3 +60,17 @@ body:has(#evo-dialog[open]) {overflow:hidden}
 .evo-opt-grid input[type=number] {width:106px;padding:6px 9px;border-radius:8px;color:#ffe1a1;background:#16140f;border:1px solid #ebc78552}
 .evo-daily {padding:12px 15px;margin:0 0 10px;border-radius:12px;border:1px solid #eccc7e30;background:linear-gradient(115deg,#c9964221,#211e181a);font-size:13px;line-height:1.9;color:#d1c5ae;font-variant-numeric:tabular-nums}
 .evo-daily b {color:#ffe1a1;margin-right:14px}
+
+.evo-research {border:1px solid #eac67733;border-radius:11px;margin:0 0 10px;background:linear-gradient(115deg,#e6c5830c,#0c0b0a60);font-size:13px}
+.evo-research summary {padding:13px 15px;cursor:pointer;color:#ffe1a1;transition:background .18s;border-radius:10px}
+.evo-research summary:hover {background:#fcd68a12}
+.evo-research>div {padding:0 15px 12px}
+.evo-research p,.evo-research small {color:#c4baaa;font-size:12px;line-height:1.65;margin:4px 0}
+.evo-research h4 {margin:14px 0 5px;color:#f9ddb2}
+.evo-research table {width:100%;margin-top:8px;table-layout:fixed;font-size:12px;border-collapse:collapse}
+.evo-research :is(th,td) {font-variant-numeric:tabular-nums;text-align:center;padding:6px 0;border-bottom:1px solid #ffffff15}
+.evo-metrics {display:grid;grid-template-columns:repeat(auto-fit,minmax(126px,1fr));gap:6px;margin:10px 0}
+.evo-metrics>div {display:grid;gap:4px;background:#ffffff07;padding:9px;border-radius:8px;font-size:12px}
+.evo-metrics strong {font-size:16px}
+.evo-metrics .met {color:#70d8b6}
+.evo-metrics .miss {color:#ffac8b}

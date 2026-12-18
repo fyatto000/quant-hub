@@ -200,26 +200,31 @@ def perform(key, day, options, summaries):
         evolution_hub.refresh_statistical_rules()
         r = evolution_hub.analyze_paper_trade_attribution(options["account_id"])
         cal = evolution_hub.get_kronos_calibrator()
-        return dict(realized=r.get("realized_pnl_total"), action=f"模拟平仓 {r['closed_count']} 笔 · 校准样本 {cal.get('samples',0)} · "
+        from .rd_agent_service import research_focus
+        family, focus = research_focus(r)
+        return dict(family=family, focus=focus, realized=r.get("realized_pnl_total"), action=f"模拟平仓 {r['closed_count']} 笔 · 校准样本 {cal.get('samples',0)} · "
                     + ("已启用" if cal.get("active") else "观察中"), suggestions=r.get("suggestions", [])[:3])
     if key == "reflection":
         r = asyncio.run(evolution_hub.run_llm_reflexion())
         return dict(action=f"新增 {r['distilled_count']} 条反思规则")
     if key == "daily_evolution":
         from .rd_agent_service import run_daily_research
+        attribution = summaries.get("attribution", {})
+        focus = attribution.get("focus", "常规探索")
+        kwargs = {"family":attribution["family"]} if attribution.get("family") else {}
         ai = options.get("ai_research", False)
         try:
-            r = asyncio.run(run_daily_research(research_only=True, use_ai=True) if ai
-                            else run_daily_research(research_only=True))
+            r = asyncio.run(run_daily_research(research_only=True, use_ai=True, **kwargs) if ai
+                            else run_daily_research(research_only=True, **kwargs))
             source = "AI" if ai else "本地"
         except RuntimeError:
             if not ai:
                 raise
             source = "AI 未完成，转本地"
-            r = asyncio.run(run_daily_research(research_only=True))
+            r = asyncio.run(run_daily_research(research_only=True, **kwargs))
         label = {"active":"晋升", "candidate":"进入候选", "rejected":"淘汰", "skipped":"今日已研究",
                  "exhausted":"模板用完"}.get(r["decision"], r["decision"])
-        return dict(r, action=f"{source} · {label} · 休眠 {r['hibernated']} 个因子")
+        return dict(r, action=f"{source} · {focus} · {label} · 休眠 {r['hibernated']} 个因子")
     if key == "screen":
         return _screen(day)
     if key == "conditions":
@@ -248,6 +253,9 @@ def perform(key, day, options, summaries):
     if key == "shadow_forward":
         from .shadow_lab import run_shadow
         return run_shadow()
+    if key == "adaptive_forward":
+        from .adaptive_lab import run
+        return run(day)
     if key == "weekly_validation":
         from .autonomy import weekly
         return weekly(day)

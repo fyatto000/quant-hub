@@ -45,7 +45,7 @@ def needs_update(day):
         return False
     watch = _watchlist()
     required = targets(watch, old.get("steps", {}).get("screen", {}).get("summary", {}))
-    return (not old.get("p19") or watch != old.get("watch") or bool(missing(day, required)))
+    return (not old.get("p20") or watch != old.get("watch") or bool(missing(day, required)))
 
 
 def weekly(day):
@@ -53,7 +53,7 @@ def weekly(day):
     from . import ensemble_lab, strategy_lab
     from .research_history import load_history
     year, week, _ = date.fromisoformat(day).isocalendar()
-    key = f"p19:weekly:{year}-{week:02d}"
+    key = f"p20:weekly:{year}-{week:02d}"
     old = ops._read_meta_json(key, {})
     if old:
         return dict(old, action=f"沿用 {old['day']} · " + old["action"])
@@ -68,11 +68,19 @@ def weekly(day):
         raise ValueError("周验证日期不一致，等待补齐")
     candidate = next(x for x in fusion["rows"] if x["id"] == "ensemble")
     leader = strategy_lab.MODELS.get(rolling["winner"], "无胜出策略")
-    verdict = "通过" if rolling["qualified"] else "未通过"
+    verdict = ("预选无候选，未进入留出" if not rolling["winner"] else
+               "通过留出" if rolling["qualified"] else "留出淘汰")
+    exposure = fusion.get("exposure", {})
+    gate = candidate.get("gate", {})
+    hold = ("通过" if gate["holdout_passed"] else "未通过") if gate else "待核验"
     result = dict(day=day, bars=fusion["dates"], size=fusion["size"], horizon=5,
                   winner=leader, qualified=bool(rolling["qualified"]), grade=candidate["grade"],
                   passed=bool(candidate["passed"]), delta=fusion["delta"], research_only=True,
-                  action=f"{fusion['size']} 只 · {fusion['dates']} 日 · 滚动对照 {leader} · 留出{verdict} · 融合评级 {candidate['grade']} · 仅研究")
+                  selection=verdict, folds=rolling.get("rows", []), candidate=candidate, hold=hold,
+                  trials=fusion.get("trials"), counts=fusion.get("counts"), coverage=fusion.get("coverage"),
+                  checks=exposure.get("checks", []), sensitivity=exposure.get("sensitivity", {}),
+                  risk={name:exposure[name]["stats"] for name in ("oos","holdout") if exposure.get(name)},
+                  action=f"{fusion['size']} 只 · {fusion['dates']} 日 · 滚动对照 {verdict} · 融合 {candidate['grade']} 级（留出{hold}）· 仅研究")
     ops._write_meta_json(key, result)
     return result
 

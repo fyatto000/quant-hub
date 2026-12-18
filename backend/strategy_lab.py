@@ -31,13 +31,14 @@ FOLDS = 5
 _LOCK = threading.Lock()
 
 
-def _prepare_factors(panel, active=None):
+def _prepare_factors(panel, active=None, *, industries=None):
     if active is None:
         active = get_active_factors()
     if not active:
         raise ValueError("没有活跃因子")
     dates = panel["dates"]
-    _, industries = point_in_time_fundamentals(panel["symbols"], dates)
+    if industries is None:
+        _, industries = point_in_time_fundamentals(panel["symbols"], dates)
     latest_groups = Counter(industries.get(dates[-1], {}).values())
     coverage = {"mapped": sum(latest_groups.values()), "groups": sum(n >= 3 for n in latest_groups.values()),
                 "eligible": sum(n for n in latest_groups.values() if n >= 3),

@@ -661,3 +661,27 @@ test("P19 renders account change, watch coverage, weekly validation and reserved
   assert.match(html,/较 2026-12-17 \+¥125.00/);
   assert.match(html,/每周滚动与融合验证/);
 });
+
+test("P20 separates candidate selection from holdout and shows shadow diagnostics safely", async () => {
+  const {run,context,load}=loadPage();
+  context.clearTimeout=context.setTimeout=()=>{};
+  const item={weights:{icir:35,prism_moe:65,lgbm:0},status:{icir:"降权",prism_moe:"参与",lgbm:"休眠"}};
+  const steps={
+    weekly_validation:{ok:true,summary:{day:"2026-12-18",selection:"预选无候选，未进入留出",hold:"通过",
+      candidate:{grade:"C",icir:.117,gate:{perm_passed:true,dsr_passed:false},reasons:["<script>"]}}},
+    adaptive_forward:{ok:true,summary:{samples:0,selected:"影子基准",returns:{reference:0,candidate:0},
+      pools:{ashare_core:{signal:"2026-12-18",regime:"震荡",experts:{1:item,5:item,10:item},
+        reason:"<img src=x>",coverage:{mapped:30,eligible:8,industry_days:3},bars:800}}}}
+  };
+  context.fetch=async()=>({ok:true,json:async()=>({today:"2026-12-18",report:{
+    p20:true,p19:true,steps,selected:Object.keys(steps),finished_at:"2026-12-18T17:00:00+08:00"}})});
+  load("evolution.js");
+  run('$("evo-dialog").showModal=function(){this.open=true};$("evo-history").onclick()');
+  await new Promise(resolve=>setImmediate(resolve));
+  const html=run('$("evo-list").innerHTML');
+  assert.match(html,/预选无候选，未进入留出/);
+  assert.match(html,/融合 C 级 · 留出通过/);
+  assert.match(html,/有记录 3\/800 日/);
+  assert.match(html,/休眠/);
+  assert.doesNotMatch(html,/<script>|<img/);
+});

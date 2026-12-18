@@ -70,7 +70,7 @@ def release_after_research():
 
 
 def check_memory(step, *, after_close=False):
-    if step in ("weekly_validation", "daily_evolution", "strategy_comparison", "shadow_forward", "screen", "kronos", "meta_predict", "preview"):
+    if step in ("adaptive_forward", "weekly_validation", "daily_evolution", "strategy_comparison", "shadow_forward", "screen", "kronos", "meta_predict", "preview"):
         free = available_mb()
         if after_close and free is not None and free < 1024:
             _reclaim_idle_memory()

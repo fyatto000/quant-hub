@@ -69,6 +69,54 @@
     return data;
   }
 
+  const pct = n => Number.isFinite(n) ? n.toFixed(2)+"%" : "—";
+  function diagnostics(r) {
+    if (!r.p20 || !r.finished_at) return "";
+    const weekly=r.steps.weekly_validation?.summary, live=r.steps.adaptive_forward?.summary;
+    let html="";
+    if (weekly?.candidate) {
+      const c=weekly.candidate, g=c.gate, risk=weekly.risk?.holdout, sensitivity=weekly.sensitivity;
+      const rows=[
+        ["样本外 RankIC", c.ic, "≥ 0.015", c.ic>=.015],
+        ["样本外 ICIR", c.icir, "≥ 0.18", c.icir>=.18],
+        ["样本外年化超额", pct(c.excess), "> 0%", c.excess>0],
+        ["留出 RankIC", c.holdout_ic, "> 0", c.holdout_ic>0],
+        ["留出年化超额", pct(c.holdout_excess), "> −5%", c.holdout_excess>-5],
+        ["排列检验 p", c.p,"≤ 0.10",g?.perm_passed],
+        ["DSR 参考",pct(100*c.dsr),"≥ 50%",g?.dsr_passed]
+      ];
+      const cells=g ? rows.map(([label,value,target,pass]) =>
+        '<div><span>'+label+'</span><strong class="'+(pass?"met":"miss")+'">'+esc(value)+'</strong><small>'+esc(target)+'</small></div>').join("") : "";
+      const misses=(weekly.checks||[]).filter(x=>!x.ok).map(x=>esc(x.label));
+      html+='<details class="evo-research"><summary>周验证 · 融合 '+esc(c.grade)+' 级 · 留出'+esc(weekly.hold)+
+        ' · '+esc(weekly.day)+'</summary><div><p>滚动对照 · '+esc(weekly.selection)+'。预选要求前四轮至少赢三轮，累计领先基准。</p>'+
+        '<p>'+(weekly.folds||[]).filter(f=>f.model!=="seed").map(f=>esc(f.label)+" "+esc(f.wins)+"/4").join("　")+'</p>'+
+        '<div class="evo-metrics">'+cells+'</div><p>表内为 B 级要求及 DSR 参考线。'+(c.reasons||[]).map(esc).join(" · ")+'</p>'+
+        (risk ? '<h4>留出期仓位回放 · 累计收益 / 最大回撤</h4>'+[["full","原融合"],["half","固定半仓"],["guard","动态控仓"],["stress","控仓双倍成本"]].map(([k,n])=>
+          '<p>'+n+'　'+pct(risk[k]?.net)+' / '+pct(risk[k]?.drawdown)+'</p>').join("")+
+          '<p>起始日偏移实验中盈利 '+esc(sensitivity?.positive)+' / '+esc(sensitivity?.n)+' 组 · 控仓未达标项 '+(misses.join("、")||"无")+'</p>' : "")+
+        '<p>以上为历史诊断，不计入前瞻样本。</p></div></details>';
+    }
+    if (live?.pools) {
+      const cards=Object.entries(live.pools).map(([id,p])=>{
+        const coverage=p.coverage||{};
+        const table=[1,5,10].map(h=>{
+          const item=p.experts[String(h)];
+          return '<tr><th>'+h+' 日</th>'+["icir","prism_moe","lgbm"].map(k=>
+            '<td>'+pct(item.weights[k])+'<br><small>'+esc(item.status[k])+'</small></td>').join("")+'</tr>';
+        }).join("");
+        return '<section><h4>'+(id==="etf_core"?"ETF":"股票")+' · '+esc(p.regime)+' · 信号 '+esc(p.signal)+'</h4>'+
+          '<p>本组目标仓位　基准 '+pct(p.reference)+'　候选 '+pct(p.candidate)+'</p><p>'+esc(p.reason)+'</p>'+
+          '<table><thead><tr><th>周期</th><th>ICIR</th><th>PRISM</th><th>LightGBM</th></tr></thead><tbody>'+table+'</tbody></table>'+
+          (id==="ashare_core" ? '<p>信号日行业映射 '+esc(coverage.mapped)+'/30 · 同业组可用 '+esc(coverage.eligible)+' 只 · 有记录 '+esc(coverage.industry_days)+'/'+esc(p.bars)+' 日</p>' : "")+'</section>';
+      }).join("");
+      html+='<details class="evo-research"><summary>影子对照 · '+esc(live.selected)+' · 已结算 '+esc(live.samples)+' 期</summary><div>'+
+        '<p>自 '+esc(live.start)+' 起 · 跟随组合 '+pct(live.managed)+' · 基准 '+pct(live.returns.reference)+' · 候选 '+pct(live.returns.candidate)+' · 候选最大回撤 '+pct(live.drawdown)+'</p>'+
+        '<p>扩展池行业映射 '+esc(live.industry?.mapped)+'/'+esc(live.industry?.total)+' · 前瞻至少 12 期再评估切换，仅限影子组合。'+esc(live.latest?.reason||"")+'</p>'+cards+'</div></details>';
+    }
+    return html;
+  }
+
   function daily(r) {
     if (!r.p19 || !r.finished_at) return "";
     const money = n => "¥" + Number(n).toLocaleString("zh-CN",{minimumFractionDigits:2,maximumFractionDigits:2});
@@ -103,10 +151,11 @@
     by("evo-note").textContent=message || info.join(" · ") || (today?
       (data.scheduled?"定时 "+data.time+" · ":"")+"交易日 15:10 后可执行，请保持工作台打开":"请选择其他日期");
     const box=by("evo-list");
-    const html=daily(r)+(!today && !r.selected ? [] : plan).map((key,i)=>{
+    const html=daily(r)+diagnostics(r)+(!today && !r.selected ? [] : plan).map((key,i)=>{
       const s=steps[key], running=active && r.current===key;
       const status=running?"执行中":s?.reused && s.ok?"沿用":s?.ok?"完成":s?.blocked_by?"等待":s?.exhausted?"需核对":s?"失败":"待执行";
-      const detail=s?.blocked_by?"等待"+s.blocked_by.map(label).join("、"):s?.error||s?.summary?.action||"";
+      const detail=key==="weekly_validation" && s?.ok && !r.p20 && s.summary?.winner==="无胜出策略" ?
+        "滚动预选无候选，未进入留出 · 融合评级 "+s.summary.grade : s?.blocked_by?"等待"+s.blocked_by.map(label).join("、"):s?.error||s?.summary?.action||"";
       const q = key === "market_quality" ? s?.summary : null;
       const issues = (q?.issues || []).map(row => {
         const sources = Object.entries(row.attempts || {}).map(([src,why]) => src + " · " + why);

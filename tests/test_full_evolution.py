@@ -81,6 +81,22 @@ class EvolutionTests(TestCase):
         picks = [dict(canonical_key=str(n)) for n in range(6)]
         self.assertEqual(autonomy.targets(["1","9"],dict(picks=picks)),list("012349"))
 
+    def test_upgrade_only_rebuilds_diagnostics_and_shadow(self):
+        from backend import autonomy
+        day = "2026-12-16"
+        self.run_at(scheduled=True)
+        old = full.report(day)
+        old.pop("p20")
+        old["selected"].remove("adaptive_forward")
+        old["ledger"].pop("adaptive_forward")
+        old["steps"].pop("adaptive_forward")
+        ops._write_meta_json("p16:"+day,old)
+        self.assertTrue(autonomy.needs_update(day))
+        self.effects.clear()
+        self.run_at(5,scheduled=True)
+        self.assertEqual(self.effects,["weekly_validation","adaptive_forward"])
+        self.assertFalse(autonomy.needs_update(day))
+
     def test_ai_precharge_survives_retries_and_blocks_unselected_features(self):
         from backend import autonomy as a
         day = str(datetime.now(CST).date())
@@ -119,11 +135,14 @@ class EvolutionTests(TestCase):
         from backend import autonomy as a
         day = str(datetime.now(CST).date())
         rolling = dict(asof=day,winner=None,qualified=False)
-        fusion = dict(asof=day,dates=650,size=60,delta={},rows=[dict(id="ensemble",grade="B",passed=False)])
+        fusion = dict(asof=day,dates=650,size=60,delta={},rows=[dict(id="ensemble",grade="C",passed=False,gate=dict(holdout_passed=True))])
         with patch("backend.research_history.load_history",return_value={}) as load, \
                 patch("backend.strategy_lab.run_comparison",return_value=rolling), \
                 patch("backend.ensemble_lab.run_experiment",return_value=fusion):
-            self.assertFalse(a.weekly(day)["qualified"])
+            diagnosis = a.weekly(day)
+            self.assertFalse(diagnosis["qualified"])
+            self.assertIn("未进入留出",diagnosis["selection"])
+            self.assertEqual(diagnosis["hold"],"通过")
             self.assertTrue(a.weekly(day)["research_only"])
             load.assert_called_once()
 
@@ -378,12 +397,13 @@ class EvolutionTests(TestCase):
         preview=service("paper_trading.run_auto_quant_rebalance",dict(data_freshness_ok=True,
             mtm_refreshed=True,executed_orders=[],buy_plan=[],sell_plan=[],no_trade_reasons=[],audit_id=11))
         service("strategy_lab.scheduled_comparison",dict(action="hold"))
+        service("adaptive_lab.run",dict(action="frozen"))
         service("autonomy.weekly",dict(action="weekly"))
         service("shadow_lab.run_shadow",dict(action="ok"))
         backup=service("system_ops.create_db_backup",dict(filename="test.db",size_kb=12))
         report=self.run_at()
-        self.assertEqual(report["ok_count"],18,report["steps"])
-        self.assertEqual(self.run_at(10)["reused_count"],18)
+        self.assertEqual(report["ok_count"],19,report["steps"])
+        self.assertEqual(self.run_at(10)["reused_count"],19)
         self.assertTrue(preview.call_args.kwargs["dry_run"])
         self.assertFalse(predict.call_args.kwargs["auto_prereq"])
         self.assertFalse(events.call_args.kwargs["use_ai"])

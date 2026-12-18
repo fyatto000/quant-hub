@@ -270,10 +270,28 @@ def _hypotheses(factors):
                                    hypothesis=f"检验{title}的{m}日{label}是否能区分后续持有期收益", code=code)
 
 
-async def _daily_proposal(factors, api_key, model, feedback):
+def research_focus(report):
+    """Select a hypothesis family, never adjust trading thresholds from the loss sample."""
+    if report.get("verified_exits_count", 0) >= 3 and (report.get("sold_early_rate_pct") or 0) >= 45:
+        return "body", "提前退出，检验趋势延续"
+    if len(report.get("stress_dates", [])) >= 2:
+        return "tail", "多次净值回撤，检验下行风险"
+    if report.get("worst_losses"):
+        return "pressure", "个股亏损，检验高位抛压"
+    return "", "常规探索"
+
+
+async def _daily_proposal(factors, api_key, model, feedback, family=""):
     from itertools import islice
     choices = list(islice(_hypotheses(factors), 12))
-    original = _local_proposal(factors)
+    if family:
+        focus = [p for p in islice((p for p in _hypotheses(factors)
+                                     if p["name"].startswith("local_"+family+"_")), 12)]
+        if focus:
+            choices = focus
+        else:
+            family = ""
+    original = None if family else _local_proposal(factors)
     if original:
         choices.insert(0, original)
     if not choices:
@@ -315,6 +333,7 @@ async def stream_rd_evolution(
     _loaded: tuple | None = None,
     _daily_key: str | None = None,
     _local: bool = False,
+    _family: str = "",
 ) -> AsyncIterator[str]:
     global _ACTIVE_EVOLVE_TASK
     rounds = max(1, min(rounds, 5))
@@ -431,7 +450,7 @@ async def stream_rd_evolution(
 
             try:
                 if _nested or _local:
-                    proposal = await _daily_proposal(all_factors_snapshot, api_key, llm_model, paper_feedback)
+                    proposal = await _daily_proposal(all_factors_snapshot, api_key, llm_model, paper_feedback, _family)
                 else:
                     proposal = await _call_deepseek(api_key, llm_model,
                                                     [system_msg, {"role":"user","content":user_prompt}])
@@ -666,6 +685,7 @@ async def stream_daily_evolve(
     rebalance_days: int = 5,
     use_ai: bool = False,
     _research_only: bool = False,
+    _family: str = "",
 ) -> AsyncIterator[str]:
     from .evolution_hub import audit_active_factors_rolling_ic, refresh_statistical_rules
     from .meta_alpha import evolve_meta_weights, run_meta_predict_watchlist
@@ -735,7 +755,7 @@ async def stream_daily_evolve(
             async for chunk in stream_rd_evolution(
                 pool_id=pool_id, rounds=1, llm_model=llm_model if use_ai else "local",
                 rebalance_days=rebalance_days, focus_note="针对近期错题检验新假设",
-                _nested=True, _loaded=loaded, _daily_key=key, _local=not use_ai,
+                _nested=True, _loaded=loaded, _daily_key=key, _local=not use_ai, _family=_family,
             ):
                 event = json.loads(chunk.removeprefix("data: "))
                 yield chunk
@@ -754,10 +774,10 @@ async def stream_daily_evolve(
         _EVOLVE_LOCK.release()
 
 
-async def run_daily_research(*, research_only=False, use_ai=False) -> dict:
+async def run_daily_research(*, research_only=False, use_ai=False, family="") -> dict:
     """Use the daily workflow with local proposals unless AI selection is explicitly enabled."""
     result = None
-    async for chunk in stream_daily_evolve(_research_only=research_only, use_ai=use_ai):
+    async for chunk in stream_daily_evolve(_research_only=research_only, use_ai=use_ai, _family=family):
         event = json.loads(chunk.removeprefix("data: "))
         if event["type"] == "rd_error":
             raise RuntimeError(event["message"])

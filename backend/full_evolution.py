@@ -29,6 +29,7 @@ DEPENDENCIES = {
     "strategy_comparison": ("daily_evolution",),
     "shadow_forward": ("daily_evolution",),
     "weekly_validation": ("daily_evolution", "market_quality"),
+    "adaptive_forward": ("market_quality", "daily_evolution"),
     "monitor_scan": (),
     "auto_backup": ("kronos", "meta_predict", "strategy_comparison", "shadow_forward", "screen"),
 }
@@ -118,7 +119,10 @@ def run(cfg, trigger):
     # Completion repairs must not enable new paid jobs or trades, even after settings change.
     repair = scheduled and (old.get("repair") or (old.get("finished_at") and not old.get("fail_count")))
     if repair:
-        selected = [k for k in selected if k in old["selected"] or k == "weekly_validation"]
+        selected = [k for k in selected if k in old["selected"] or k in ("weekly_validation", "adaptive_forward")]
+    if old and not old.get("p20"):
+        # Preserve the P19 weekly archive. Only the research report needs new diagnostics.
+        ledger.pop("weekly_validation", None)
     previous_picks = ledger.get("screen", {}).get("summary", {})
     if (watch != old.get("watch") or not old.get("p19") or
             (ledger.get("kronos", {}).get("ok") and ledger.get("meta_predict", {}).get("ok")
@@ -146,7 +150,7 @@ def run(cfg, trigger):
     started = perf_counter()
     start_iso = now.isoformat(timespec="seconds")
     cfg["last_run_date"] = None
-    info = dict(day=day, full=True, p19=True, repair=bool(repair), attempt=attempt, selected=selected, ledger=ledger,
+    info = dict(day=day, full=True, p19=True, p20=True, repair=bool(repair), attempt=attempt, selected=selected, ledger=ledger,
                 started_at=start_iso, trigger=trigger, resumed=resumed, watch=watch,
                 account_id=options["account_id"], running=True, steps=steps)
 
@@ -223,6 +227,6 @@ def run(cfg, trigger):
     cfg.update(last_run_at=summary["finished_at"], last_trigger=trigger, last_result=summary,
                run_history=(cfg["run_history"] + [audit.history_entry(day, summary)])[-90:])
     ops._write_documents({"p16:" + day: info, "scheduler_config": cfg})
-    if any(k in steps and not steps[k].get("reused") for k in ("weekly_validation", "kronos")):
+    if any(k in steps and not steps[k].get("reused") for k in ("weekly_validation", "adaptive_forward", "kronos")):
         research_session.release_after_research()
     return {"result": summary, "scheduler": cfg}
