@@ -1,5 +1,6 @@
 """Whole daily series for research. No quote splicing or fabricated OHLC values."""
 import json
+from datetime import datetime, time
 
 import httpx
 import numpy as np
@@ -70,6 +71,27 @@ def sina(parsed, count):
     if int(obj["total"]) != len(obj["data"]):
         raise ValueError("新浪复权因子不完整")
     return sina_series(bars.json(), obj["data"])
+
+
+def sina_close(parsed, day):
+    """An independent check against a non-Sina series, never a historical bar."""
+    code = ("sh" if parsed.venue == "XSHG" else "sz") + parsed.code
+    response = httpx.get("https://hq.sinajs.cn/list=" + code, timeout=4, trust_env=False,
+                         headers={**HEADERS, "Referer": "https://finance.sina.com.cn/"})
+    response.raise_for_status()
+    line = response.content.decode("gb18030").strip()
+    prefix = f'var hq_str_{code}="'
+    if not line.startswith(prefix) or not line.endswith('";') or len(line.splitlines()) != 1:
+        raise ValueError("新浪快照证券代码不匹配")
+    cols = line[len(prefix):-2].split(",")
+    if len(cols) < 32 or cols[30] != day.isoformat() or time.fromisoformat(cols[31]) < time(15):
+        raise ValueError("新浪快照尚未覆盖目标交易日收盘")
+    df = _daily(pd.DataFrame([dict(date=cols[30], open=cols[1], close=cols[3],
+                                   high=cols[4], low=cols[5], volume=cols[8])]))
+    if df.volume.iloc[0] <= 0:
+        raise ValueError("新浪收盘快照缺少成交量")
+    df.attrs["route"] = "新浪收盘快照"
+    return df
 
 
 def eastmoney(parsed, day, count):
@@ -159,10 +181,17 @@ def yahoo_series(node, symbol, count=800):
     return data
 
 
-def yahoo(parsed, count):
+def yahoo(parsed, count, *, closed_day=None):
     symbol = parsed.yahoo_symbol
     if not symbol:
         raise ValueError("Yahoo 无该证券代码")
     # Standard TLS avoids curl CA path failures with non-ASCII Windows venv paths.
     node = _chart(symbol, "1d", "5y" if count > 450 else "2y")
+    if closed_day is not None:
+        stamp = node["meta"].get("regularMarketTime")
+        if not isinstance(stamp, (int, float)):
+            raise ValueError("Yahoo 缺少最后交易时间")
+        as_of = datetime.fromtimestamp(stamp, CST)
+        if as_of.date() != closed_day or as_of.time() < time(15):
+            raise ValueError(f"Yahoo 仅更新至 {as_of:%Y-%m-%d %H:%M}，等待收盘")
     return yahoo_series(node, symbol, count)

@@ -401,13 +401,6 @@ def _batch_tradingview(symbols):
     if not tv_map:
         return {}
 
-    now_cst = datetime.now(CST)
-    sess = latest_session(now_cst).isoformat()
-    hhmm = now_cst.strftime("%H:%M")
-    clock = hhmm if (sess == now_cst.date().isoformat() and "09:15" <= hhmm <= "15:05") else "15:00"
-    stamp_str = f"{sess} {clock}"
-    quoted_iso = f"{sess}T{clock}:00+08:00"
-
     tickers = list(tv_map.keys())
     out = {}
     for i in range(0, len(tickers), 200):
@@ -415,7 +408,7 @@ def _batch_tradingview(symbols):
         payload = {
             "options": {"lang": "zh"},
             "symbols": {"tickers": chunk, "query": {"types": []}},
-            "columns": ["name", "description", "close", "change", "open", "volume", "Value.Traded"],
+            "columns": ["name", "description", "close", "change", "open", "volume", "Value.Traded", "time", "time|1"],
         }
         data = None
         for te in (True, False):
@@ -436,15 +429,26 @@ def _batch_tradingview(symbols):
             tv_sym = item.get("s")
             orig = tv_map.get(tv_sym)
             vals = item.get("d") or []
-            if not orig or len(vals) < 7:
+            if tv_sym not in chunk or not orig or len(vals) < 9 or str(vals[0]) != orig[2:]:
                 continue
             price = _number(vals[2])
             if not price or price <= 0:
                 continue
             chg = _number(vals[3])
-            pct = round(chg, 2) if chg is not None else 0.0
+            if chg is None or chg <= -100:
+                continue
+            try:
+                session = datetime.fromtimestamp(vals[7], CST).date()
+                minute = datetime.fromtimestamp(vals[8], CST)
+            except (ValueError, TypeError, OverflowError, OSError):
+                continue
+            if minute.date() != session or minute > datetime.now(CST):
+                continue
+            stamp_str = minute.strftime("%Y-%m-%d %H:%M")
+            quoted_iso = minute.isoformat(timespec="seconds")
+            pct = round(chg, 2)
             prev = round(price / (1.0 + pct / 100.0), 4) if abs(1.0 + pct / 100.0) > 1e-6 else price
-            opening = _number(vals[4]) or price
+            opening = _number(vals[4])
             vol = _number(vals[5])
             val_traded = _number(vals[6])
             amount_wan = round(val_traded / 10000.0, 2) if (val_traded is not None and val_traded >= 0) else None
@@ -477,18 +481,21 @@ def _snapshot(code, board):
             for batch in pool.map(lambda group: _batch(client, group), batches):
                 quotes.update(batch)
     tc_count = len(quotes)
-    missing = [s for s in symbols if s not in quotes]
+    session = latest_session(datetime.now(CST)).isoformat()
+    missing = [s for s in symbols if quotes.get(s, {}).get("stamp", "")[:10] != session]
     if missing:
         tv_quotes = _batch_tradingview(missing)
-        tv_count = len(tv_quotes)
-        quotes.update(tv_quotes)
+        for symbol, quote in tv_quotes.items():
+            if quote["stamp"] > quotes.get(symbol, {}).get("stamp", ""):
+                quotes[symbol] = quote
+                tv_count += 1
     if tc_count and tv_count:
         q_source = "腾讯 + TradingView备源"
     elif tv_count:
         q_source = "TradingView海外备源"
     else:
         q_source = "腾讯行情"
-    return dict(ts=time.time(), quotes=quotes, trend=line.result(), quote_source=q_source)
+    return dict(ts=time.time(), quotes=quotes, trend=line.result(), quote_source=q_source, verified_stamps=True)
 
 
 def detail(code, refresh=False):
@@ -514,6 +521,8 @@ def detail(code, refresh=False):
         note = "暂无可用的成分名单" + (" · " + note if note else "")
     path = ROOT / (code + ".json")
     snap = _read(path)
+    if "TradingView" in snap.get("quote_source", "") and not snap.get("verified_stamps"):
+        snap = {}
     cached = False
     stamp = snap.get("ts", 0)
     if refresh or stamp < data["ts"] or not 0 <= time.time() - stamp < 90:
@@ -566,7 +575,7 @@ def _resolve_em_bk_code(code: str, name: str) -> str | None:
                 rows = (r.json() or {}).get("QuotationCodeTable", {}).get("Data") or []
                 for x in rows:
                     if str(x.get("MktNum")) == "90" and re.fullmatch(r"BK\d+", str(x.get("Code") or "")):
-                        if x.get("Name") == name or name in str(x.get("Name") or ""):
+                        if _normalize(str(x.get("Name") or "")) == _normalize(name):
                             return str(x["Code"])
         except Exception:
             continue
@@ -590,15 +599,21 @@ def _fetch_em_board_kline(bk_code: str, days: int) -> list[dict] | None:
                         "end": "20500101",
                     },
                 )
-                klines = ((r.json() or {}).get("data") or {}).get("klines") or []
+                node = (r.json() or {}).get("data") or {}
+                if node.get("code") != bk_code:
+                    continue
+                klines = node.get("klines") or []
                 bars = []
                 for row in klines:
                     parts = str(row).split(",")
                     if len(parts) < 7:
                         continue
                     o, c, h, l, v, amt = map(_number, parts[1:7])
-                    if not (o and c and h and l and c > 0):
-                        continue
+                    stamp = datetime.strptime(parts[0], "%Y-%m-%d").date()
+                    if (None in (o, c, h, l, v, amt) or min(v, amt) < 0 or not 0 < l <= min(o, c)
+                            or h < max(o, c) or stamp > datetime.now(CST).date()
+                            or (bars and parts[0] <= bars[-1]["date"])):
+                        raise ValueError("板块日线日期或价格异常")
                     bars.append(
                         {
                             "date": parts[0],
@@ -630,7 +645,7 @@ def _synthesize_board_kline_yahoo(members: list[str], days: int) -> list[dict] |
             yf_tickers.append(f"{s[2:]}.SZ")
     if not yf_tickers:
         return None
-    period = "2y" if days > 220 else "1y"
+    period = "5y" if days >= 460 else ("2y" if days > 220 else "1y")
     try:
         raw = yf.download(
             tickers=yf_tickers,
@@ -651,7 +666,7 @@ def _synthesize_board_kline_yahoo(members: list[str], days: int) -> list[dict] |
     single = len(yf_tickers) == 1
     for tk in yf_tickers:
         try:
-            sub = raw if single else raw[tk]
+            sub = raw if single and not isinstance(raw.columns, pd.MultiIndex) else raw[tk]
             sub = sub.dropna(subset=["Close"])
             if len(sub) < 20:
                 continue
@@ -749,7 +764,7 @@ def board_daily_history(code: str, days: int = 180, force: bool = False) -> dict
             members.sort(key=lambda s: float((q_map.get(s) or {}).get("amount") or 0.0), reverse=True)
         bars = _synthesize_board_kline_yahoo(members, days)
         if bars:
-            data_source = f"成分等权指数(Yahoo海外备源 · Top{min(14, len(members))}龙头)"
+            data_source = f"成分等权估算（Yahoo海外备源 · 最多{min(14, len(members))}只样本）"
 
     if not bars:
         raise ValueError(f"暂无法获取板块 {board['name']}({clean_code}) 历史日K线")
@@ -770,6 +785,9 @@ def board_daily_history(code: str, days: int = 180, force: bool = False) -> dict
         "count": len(bars),
         "latest": latest,
         "today_change_pct": chg_pct,
+        "prev_close": prev_c,
+        "change_amt": round(latest["close"] - prev_c, 2),
+        "change_pct": chg_pct,
         "display_index": None,
         "bars": bars,
     }

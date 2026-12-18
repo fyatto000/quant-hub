@@ -308,6 +308,7 @@ def market_history(
         "change_pct": change_pct,
         "display_index": display_index,
         "data_source": get_last_data_source(parsed.canonical_key) or "国内/Yahoo",
+        "fallback_bar": bool(df.attrs.get("fallback_bar")),
         "bars": bars,
     }
 

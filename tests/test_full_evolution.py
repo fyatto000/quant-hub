@@ -96,7 +96,26 @@ class EvolutionTests(TestCase):
         self.assertEqual(self.effects.count("market_quality"), 1)
         self.assertEqual(result["fail_count"], 0)
 
+    def test_memory_recovery_measures_again_and_skips_busy_predictor(self):
+        from backend.kronos_service import KronosService
+        service = KronosService()
+        service._predictor = object()
+        with service._lock:
+            self.assertFalse(service.release_idle())
+            self.assertTrue(service.is_loaded)
+        self.assertTrue(service.release_idle())
+        self.assertFalse(service.is_loaded)
+        with patch.object(research_session, "_reclaim_idle_memory") as trim:
+            self.memory.side_effect = [300, 1200, 300, 500, 300]
+            research_session.check_memory("preview", after_close=True)
+            with self.assertRaises(RuntimeError):
+                research_session.check_memory("screen", after_close=True)
+            with self.assertRaises(RuntimeError):
+                research_session.check_memory("screen")
+            self.assertEqual(trim.call_count, 2)
+
     def test_trading_hours_memory_and_lock(self):
+        self.enterContext(patch.object(research_session, "_reclaim_idle_memory"))
         with self.assertRaises(ValueError):
             self.run_at(-7)
         self.presence.return_value = False

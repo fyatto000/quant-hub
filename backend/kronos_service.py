@@ -44,6 +44,16 @@ class KronosService:
     def device(self) -> str:
         return self._device
 
+    def release_idle(self) -> bool:
+        """Release cached weights only between predictions and never wait for inference."""
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            self._predictor = None
+            return True
+        finally:
+            self._lock.release()
+
     def _load_predictor(self) -> KronosPredictor:
         if self._predictor is not None:
             return self._predictor

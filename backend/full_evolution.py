@@ -168,7 +168,7 @@ def run(cfg, trigger):
         persist(key)
         tick = perf_counter()
         try:
-            research_session.check_memory(key)
+            research_session.check_memory(key, after_close=True)
             summaries = {k: v["summary"] for k, v in steps.items() if v["ok"]}
             result = evolution_steps.perform(key, day, options, summaries)
             problem = audit.incomplete(key, result)

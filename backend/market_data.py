@@ -1684,7 +1684,10 @@ def search_ashare_symbols(query: str, limit: int = 10, allow_ai: bool = False, *
                         if not (len(code_tv) == 6 and code_tv.isdigit() and name_tv):
                             continue
                         try:
-                            p_tv = parse_symbol(code_tv)
+                            venue, sep, returned = str(item.get("s") or "").partition(":")
+                            if not sep or returned != code_tv or venue not in ("SSE", "SZSE", "BSE"):
+                                continue
+                            p_tv = parse_symbol(f"{venue}:{code_tv}")
                         except Exception:
                             continue
                         _NAME_CACHE[p_tv.canonical_key] = name_tv

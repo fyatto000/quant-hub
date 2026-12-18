@@ -93,6 +93,16 @@ class PaperGateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "行情冲突"):
                 paper.place_paper_order(1, OTHER, "sell", 100, price=8., source="auto_quant")
 
+    def test_stale_mark_retries_once_and_only_uses_refreshed_price(self):
+        self.hold(10.)
+        old = pd.DataFrame([dict(date="2026-12-14", high=10., close=7.)])
+        fresh = pd.DataFrame([dict(date=DAY, high=10.5, close=10.2)])
+        with patch.object(paper, "fetch_daily_ohlcv", side_effect=[(None, None, old), (None, None, fresh)]) as get:
+            marked = paper.mark_to_market(1, expected_trade_date=DAY, force_refresh=False)
+            self.assertEqual([c.kwargs["force_refresh"] for c in get.call_args_list], [False, True])
+            self.assertAlmostEqual(marked["snapshot"]["positions"][0]["last_price"], 10.2)
+            self.assertFalse(marked["risk_alerts"])
+
     def test_peak_ignores_buy_day_high_and_stale_auto_stop(self):
         self.hold(10.2, locked=True)
         bars = pd.DataFrame([dict(date=DAY, high=15., close=10.2)])

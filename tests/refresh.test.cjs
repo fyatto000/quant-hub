@@ -616,3 +616,30 @@ test("renderWatchlist highlights loadingKey while switching symbols so chip neve
   assert.doesNotMatch(html, /class="chip-item active"[^>]*>[\s\S]*data-key="XSHE:300502"/);
 });
 
+
+test("preserve exchange when submitting an index or a stock with the same code", async () => {
+  const {run, context} = loadPage();
+  const symbols = [];
+  context.loadSymbol = key => symbols.push(key);
+  await run('resolveAndLoadSearchInput("XSHG:000001 上证指数")');
+  await run('resolveAndLoadSearchInput("XSHE:000001 平安银行")');
+  await run('resolveAndLoadSearchInput("000001.SH")');
+  assert.deepEqual(symbols, ["XSHG:000001", "XSHE:000001", "000001.SH"]);
+});
+
+test("late replies and fallback bars cannot overwrite the latest history or cross venues", () => {
+  const {run, context, state} = loadPage();
+  const save = (key, time, date, fallback=false) => {
+    context.data = {symbol:"000001", canonical_key:key, bars:[{date}], fallback_bar:fallback};
+    run("cacheSymbolBars(data.canonical_key, data, "+time+")");
+  };
+  save("XSHG:000001", 2, "2026-12-18");
+  const entry = state.historyCache.get("XSHG:000001");
+  save("XSHE:000001", 3, "2026-12-18");
+  save("XSHG:000001", 1, "2026-12-18");
+  save("XSHG:000001", 4, "2026-12-17");
+  save("XSHG:000001", 5, "2026-12-18", true);
+  assert.equal(state.historyCache.get("XSHG:000001"), entry);
+  assert.equal(state.historyCache.size, 2);
+  assert.equal(state.historyCache.has("000001"), false);
+});

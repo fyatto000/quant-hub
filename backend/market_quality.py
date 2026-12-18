@@ -44,7 +44,12 @@ def _digest(frame):
 def _peer_quote(name, source, day):
     stock = parse_symbol(name)
     if source == "sina":
-        frame = _fetch_sina_ohlcv(stock, 60)
+        try:
+            frame = _fetch_sina_ohlcv(stock, 60)
+        except RuntimeError:
+            frame = pd.DataFrame()
+        if frame.empty or pd.to_datetime(frame.date).max().date() < day:
+            frame = sources.sina_close(stock, day)
     elif source in ("yfinance", "tdx", "akshare_em"):
         frame = history._source(stock, day, source)
     else:
@@ -58,7 +63,9 @@ def _peer_quote(name, source, day):
         raise ValueError("缺少唯一的同日收盘报价")
     if dates.iloc[-1] > day and frame.attrs.get("price_basis") in ("qfq","auto_adjust"):
         raise ValueError("对照源已按后续交易日复权")
-    return same_day.iloc[0]
+    result = same_day.iloc[0]
+    result.attrs["peer_route"] = frame.attrs.get("route", sources.LABELS[source])
+    return result
 
 
 def _compare(frame, peer, source, now):
@@ -72,9 +79,13 @@ def _compare(frame, peer, source, now):
     units_conflict = min(peer.volume, last.volume) > 0 and max(peer.volume, last.volume) >= 50*min(peer.volume, last.volume)
     if units_conflict:
         fields.append("volume")
+    if conflict:
+        fields.insert(0, "close")
     return {"digest": _digest(frame), "checked_at": now.isoformat(timespec="seconds"),
+            "peer_route": peer.attrs.get("peer_route", sources.LABELS[source]),
+            "differences": {key: [float(last[key]), float(peer[key])] for key in fields},
             "secondary": source, "peer_close": float(peer.close), "gap_pct": round(gap*100, 4),
-            "conflict": bool(conflict or fields), "fields": (["close"] if conflict else []) + fields,
+            "conflict": bool(fields), "fields": fields,
             "volume_warning": volume_gap is not None and volume_gap > .1}
 
 
@@ -108,13 +119,39 @@ def scheduled():
     summary["issues"] = [{k:r.get(k) for k in ("symbol","name","source","errors","attempts","enabled")}
                          for r in result["rows"] if r["errors"]]
     summary["recovered"] = [dict(symbol=r["symbol"], name=r["name"], via=r["route"])
-                            for r in result["rows"] if r.get("route") and r.get("attempts") and not r["errors"]]
+                            for r in result["rows"] if r.get("route") and set(r["attempts"]) - {"缓存"} and not r["errors"]]
     return summary
 
 
 def _matching(checks, name, frame):
     check = checks.get(name)
     return check if check and check.get("digest") == _digest(frame) else None
+
+
+def verified_screen_frame(name, count):
+    """Reuse an exact, confirmed research series only for today's closed screening."""
+    now = datetime.now(CST)
+    day = now.date()
+    if now.strftime("%H:%M") < "15:10" or not is_session(day):
+        return None
+    try:
+        saved = _read()
+        if saved.get("day") != day.isoformat():
+            return None
+        frame = history.cached_frame(name, day)
+        check = _matching(saved["checks"], name, frame)
+        if not check or check["conflict"] or len(frame) < count or _issues(frame)[0]:
+            return None
+        enabled = history.enabled_sources()
+        primary, peer = frame.attrs["provider"], check["secondary"]
+        if (primary == peer or primary not in enabled or peer not in enabled
+                or (peer == "yfinance" and "peer_route" not in check)
+                or (primary == "yfinance" and "verified_close_day" not in frame)):
+            return None
+        cols = ["date", "open", "high", "low", "close", "volume", "amount"]
+        return frame[cols].tail(count).reset_index(drop=True)
+    except (ValueError, KeyError, OSError, TypeError):
+        return None
 
 
 def require_clean(frames, day):
@@ -171,6 +208,8 @@ def _inspect(name, day, now, online, network, checks, enabled=(), reuse=False):
     # A source switch or a failed peer request cannot erase an unresolved conflict.
     if check and enabled and check["secondary"] not in enabled and not check["conflict"]:
         check = None
+    if online and check and check["secondary"] == "yfinance" and "peer_route" not in check and not check["conflict"]:
+        check = None  # Pre-upgrade Yahoo checks did not verify the exchange timestamp.
     if online and not (reuse and check and not check["conflict"] and not issues):
         peers = [p for p in ("sina", "tencent", "akshare_em", "tdx", "yfinance")
                  if p != source and p in network]
@@ -184,9 +223,20 @@ def _inspect(name, day, now, online, network, checks, enabled=(), reuse=False):
             if len(enabled) != 1:
                 notes.append("未取得新的同日对照")
     if check and check["conflict"]:
-        row["attempts"]["对照"] = (f"{sources.LABELS.get(check['secondary'], check['secondary'])} "
-                                 f"收盘 {check['peer_close']}，主源 {sources.LABELS.get(source, source)} "
-                                 f"收盘 {row['close']}")
+        labels = {"open":"开盘", "high":"最高", "low":"最低", "close":"收盘", "volume":"成交量"}
+        peer = check.get("peer_route", sources.LABELS.get(check["secondary"], check["secondary"]))
+        details = []
+        for field in check["fields"]:
+            values = check.get("differences", {}).get(field)
+            if not values and field == "close":
+                values = [row["close"], check["peer_close"]]
+            label = labels.get(field, field)
+            details.append(f"{label} {values[0]:.8g} / {values[1]:.8g}" if values else f"{label}待复核")
+        row["attempts"]["对照"] = f"{sources.LABELS.get(source, source)} / {peer} · " + "，".join(details)
+    elif check and check.get("peer_route") == "新浪收盘快照":
+        if saved and saved.get("conflict"):
+            row["route"] = "新浪收盘快照"
+            row["attempts"]["复核"] = "原冲突已通过独立收盘快照核对"
     if not check and saved and saved.get("conflict"):
         issues.append("此前多源冲突未复核，不能按单源放行")
     row["check"] = check

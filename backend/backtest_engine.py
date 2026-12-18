@@ -1155,6 +1155,32 @@ def _build_lgbm_walk_forward_scores(
     return pred_scores, weights
 
 
+def _restore_screen_history(frames, meta, sync_errors):
+    # Never change quote, stop, execution or shared pool caches. Rebuild only
+    # failed screening inputs from separately verified whole adjusted histories.
+    from datetime import datetime
+    from .market_quality import verified_screen_frame
+    from .quant_universe import KNOWN_NAMES, get_pool_symbols, parse_symbol
+    from .trading_calendar import CST
+    today = datetime.now(CST).date()
+    restored = []
+    for symbol in get_pool_symbols("ashare_core"):
+        key = parse_symbol(symbol).canonical_key
+        current = frames.get(key)
+        if (current is not None and not current.empty and meta.get(key, {}).get("source") != "cached_stale"
+                and pd.Timestamp(current.date.iloc[-1]).date() >= today):
+            continue
+        verified = verified_screen_frame(key, 480)
+        if verified is None:
+            continue
+        frames[key] = verified
+        meta[key] = dict(canonical_key=key, name=meta.get(key, {}).get("name") or KNOWN_NAMES.get(key[-6:], key),
+                         source="verified_close", bars=len(verified), last_date=str(today), is_etf=False)
+        restored.append(key)
+        sync_errors[:] = [e for e in sync_errors if e.get("symbol") not in (symbol, key)]
+    return restored
+
+
 def run_multi_factor_screener(
     pool_id: str = "ashare_core",
     model_type: str = "icir",
@@ -1174,6 +1200,7 @@ def run_multi_factor_screener(
         lookback_days=480,
         force_refresh=force_refresh,
     )
+    restored = _restore_screen_history(frames, meta, sync_errors) if force_refresh and pool_id == "ashare_core" else []
     if len(frames) < 6:
         raise RuntimeError(f"有效标的数不足 ({len(frames)})，请检查网络后先同步行情池")
 
@@ -1366,6 +1393,8 @@ def run_multi_factor_screener(
             "pool_label": POOLS[pool_id]["label"],
             "pool_size": len(panel["symbols"]),
             "sync_errors_count": len(sync_errors),
+            "sync_failed_symbols": [e.get("symbol") for e in sync_errors],
+            "verified_close_symbols": restored,
             "stale_symbols": [
                 key for key, frame in panel["frames"].items()
                 if frame["date"].iloc[-1] != latest_dt or meta.get(key, {}).get("source") == "cached_stale"

@@ -36,8 +36,35 @@ def available_mb():
     return None
 
 
-def check_memory(step):
+def _reclaim_idle_memory():
+    """Once between heavy after-close jobs, trim only this process under pressure."""
+    import gc
+    import sys
+    service = getattr(sys.modules.get("backend.kronos_service"), "kronos_service", None)
+    if service is not None and not service.release_idle():
+        return
+    gc.collect()
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        try:
+            handle = ctypes.windll.kernel32.GetCurrentProcess
+            handle.restype = wintypes.HANDLE
+            trim = ctypes.windll.psapi.EmptyWorkingSet
+            trim.argtypes = [wintypes.HANDLE]
+            if trim(handle()):
+                time.sleep(0.5)
+        except (AttributeError, OSError):
+            pass  # Recheck actual free memory, regardless of OS support.
+
+
+def check_memory(step, *, after_close=False):
     if step in ("daily_evolution", "strategy_comparison", "shadow_forward", "screen", "kronos", "meta_predict", "preview"):
         free = available_mb()
+        if after_close and free is not None and free < 1024:
+            _reclaim_idle_memory()
+            measured = available_mb()
+            if measured is not None:
+                free = measured
         if free is not None and free < 1024:
             raise RuntimeError(f"可用物理内存仅 {free} MB，低于 1 GiB，推迟研究")

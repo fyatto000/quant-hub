@@ -44,13 +44,19 @@ def _screen(day):
     from .backtest_engine import run_multi_factor_screener
     r = run_multi_factor_screener(pool_id="ashare_core", model_type="prism_moe", top_k=4,
                                   rebalance_days=5, force_refresh=True)
-    if r["as_of_date"] != day or r["sync_errors_count"] or r["stale_symbols"] or not r["top_picks"]:
-        raise ValueError("选股行情未对齐当日收盘或没有有效排名")
+    if r["as_of_date"] != day:
+        raise ValueError(f"选股行情仅更新至 {r['as_of_date']}，需要 {day}")
+    if r["sync_errors_count"] or r["stale_symbols"]:
+        missing = [*r["stale_symbols"], *r.get("sync_failed_symbols", [])]
+        raise ValueError("选股行情未对齐或回退，请复核 " + "、".join(map(str, missing[:8])))
+    if not r["top_picks"]:
+        raise ValueError("当日选股模型没有有效排名")
     picks = [{k: x[k] for k in ("canonical_key", "name", "score", "last_close", "top_drivers")}
              for x in r["top_picks"]]
     stats = {k: r["backtest"].get(k) for k in ("oos_rank_ic", "holdout_rank_ic", "holdout_max_dd_pct")}
     return dict(action=f"核心池 {r['pool_size']} 只 · 留出集 RankIC {stats['holdout_rank_ic']} · "
-                + "、".join(x["name"] for x in picks), picks=picks, metrics=stats)
+                + "、".join(x["name"] for x in picks), picks=picks, metrics=stats,
+                verified_close_symbols=r.get("verified_close_symbols", []))
 
 
 def _conditions(day):

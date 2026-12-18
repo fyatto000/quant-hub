@@ -83,7 +83,7 @@ def _source(parsed, day, source):
     if source == "akshare_em":
         return sources.eastmoney(parsed, day, BARS)
     if source == "yfinance":
-        return sources.yahoo(parsed, BARS)
+        return sources.yahoo(parsed, BARS, closed_day=day)
     if source == "sina_factors":
         return sources.sina(parsed, BARS)
     if source != "sina":
@@ -128,6 +128,8 @@ def _load(symbol, day, network, *, enabled=None):
     if path.exists():
         try:
             saved = cached_frame(symbol, day)
+            if saved.attrs["provider"] == "yfinance" and "verified_close_day" not in saved:
+                raise ValueError("海外旧缓存需要重新确认收盘时间")
             if not enabled or saved.attrs["provider"] in enabled:
                 return saved
             errors["缓存"] = "上次使用的来源已停用"
@@ -157,6 +159,7 @@ def _load(symbol, day, network, *, enabled=None):
             data.attrs["route"] = label
             if source == "yfinance":
                 data.attrs["price_basis"] = "auto_adjust"
+                data["verified_close_day"] = day.isoformat()
                 if data.attrs.get("yahoo_note"):
                     data["source_note"] = data.attrs["yahoo_note"]
             break

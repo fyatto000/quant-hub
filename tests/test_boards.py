@@ -129,6 +129,63 @@ class BoardTests(unittest.TestCase):
             self.assertEqual(names["000001"], "平安银行")
             self.assertTrue(all(r["current"] for r in info["rows"]))
 
+    def test_windows_curl_keeps_original_certificate_bundle(self):
+        import os
+        import backend
+        if os.name != "nt":
+            self.skipTest("Windows-specific CA paths")
+        from curl_cffi import curl
+        import certifi
+        if not any(os.environ.get(key) for key in ("SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE")):
+            bundle = Path(certifi.where()).resolve()
+            if bundle.is_relative_to(Path.cwd().resolve()) and not str(Path.cwd()).isascii():
+                with patch.object(curl, "DEFAULT_CACERT", str(bundle)):
+                    backend._configure_windows_curl()
+                    self.assertTrue(Path(curl.DEFAULT_CACERT).samefile(bundle))
+                    self.assertTrue(str(curl.DEFAULT_CACERT).isascii())
+        with patch.dict(os.environ, {"CURL_CA_BUNDLE": "custom.pem"}), patch.object(
+                curl, "DEFAULT_CACERT", "custom.pem"):
+            backend._configure_windows_curl()
+            self.assertEqual(curl.DEFAULT_CACERT, "custom.pem")
+
+    def test_real_market_history_route_dispatches_board_and_equity(self):
+        from backend import app as server
+        from fastapi.testclient import TestClient
+        client = TestClient(server.app)
+        with patch.object(b, "board_daily_history", return_value={"is_board":True}) as board, patch.object(
+                server, "fetch_daily_ohlcv", side_effect=ValueError("equity lookup")) as equity:
+            for key in ("880904", "TDX:880904"):
+                result = client.get("/api/market/history", params={"symbol":key, "force":"true"})
+                self.assertEqual(result.status_code, 200)
+                board.assert_called_with(key, days=180, force=True)
+            result = client.get("/api/market/history", params={"symbol":"XSHE:000001"})
+            self.assertEqual(result.status_code, 400)
+            equity.assert_called_once()
+            self.assertEqual(board.call_count, 2)
+
+    def test_overseas_quote_never_gets_the_computer_clock_as_quote_time(self):
+        import datetime as dt
+        stamp = int(dt.datetime(2025, 8, 20, 14, 59, tzinfo=b.CST).timestamp())
+        values = ["600000", "浦发银行", 10.2, 2, 10, 500, 5100, stamp - 3600, stamp]
+        with patch.object(b.httpx, "Client") as client:
+            result = client.return_value.__enter__.return_value.post.return_value
+            result.status_code = 200
+            result.json.return_value = {"data":[dict(s="SSE:600000", d=values)]}
+            quotes = b._batch_tradingview(["sh600000"])
+            self.assertEqual(quotes["sh600000"]["stamp"], "2025-08-20 14:59")
+            values[-1] = None
+            self.assertEqual(b._batch_tradingview(["sh600000"]), {})
+
+    def test_board_with_one_yahoo_ticker_multi_index(self):
+        import pandas as pd
+        raw = pd.DataFrame({key:[val]*22 for key,val in
+                           zip(["Open","High","Low","Close","Volume"],[10,11,9,10,100])},
+                           index=pd.bdate_range("2025-01-01", periods=22))
+        with patch("yfinance.download", return_value=pd.concat({"600000.SS":raw}, axis=1)):
+            bars = b._synthesize_board_kline_yahoo(["sh600000"], 10)
+            self.assertEqual(len(bars), 10)
+            self.assertEqual(bars[-1]["close"], 1000)
+
     def test_board_daily_history_and_validation(self):
         fake_bars = [
             dict(date="2026-12-16", open=1000.0, high=1015.0, low=995.0, close=1010.0, volume=100000, amount=1e9),

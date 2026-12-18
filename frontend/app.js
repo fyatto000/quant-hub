@@ -1019,7 +1019,7 @@ function revealCurrentChip() {
 }
 
 function syncLinkedSymbolInputs() {
-  if (!state.canonicalKey) return;
+  if (!state.canonicalKey || state.canonicalKey.startsWith("TDX:")) return;
   if ($("meta-symbol")) $("meta-symbol").value = state.canonicalKey;
   if ($("p-ord-symbol")) $("p-ord-symbol").value = state.canonicalKey;
   if ($("m-symbol")) $("m-symbol").value = state.canonicalKey;
@@ -1031,6 +1031,11 @@ function syncLinkedSymbolInputs() {
 
 function updateWatchButton() {
   const btn = $("btn-toggle-watch");
+  const board = Boolean(state.canonicalKey?.startsWith("TDX:"));
+  for (const id of ["btn-toggle-watch", "btn-quick-paper-buy", "btn-kronos", "btn-run-agent"]) {
+    const control = $(id);
+    if (control) control.hidden = board;
+  }
   if (btn) {
     const active = isInWatchlist(state.canonicalKey);
     btn.textContent = active ? "★ 已在自选" : "☆ 加入自选";
@@ -1041,6 +1046,22 @@ function updateWatchButton() {
     b.textContent = active ? "★ 已自选" : "☆ 自选";
     b.classList.toggle("btn-watch-active", active);
   });
+}
+
+function cacheSymbolBars(key, data, requestedAt) {
+  if (!data?.bars?.length || data.fallback_bar) return;
+  const canonical = (data.canonical_key || "").toUpperCase();
+  const code = (data.symbol || "").toUpperCase();
+  const keys = new Set([key.toUpperCase(), canonical]);
+  if (code && !code.startsWith("000") && !canonical.startsWith("TDX:")) keys.add(code);
+  const entry = { ts: Date.now(), requestedAt, data };
+  for (const alias of keys) {
+    if (!alias) continue;
+    const previous = state.historyCache.get(alias);
+    if (previous && ((previous.requestedAt ?? previous.ts) > requestedAt ||
+        previous.data?.bars?.at(-1)?.date > data.bars.at(-1)?.date)) continue;
+    state.historyCache.set(alias, entry);
+  }
 }
 
 function historyCacheTtlMs() {
@@ -1093,16 +1114,12 @@ async function preloadWatchlistHistory() {
       for (let attempt = 0; attempt < 2 && !loaded; attempt++) {
         try {
           if (attempt > 0) await new Promise((r) => setTimeout(r, 350));
+          const requestedAt = Date.now();
           const res = await fetch(`/api/market/history?symbol=${encodeURIComponent(sym)}&days=180`);
           if (res.ok) {
             const data = await res.json();
-            if (Array.isArray(data.bars) && data.bars.length) {
-              const entry = { ts: Date.now(), data };
-              state.historyCache.set(sym.toUpperCase(), entry);
-              if (w.canonical_key) state.historyCache.set(w.canonical_key.toUpperCase(), entry);
-              if (data.canonical_key) state.historyCache.set(data.canonical_key.toUpperCase(), entry);
-              if (data.symbol && data.symbol !== "000001") state.historyCache.set(data.symbol.toUpperCase(), entry);
-              if (w.code && w.code !== "000001") state.historyCache.set(w.code.toUpperCase(), entry);
+            if (Array.isArray(data.bars) && data.bars.length && !data.fallback_bar) {
+              cacheSymbolBars(sym, data, requestedAt);
               window.nebulaUI?.updateQuote(w.canonical_key);
               loaded = true;
             }
@@ -1248,7 +1265,8 @@ function applyLoadedSymbolData(data, { fromCache = false, silentLive = false } =
   const cacheHint = fromCache ? " · 缓存" : "";
   const nowStr = new Date().toTimeString().slice(0, 8);
   const liveHint = silentLive ? ` · ${nowStr} 实时更新` : "";
-  $("active-meta").textContent = `前复权日线 · ${state.histBars.length} 个交易日 (截至 ${last?.date || "--"})${srcLabel}${cacheHint}${liveHint}`;
+  const basis = data.is_board ? "板块日线" : "前复权日线";
+  $("active-meta").textContent = `${basis} · ${state.histBars.length} 个交易日 (截至 ${last?.date || "--"})${srcLabel}${cacheHint}${liveHint}`;
   if (!sameChart) renderChart({ preserveZoom: silentLive });
   if (!state.dashFocusSymbol || state.dashFocusSymbol === data.canonical_key) {
     state.dashFocusSymbol = data.canonical_key;
@@ -1276,6 +1294,7 @@ async function refreshActiveSymbolLive({ manual = false } = {}) {
   }
 
   const activeKey = state.canonicalKey;
+  const requestedAt = Date.now();
   const seq = state.loadSeq;
   const btn = $("btn-live-refresh");
   state.liveRefreshInFlight = true;
@@ -1292,10 +1311,8 @@ async function refreshActiveSymbolLive({ manual = false } = {}) {
     if (curLast && newLast && newLast < curLast) {
       return;
     }
-    const entry = { ts: Date.now(), data };
-    state.historyCache.set(activeKey.toUpperCase(), entry);
-    if (data.canonical_key) state.historyCache.set(data.canonical_key.toUpperCase(), entry);
-    if (data.symbol) state.historyCache.set(data.symbol.toUpperCase(), entry);
+    if (data.fallback_bar || seq !== state.loadSeq) return;
+    cacheSymbolBars(activeKey, data, requestedAt);
     if (seq === state.loadSeq && state.canonicalKey === activeKey && !state.symbolLoading
         && (manual || (!document.hidden && state.liveRefreshEnabled && $("tab-workbench")?.classList.contains("active")))) {
       applyLoadedSymbolData(data, { fromCache: false, silentLive: true });
@@ -1319,6 +1336,7 @@ async function loadSymbol(symbol, opts = {}) {
   if (!sym) return;
   const force = Boolean(opts && opts.force);
   const seq = ++state.loadSeq;
+  const requestedAt = Date.now();
   state.forecast = null;
   state.chatHistory = [];
   $("pred-table-wrap").classList.add("hidden");
@@ -1357,15 +1375,9 @@ async function loadSymbol(symbol, opts = {}) {
     const res = await fetch(`/api/market/history?symbol=${encodeURIComponent(sym)}&days=180${qs}`);
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "加载失败");
-    const entry = { ts: Date.now(), data };
-    state.historyCache.set(cacheKey, entry);
-    if (data.canonical_key) {
-      state.historyCache.set(data.canonical_key.toUpperCase(), entry);
-    }
-    if (data.symbol && data.symbol !== "000001" && !String(data.canonical_key || "").startsWith("TDX:")) {
-      state.historyCache.set(data.symbol.toUpperCase(), entry);
-    }
     if (seq !== state.loadSeq) return;
+    if (usedCache && (data.fallback_bar || data.bars?.at(-1)?.date < cached.data.bars?.at(-1)?.date)) return;
+    cacheSymbolBars(cacheKey, data, requestedAt);
     state.loadingKey = "";
     applyLoadedSymbolData(data, { fromCache: false, silentLive: usedCache });
   } catch (err) {
@@ -2020,7 +2032,9 @@ let searchAbort = null;
 
 function extractCodeFromInput(text) {
   const m = (text || "").trim().match(/^(?:[a-z]{2,6}:)?(\d{6})(?:\.(?:sh|ss|sz|bj))?(?:\s+.*)?$/i);
-  return m ? m[1] : null;
+  if (!m) return null;
+  if (/^88[01]/.test(m[1])) return m[1];
+  return text.trim().split(/\s+/)[0].toUpperCase();
 }
 
 function isSymbolCodeLike(text) {
@@ -2202,7 +2216,7 @@ function initSearch() {
     dropdown.classList.add("hidden");
     const raw = input.value.trim();
     const direct = extractCodeFromInput(raw);
-    if (direct && !/^88[01]/.test(direct)) loadSymbol(raw, { force: true });
+    if (direct && !/^88[01]/.test(direct)) loadSymbol(direct, { force: true });
     else resolveAndLoadSearchInput(raw);
   });
 
@@ -3422,7 +3436,7 @@ function marketQualityHtml(data) {
     if (row.corrected_volume) notes.push("已换算为股");
     return `<tr><td>${escapeHtml(row.symbol)}</td><td>${source(row.source)}</td>
       <td>${row.close == null ? "—" : Number(row.close).toFixed(2)}</td>
-      <td>${c ? source(c.secondary)+" · "+Number(c.peer_close).toFixed(2) : "—"}</td>
+      <td>${c ? escapeHtml(c.peer_route || source(c.secondary))+" · "+Number(c.peer_close).toFixed(2) : "—"}</td>
       <td>${c ? Number(c.gap_pct).toFixed(3)+"%" : "—"}</td>
       <td>${c ? escapeHtml(c.checked_at.slice(11,19)) : "—"}</td>
       <td class="${row.errors.length ? "lab-gain" : ""}">${result}</td>
@@ -6336,7 +6350,7 @@ function initEvents() {
     }
     const mainBtn = e.target.closest(".chip-main");
     if (!mainBtn) return;
-    $("symbol-search").value = mainBtn.dataset.code || mainBtn.dataset.key;
+    $("symbol-search").value = mainBtn.dataset.key || mainBtn.dataset.code;
     loadSymbol(mainBtn.dataset.key);
   });
   $("btn-toggle-watch").addEventListener("click", toggleCurrentWatchlist);

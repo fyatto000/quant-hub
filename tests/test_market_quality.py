@@ -37,6 +37,79 @@ class MarketQualityTests(unittest.TestCase):
         providers = [dict(id=name, enabled=True, in_cooldown=False) for name in ("tencent", "sina")]
         self.enterContext(patch.object(md.provider_registry, "list_providers", return_value={"ohlcv": providers}))
 
+    def test_delayed_sina_daily_uses_only_a_valid_same_session_snapshot(self):
+        from backend import adjusted_sources as src
+        stale = self.frame.iloc[:-1]
+        def response(code="sh688041", stamp="2026-12-15,15:01:04", close="10"):
+            cols = ["样本", "10", "9.7", close, "11", "9", "0", "0", "1000"] + ["0"]*21 + [stamp, "00"]
+            return ('var hq_str_' + code + '="' + ','.join(cols) + '";').encode("gb18030")
+        with patch.object(mq, "_fetch_sina_ohlcv", return_value=stale), patch.object(src.httpx, "get") as get:
+            get.return_value.content = response()
+            row = mq.inspect(True)["rows"][0]
+            self.assertEqual(row["check"]["peer_route"], "新浪收盘快照")
+            self.assertFalse(row["errors"])
+            for bad in (response("sh600000"), response(stamp="2026-12-14,15:30:00"),
+                        response(stamp="2026-12-15,14:59:59"), response(close="12")):
+                get.return_value.content = bad
+                with self.assertRaises(ValueError):
+                    mq._peer_quote(NAME, "sina", DAY)
+
+    def test_open_conflict_describes_open_even_if_closes_match(self):
+        with patch.object(mq, "_peer_quote", return_value=self.frame.assign(open=10.5).iloc[-1]):
+            report = mq.scheduled()
+            self.assertEqual(report["blocked"], 1)
+            self.assertIn("开盘 10 / 10.5", report["issues"][0]["attempts"]["对照"])
+            self.assertEqual(mq.inspect()["rows"][0]["check"]["fields"], ["open"])
+
+    def test_yahoo_date_alone_does_not_prove_a_closed_bar(self):
+        from backend import adjusted_sources as src
+        with patch.object(src, "_chart") as fetch, patch.object(src, "yahoo_series") as build:
+            for minute in (None, Clock.now().replace(hour=14, minute=59), Clock.now().replace(day=14)):
+                fetch.return_value = {"meta": {"regularMarketTime": minute and minute.timestamp()}}
+                with self.assertRaises(ValueError):
+                    rh._source(md.parse_symbol(NAME), DAY, "yfinance")
+            build.assert_not_called()
+            fetch.return_value = {"meta": {"regularMarketTime": Clock.now().timestamp()}}
+            rh._source(md.parse_symbol(NAME), DAY, "yfinance")
+            build.assert_called_once()
+
+    def test_fallback_is_not_cached_and_next_fetch_retries_provider(self):
+        local = mq.REPORT.parent
+        with patch.object(md, "OHLCV_CACHE_DIR", local), patch.object(md, "_OHLCV_CACHE", {}), \
+                patch.object(md, "_LAST_DATA_SOURCE", {}), patch.object(md, "resolve_chinese_name", return_value="样本"), \
+                patch.object(md, "_patch_intraday_bar_if_needed", side_effect=lambda parsed, frame, label: (frame, label)), \
+                patch.object(md.provider_registry, "fetch_ohlcv_candidates",
+                             side_effect=[([], None), ([("腾讯", 10, self.frame)], None)]) as fetch:
+            self.assertTrue(md.fetch_daily_ohlcv(NAME, 40)[2].attrs["fallback_bar"])
+            self.assertEqual(md._OHLCV_CACHE, {})
+            self.assertFalse(md.fetch_daily_ohlcv(NAME, 40)[2].attrs["fallback_bar"])
+            self.assertEqual(fetch.call_count, 2)
+
+    def test_screen_restores_only_matching_double_checked_history(self):
+        from backend import backtest_engine as engine
+        with patch.object(mq, "_peer_quote", return_value=self.frame.iloc[-1]):
+            mq.inspect(True)
+        prior = self.frame.tail(480).assign(close=9.)
+        frames = {NAME: prior}
+        meta = {NAME: {"source":"cached_stale"}}
+        errors = [{"symbol":"688041"}, {"symbol":"000001"}]
+        with patch("backend.quant_universe.get_pool_symbols", return_value=["688041"]):
+            self.assertEqual(engine._restore_screen_history(frames, meta, errors), [NAME])
+        self.assertEqual(errors, [{"symbol":"000001"}])
+        self.assertEqual(meta[NAME]["source"], "verified_close")
+        self.assertEqual(len(frames[NAME]), 480)
+        self.assertTrue(frames[NAME].close.eq(10.).all())
+        self.assertTrue(prior.close.eq(9.).all())
+        with patch.object(rh, "enabled_sources", return_value=("tencent",)):
+            self.assertIsNone(mq.verified_screen_frame(NAME, 480))
+        with patch.object(mq, "_peer_quote", return_value=self.frame.assign(open=10.7).iloc[-1]):
+            mq.inspect(True)
+        self.assertIsNone(mq.verified_screen_frame(NAME, 480))
+        with patch.object(mq, "_peer_quote", return_value=self.frame.iloc[-1]):
+            mq.inspect(True)
+        self.frame.assign(close=10.1).to_csv(self.path, index=False)
+        self.assertIsNone(mq.verified_screen_frame(NAME, 480))
+
     def test_raw_and_legacy_volume_units(self):
         raw = [["2026-12-15", "10", "10", "10", "10", "12345"]]
         with patch.object(md.httpx, "get") as get:
