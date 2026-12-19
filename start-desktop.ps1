@@ -2,32 +2,7 @@
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
-# Reuse the orbital mark from frontend/mark.svg for the taskbar and shortcut.
-function New-QuantIcon($Destination) {
-    Add-Type -AssemblyName System.Drawing
-    $bitmap = [Drawing.Bitmap]::new(128,128)
-    $g = [Drawing.Graphics]::FromImage($bitmap)
-    $pen = [Drawing.Pen]::new([Drawing.Color]::FromArgb(250,211,136),9)
-    $png = [IO.MemoryStream]::new()
-    try {
-        $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
-        $g.FillEllipse([Drawing.Brushes]::Black,1,1,126,126)
-        $g.TranslateTransform(60,60)
-        $g.DrawEllipse($pen,-38,-38,76,76)
-        $g.DrawLine($pen,11,13,44,46)
-        $g.RotateTransform(-36)
-        $pen.Width = 4
-        $g.DrawEllipse($pen,-55,-15,110,30)
-        $bitmap.Save($png,[Drawing.Imaging.ImageFormat]::Png)
-        $writer = [IO.BinaryWriter]::new([IO.File]::Create($Destination))
-        try {
-            $writer.Write([byte[]](0,0,1,0,1,0,128,128,0,0,1,0,32,0))
-            $writer.Write([int]$png.Length)
-            $writer.Write([int]22)
-            $writer.Write($png.ToArray())
-        } finally { $writer.Dispose() }
-    } finally { $g.Dispose(); $pen.Dispose(); $png.Dispose(); $bitmap.Dispose() }
-}
+$icon = Join-Path $PSScriptRoot 'desktop\QuantHub.ico'
 
 # Explorer and PowerShell 7 can pass different module paths to Windows
 # PowerShell. Keep the checksum independent of Get-FileHash auto-loading.
@@ -48,12 +23,14 @@ function Build-QuantDesktop {
     $stamp = Join-Path $bin 'verified.txt'
     $sdk = '1.0.3405.78'
     $expected = 'D035807B2AABA871E8C014759626F566E96934E6CE6F0587056EE81D5228C373'
-    $version = (Get-QuantSha256 $src) + '-' + $sdk + '-icon1'
+    $iconHash = Get-QuantSha256 $icon
+    $version = (Get-QuantSha256 $src) + '-' + $sdk + '-' + $iconHash
     $core = 'Microsoft.Web.WebView2.Core.dll'
     $forms = 'Microsoft.Web.WebView2.WinForms.dll'
     if ((Test-Path $stamp) -and (Get-Content -LiteralPath $stamp -Raw).Trim() -eq $version -and
         (Test-Path $exe) -and (Test-Path "$bin\$core") -and (Test-Path "$bin\$forms") -and
-        (Test-Path "$bin\WebView2Loader.dll")) { return $exe }
+        (Test-Path "$bin\WebView2Loader.dll") -and (Test-Path "$bin\QuantHub.ico") -and
+        (Get-QuantSha256 "$bin\QuantHub.ico") -eq $iconHash) { return $exe }
 
     New-Item -ItemType Directory -Path $bin -Force | Out-Null
     $file = Join-Path $cache 'sdk.zip'
@@ -71,7 +48,7 @@ function Build-QuantDesktop {
         }
     } finally { $zip.Dispose() }
     $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-    New-QuantIcon "$bin\QuantHub.ico"
+    Copy-Item -LiteralPath $icon -Destination "$bin\QuantHub.ico" -Force
     & $csc "/win32icon:$bin\QuantHub.ico" /nologo /codepage:65001 /target:winexe /platform:x64 /optimize+ "/out:$exe" "/r:$bin\$core" "/r:$bin\$forms" /r:System.Windows.Forms.dll /r:System.Drawing.dll $src | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Failed to compile QuantHub desktop.' }
     Set-Content -LiteralPath $stamp -Value $version -Encoding ASCII
@@ -87,7 +64,8 @@ try {
         $shortcut.TargetPath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
         $shortcut.Arguments = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $PSCommandPath + '"'
         $shortcut.WorkingDirectory = $PSScriptRoot
-        $shortcut.IconLocation = "$app,0"
+        # A dedicated icon path also refreshes shortcuts cached against the older EXE.
+        $shortcut.IconLocation = "$icon,0"
         $shortcut.Description = '星云量化工作台'
         $shortcut.Save()
         Write-Output $path

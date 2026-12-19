@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="rim" x1="0" y1="0" x2=".72" y2="1">
+      <stop stop-color="#fff1bc"/><stop offset=".15" stop-color="#d19b48"/>
+      <stop offset=".37" stop-color="#56402d"/><stop offset=".62" stop-color="#241d19"/>
+      <stop offset=".82" stop-color="#b68849"/><stop offset="1" stop-color="#59402b"/>
+    </linearGradient>
+    <linearGradient id="ink" x2=".35" y2="1">
+      <stop stop-color="#363334"/><stop offset=".28" stop-color="#1c1b1d"/>
+      <stop offset=".67" stop-color="#0a0b10"/><stop offset="1" stop-color="#151216"/>
+    </linearGradient>
+    <radialGradient id="glow" cx=".765" cy=".232" r=".51">
+      <stop stop-color="#f59729" stop-opacity=".33"/><stop offset=".5" stop-color="#b66502" stop-opacity=".065"/>
+      <stop offset="1" stop-color="#bd620c" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="gold" x1=".18" y1=".05" x2=".66" y2="1">
+      <stop stop-color="#fff9dc"/><stop offset=".17" stop-color="#ffe79c"/>
+      <stop offset=".41" stop-color="#e8a742"/><stop offset=".57" stop-color="#bd7024"/>
+      <stop offset=".74" stop-color="#ffe39a"/><stop offset=".85" stop-color="#f9c563"/>
+      <stop offset="1" stop-color="#bc7024"/>
+    </linearGradient>
+    <linearGradient id="tail" x2=".94" y2=".55">
+      <stop stop-color="#b36719"/><stop offset=".38" stop-color="#f3b349"/>
+      <stop offset=".7" stop-color="#fff0b5"/><stop offset="1" stop-color="#e8a339"/>
+    </linearGradient>
+    <linearGradient id="ray" x1=".02" y1=".9" x2=".89" y2=".14">
+      <stop stop-color="#b96519"/><stop offset=".38" stop-color="#fdb234"/>
+      <stop offset=".76" stop-color="#fff6cb"/><stop offset="1" stop-color="#ffc55c"/>
+    </linearGradient>
+    <radialGradient id="light">
+      <stop stop-color="#fff"/><stop offset=".35" stop-color="#fff6cb"/><stop offset="1" stop-color="#ffca5c"/>
+    </radialGradient>
+  </defs>
+  <rect x="4" y="4" width="248" height="248" rx="58" fill="url(#rim)"/>
+  <rect x="7" y="7" width="242" height="242" rx="55" fill="url(#ink)"/>
+  <rect x="7" y="7" width="242" height="242" rx="55" fill="url(#glow)"/>
+  <path fill="url(#gold)" d="M154.8 50.5 A84 84 0 1 0 195.9 94.5 L172 111 A56 56 0 1 1 136.2 73 Z"/>
+  <path fill="#fff7c4" d="M34 126 A84 84 0 0 1 154.8 50.5 L153 52.7 A81.5 81.5 0 0 0 34 126Z" opacity=".39"/>
+  <path fill="#100e11" d="M112 148 L152 148 L209 206 L173 210Z"/>
+  <path fill="url(#tail)" d="M115 152 H151 L218 218 H179Z"/>
+  <path fill="#fff6cc" opacity=".75" d="M115 152 H151 L218 218 L149 154Z"/>
+  <path fill="#130f0f" d="M24 185 Q86 169 181 77 C145 131 66 193 24 185Z"/>
+  <path fill="url(#ray)" d="M22 181 Q83 162 179 79 C151 120 64 188 22 181Z"/>
+  <path fill="url(#light)" d="M191 25 C196 52 200 56 227 61 C200 66 196 70 191 95 C186 70 182 66 155 61 C182 56 186 52 191 25Z"/>
+</svg>

@@ -82,7 +82,16 @@ internal sealed class QuantHub : Form
             SetProcessDPIAware();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new QuantHub(Array.IndexOf(args, "--software") >= 0));
+            // Use all icon sizes so WinForms can select small and large window
+            // icons independently of the Explorer executable icon.
+            var iconFile = Path.Combine(Application.StartupPath, "QuantHub.ico");
+            using (var icon = File.Exists(iconFile) ? new Icon(iconFile, SystemInformation.IconSize)
+                                                    : Icon.ExtractAssociatedIcon(Application.ExecutablePath))
+            using (var window = new QuantHub(Array.IndexOf(args, "--software") >= 0))
+            {
+                window.Icon = icon;
+                Application.Run(window);
+            }
         }
     }
 
