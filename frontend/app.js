@@ -6218,6 +6218,7 @@ function switchTab(tabId) {
   if ($("tab-" + tabId)?.classList.contains("active")) return;
   document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === tabId));
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabId}`));
+  window.Atlas?.syncClock?.();
   if (tabId !== "nebula") window.nebulaUI?.stopFlows?.();
   flushPanel(tabId);
   if (tabId === "nebula") {
@@ -6230,9 +6231,9 @@ function switchTab(tabId) {
   if (tabId === "workbench") {
     revealCurrentChip();
     requestAnimationFrame(() => {
-      state.chart?.resize();
+      fitChart(state.chart);
       if (state.histBars.length) renderChart();
-      state.taChart?.resize();
+      fitChart(state.taChart);
     });
   }
   if (tabId === "quant") {
@@ -6250,9 +6251,9 @@ function switchTab(tabId) {
   }
   if (tabId === "review") {
     requestAnimationFrame(() => {
-      state.reviewTrendChart?.resize();
-      state.reviewPieChart?.resize();
-      state.reviewBarChart?.resize();
+      fitChart(state.reviewTrendChart);
+      fitChart(state.reviewPieChart);
+      fitChart(state.reviewBarChart);
     });
     loadReviewDashboard();
   }
@@ -6264,7 +6265,7 @@ function switchTab(tabId) {
       $("m-symbol").value = state.canonicalKey;
     }
     requestAnimationFrame(() => {
-      state.paperChart?.resize();
+      fitChart(state.paperChart);
       if (state.paperSnapshot?.nav_history) renderPaperNavChart(state.paperSnapshot.nav_history);
     });
     loadPaperAccounts();

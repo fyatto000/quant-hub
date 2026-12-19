@@ -14,6 +14,51 @@ internal sealed class QuantHub : Form
     private const string Home = "http://127.0.0.1:8788/";
     private readonly WebView2 view;
     private readonly bool software;
+    private readonly System.Windows.Forms.Timer inactive = new System.Windows.Forms.Timer { Interval = 15000 };
+    private bool locked, background, registered, ready;
+    private CoreWebView2MemoryUsageTargetLevel? memoryMode;
+
+    [DllImport("wtsapi32.dll")] static extern bool WTSRegisterSessionNotification(IntPtr hwnd, int flags);
+    [DllImport("wtsapi32.dll")] static extern bool WTSUnRegisterSessionNotification(IntPtr hwnd);
+    [DllImport("wtsapi32.dll")] static extern bool WTSQuerySessionInformationW(
+        IntPtr server, int session, int infoClass, out IntPtr buffer, out int bytes);
+    [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr buffer);
+
+    // x64 WTSINFOEX level 1 has the aligned union at offset 8. The first
+    // three DWORDs in it are session id, connection state and session flags.
+    private static bool IsSessionLocked()
+    {
+        IntPtr data;
+        int bytes;
+        if (!WTSQuerySessionInformationW(IntPtr.Zero, -1, 25, out data, out bytes)) return false;
+        try { return bytes >= 20 && Marshal.ReadInt32(data) == 1 && Marshal.ReadInt32(data, 16) == 0; }
+        finally { WTSFreeMemory(data); }
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        registered = WTSRegisterSessionNotification(Handle, 0);
+        locked = registered && IsSessionLocked();
+    }
+
+    protected override void OnHandleDestroyed(EventArgs e)
+    {
+        if (registered) WTSUnRegisterSessionNotification(Handle);
+        registered = false;
+        base.OnHandleDestroyed(e);
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        const int SessionChange = 0x02B1, SessionLock = 7, SessionUnlock = 8;
+        base.WndProc(ref m);
+        if (m.Msg != SessionChange || !registered) return;
+        int reason = m.WParam.ToInt32();
+        if (reason != SessionLock && reason != SessionUnlock) return;
+        locked = reason == SessionLock;
+        UpdateMemoryMode();
+    }
 
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
@@ -53,14 +98,32 @@ internal sealed class QuantHub : Form
         Controls.Add(view);
         Shown += Open;
         Resize += delegate { UpdateMemoryMode(); };
+        Deactivate += delegate { inactive.Start(); };
+        Activated += delegate {
+            inactive.Stop();
+            background = false;
+            if (registered) locked = IsSessionLocked();
+            UpdateMemoryMode();
+        };
+        inactive.Tick += delegate {
+            inactive.Stop();
+            background = true;
+            UpdateMemoryMode();
+        };
+        FormClosed += delegate { inactive.Dispose(); };
     }
 
     private void UpdateMemoryMode()
     {
-        if (view.IsDisposed || view.CoreWebView2 == null) return;
-        // Keep session heartbeats and alerts alive even when minimized.
-        view.CoreWebView2.MemoryUsageTargetLevel = WindowState == FormWindowState.Minimized
+        if (!ready || view.IsDisposed || view.CoreWebView2 == null) return;
+        // Hide only while locked. An inactive window can still be visible on
+        // another monitor. Never suspend script execution or session renewals.
+        if (view.Visible == locked && Visible) view.Visible = !locked;
+        var mode = locked || background || WindowState == FormWindowState.Minimized
             ? CoreWebView2MemoryUsageTargetLevel.Low : CoreWebView2MemoryUsageTargetLevel.Normal;
+        if (memoryMode == mode) return;
+        view.CoreWebView2.MemoryUsageTargetLevel = mode;
+        memoryMode = mode;
     }
 
     private async void Open(object sender, EventArgs e)
@@ -91,7 +154,10 @@ internal sealed class QuantHub : Form
                     && (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp))
                     Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
             };
-            UpdateMemoryMode();
+            core.NavigationCompleted += delegate {
+                ready = true;
+                UpdateMemoryMode();
+            };
             core.Navigate(Home);
         }
         catch (Exception ex)

@@ -27,8 +27,13 @@ if ($existingConns) {
     $pids = $existingConns | Select-Object -ExpandProperty OwningProcess -Unique
     foreach ($procId in $pids) {
         if ($procId -gt 0) {
-            Write-Host "Stopping previous Quant-Hub server (PID $procId) on port 8788..." -ForegroundColor Yellow
             $service = Get-CimInstance Win32_Process -Filter "ProcessId=$procId"
+            if ($service.CommandLine -match '\s-m\s+backend\.desktop_server\s*$') {
+                $desktop = Invoke-RestMethod "http://127.0.0.1:8788/api/paper/intraday" -TimeoutSec 5
+                if (!$desktop.config.pool_id) { throw "Unexpected service on port 8788." }
+                Start-Process 'http://127.0.0.1:8788'
+                return
+            }
             if ($service.CommandLine -notmatch 'uvicorn backend\.app:app\s+--host 127\.0\.0\.1 --port 8788') {
                 throw "Port 8788 is in use by another application. Existing process kept."
             }

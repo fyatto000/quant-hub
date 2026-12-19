@@ -38,8 +38,15 @@ window.Atlas = (() => {
   const clock = document.getElementById('market-time');
   const time = new Intl.DateTimeFormat('zh-CN', { timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
   function tick() { clock.textContent = '北京时间   ' + time.format(new Date()); }
-  tick();
-  setInterval(tick, 1000);
+  let clockTimer;
+  function syncClock() {
+    clearInterval(clockTimer);
+    if (document.hidden || !document.getElementById('tab-nebula').classList.contains('active')) return;
+    tick();
+    clockTimer = setInterval(tick, 1000);
+  }
+  syncClock();
+  document.addEventListener('visibilitychange', syncClock);
 
   function random(seed) {
     return () => ((seed = (Math.imul(1664525, seed) + 1013904223) >>> 0) / 4294967296);
@@ -251,5 +258,5 @@ window.Atlas = (() => {
     if (!box?.clientWidth || !box.clientHeight) return;
     if (chart.getWidth() !== box.clientWidth || chart.getHeight() !== box.clientHeight) chart.resize();
   }
-  return {icon,paintCore,stars,spark,mountChart,closeChart,resizeChart};
+  return {icon,paintCore,stars,spark,mountChart,closeChart,resizeChart,syncClock};
 })();

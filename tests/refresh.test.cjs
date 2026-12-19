@@ -807,7 +807,9 @@ test("nebula particle frames stop off-tab and resume once on redraw", () => {
   el("tab-nebula").classList.contains=()=>active;
   Object.assign(el("nebula-stage"),block,{offsetWidth:100});
   Object.assign(el("nebula-core-wrap"),block);
-  el("nebula-svg").appendChild=()=>{};
+  let writes=0;
+  el("nebula-svg").appendChild=()=>writes++;
+  el("nebula-svg").replaceChildren=()=>{};
   el("nebula-core-wrap").getAnimations=()=>[];
   Object.assign(el("nebula-flow"),{appendChild(){},getAnimations:()=>motions,replaceChildren(){motions.length=0;}});
   doc.createElement=()=>({animate(points,options) {
@@ -828,8 +830,15 @@ test("nebula particle frames stop off-tab and resume once on redraw", () => {
   assert.equal(motions[0].currentTime,123);
   assert.equal(motions[0].points.length,129);
   assert.equal(motions[0].options.duration,1/0.00038);
+  const original=motions[0], initialWrites=writes;
   draw(); frames.shift()(16);
   assert.equal(timers.size,1);
+  assert.equal(motions[0],original);
+  assert.equal(writes,initialWrites);
+  el("nebula-core-wrap").getBoundingClientRect=()=>({left:10,top:0,width:90,height:100});
+  draw(); frames.shift()(32);
+  assert.notEqual(motions[0],original);
+  assert.ok(writes>initialWrites);
   active=false;
   context.window.nebulaUI.stopFlows();
   assert.equal(timers.size,0);
@@ -860,4 +869,23 @@ test("long browsing sessions keep watchlist bars and bound unrelated price histo
   assert.equal(state.historyCache.size,96);
   assert.ok(state.historyCache.has("XSHG:600000"));
   assert.ok(state.historyCache.has("XSHG:600149"));
+});
+
+test("watchlist sparkline is reused only until its history changes", () => {
+  const {context,state,load}=loadPage();
+  let draws=0;
+  const quote={}, key="XSHG:600519", row={dataset:{key},querySelector:()=>quote};
+  context.document.getElementById("nebula-col-2").querySelectorAll=()=>[row];
+  context.Atlas={spark(){ draws++; return "<svg></svg>"; }};
+  load("nebula_ui.js");
+  const data={bars:[{close:10},{close:11,date:"2026-12-18"}]};
+  state.historyCache.set(key,{data});
+  const update=context.window.nebulaUI.updateQuote;
+  update(key); update();
+  assert.equal(draws,1);
+  data.bars=[{close:11},{close:10,date:"2026-12-21"}];
+  update();
+  assert.equal(draws,2);
+  assert.match(quote.className,/down/);
+  assert.equal(quote.title,"2026-12-21");
 });

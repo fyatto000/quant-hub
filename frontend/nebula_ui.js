@@ -39,8 +39,7 @@
     dragStartY: 0,
     dragOrigDx: 0,
     dragOrigDy: 0,
-    activePaths: [],
-    edges: [],
+    diagramKey: null,
     floatNodes: [],
     prefs: { stardust: true, particles: true, drag: true, float: true, cardStyle: "aurora" },
     inited: false,
@@ -101,7 +100,7 @@
     // canvas.width even to itself clears the full-page background.
     let timer;
     function paintSky() {
-      if (document.hidden || !window.innerWidth || !window.innerHeight) return;
+      if (sky.hidden || document.hidden || !window.innerWidth || !window.innerHeight) return;
       if (sky.width !== window.innerWidth || sky.height !== window.innerHeight) Atlas.stars(sky);
     }
     function queueSky() {
@@ -109,6 +108,11 @@
       if (!document.hidden) timer = setTimeout(paintSky, 140);
     }
     paintSky();
+    el("opt-stardust")?.addEventListener("change", e => {
+      sky.hidden = !e.target.checked;
+      if (sky.hidden) sky.width = sky.height = 0;
+      else paintSky();
+    });
     window.addEventListener("resize", queueSky);
     document.addEventListener("visibilitychange", queueSky);
   }
@@ -179,12 +183,8 @@
   }
 
   /* ---------- 4. SVG Bezier Connections & Analytical Flowing Particles ---------- */
-  function getStagePoint(node, side) {
-    const stage = el("nebula-stage");
-    if (!stage || !node) return null;
-    const sRect = stage.getBoundingClientRect();
+  function stagePoint(node, side, sRect, z) {
     const nRect = node.getBoundingClientRect();
-    const z = sRect.width / stage.offsetWidth || uiState.zoom || 1;
     let fy = 0;
     const rawTr = getComputedStyle(node).translate;
     if (rawTr && rawTr !== "none") {
@@ -242,45 +242,25 @@
     const core = el("nebula-core-wrap");
     if (!svg || !core) return;
     const tab = el("tab-nebula");
-    if (!tab || !tab.classList.contains("active")) return;
+    if (!tab || document.hidden || !tab.classList.contains("active")) return;
 
     if (window.matchMedia("(max-width: 900px)").matches) {
       svg.replaceChildren();
-      uiState.edges = [];
-      uiState.activePaths = [];
       stopFlows();
       return;
     }
     const vertical = uiState.orientation === "vertical";
     const srcSide = vertical ? "bottom" : "right";
     const dstSide = vertical ? "top" : "left";
+    const stage = el("nebula-stage");
+    const bounds = stage.getBoundingClientRect();
+    const zoom = bounds.width / stage.offsetWidth || uiState.zoom || 1;
+    const getStagePoint = (node, side) => stagePoint(node, side, bounds, zoom);
     const corePt = getStagePoint(core, vertical ? "bottom" : "center");
-    if (!corePt) return;
 
-    svg.innerHTML = "";
-    uiState.edges = [];
-    const ns = "http://www.w3.org/2000/svg";
-    const activeEdges = [];
-
-    const addEdge = (p1, p2, cls) => {
-      if (!p1 || !p2) return null;
-      const geom = buildBezierGeom(p1, p2, vertical);
-      let glowPath = null;
-      if (cls === "active") {
-        glowPath = document.createElementNS(ns, "path");
-        glowPath.setAttribute("d", geom.d);
-        glowPath.setAttribute("class", "nebula-edge-glow");
-        svg.appendChild(glowPath);
-      }
-      const path = document.createElementNS(ns, "path");
-      path.setAttribute("d", geom.d);
-      path.setAttribute("class", `nebula-edge ${cls}`);
-      svg.appendChild(path);
-      const edge = { path, glowPath, geom };
-      uiState.edges.push(edge);
-      if (cls === "active") activeEdges.push(edge);
-      return edge;
-    };
+    // Read layout before writing to SVG, including during drag and scroll.
+    const edges = [];
+    const addEdge = (p1, p2, cls) => edges.push({geom:buildBezierGeom(p1,p2,vertical), cls});
 
     // 1. Core -> Hubs
     let activeHubEl = null;
@@ -299,11 +279,12 @@
       const hOut = getStagePoint(activeHubEl, srcSide);
       col2Cards.forEach((c) => {
         const isAct = c === activeCol2El;
-        const rect = c.getBoundingClientRect(), bounds = c.parentElement.getBoundingClientRect();
-        if (!vertical && !isAct && (rect.bottom < bounds.top || rect.top > bounds.bottom)) return;
-        if (uiState.activeHub !== "watchlist" || isAct || vertical) {
-          addEdge(hOut, getStagePoint(c, dstSide), isAct ? "active" : "soft");
+        if (!vertical && !isAct) {
+          if (uiState.activeHub === "watchlist") return;
+          const rect = c.getBoundingClientRect(), column = c.parentElement.getBoundingClientRect();
+          if (rect.bottom < column.top || rect.top > column.bottom) return;
         }
+        addEdge(hOut, getStagePoint(c, dstSide), isAct ? "active" : "soft");
       });
     }
 
@@ -319,12 +300,29 @@
       });
     }
 
-    // Precompute the same cubic motion once per geometry change. Composited
-    // transforms leave the static SVG glow and glass surfaces undisturbed.
-    uiState.activePaths = activeEdges.map(e => e.path);
-    const layer = el("nebula-flow");
-    stopFlows();
     const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const key = [reduced, uiState.prefs.particles, uiState.prefs.float,
+                 ...edges.map(e => e.cls + e.geom.d)].join("|");
+    if (key === uiState.diagramKey) return;
+
+    stopFlows();
+    svg.replaceChildren();
+    const appendPath = (d, cls) => {
+      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      path.setAttribute("d", d);
+      path.setAttribute("class", cls);
+      svg.appendChild(path);
+    };
+    const activeEdges = [];
+    for (const edge of edges) {
+      if (edge.cls === "active") {
+        appendPath(edge.geom.d, "nebula-edge-glow");
+        activeEdges.push(edge);
+      }
+      appendPath(edge.geom.d, "nebula-edge " + edge.cls);
+    }
+    uiState.diagramKey = key;
+    const layer = el("nebula-flow");
     const motions = el("nebula-core-wrap").getAnimations({subtree:true})
       .filter(motion => motion.animationName === "spin" || motion.animationName === "breathe");
     if (reduced) return;
@@ -363,6 +361,7 @@
   }
 
   function stopFlows() {
+    uiState.diagramKey = null;
     clearTimeout(ambientTimer);
     const layer = el("nebula-flow");
     if (!layer) return;
@@ -393,18 +392,18 @@
       const data = q.state.historyCache.get(row.dataset.key)?.data;
       const bars = data?.bars;
       if (!bars || bars.length<2) return;
+      // History responses replace the bars array. A WeakMap never pins a detached row.
+      const quote = row.querySelector('.quote-data');
+      if (renderedQuotes.get(quote)?.bars === bars) return;
       const last = bars.at(-1);
       const prev = bars.at(-2);
       const pct = prev.close ? (last.close/prev.close-1)*100 : null;
-      const quote = row.querySelector('.quote-data');
       quote.className = 'quote-data ' + (pct>0?'up':pct<0?'down':'flat');
       quote.title = last.date;
       const content = Atlas.spark(bars) + '<span><b>'+last.close.toFixed(quoteDigits(row.dataset.key))+
         '</b><small>'+(pct===null?'—':q.fmtPct(pct))+'</small></span>';
-      if (renderedQuotes.get(quote) !== content) {
-        quote.innerHTML = content;
-        renderedQuotes.set(quote, content);
-      }
+      if (renderedQuotes.get(quote)?.content !== content) quote.innerHTML = content;
+      renderedQuotes.set(quote, {bars, content});
     });
   }
 
@@ -1265,7 +1264,6 @@
 
     el("opt-stardust")?.addEventListener("change", (e) => {
       uiState.prefs.stardust = e.target.checked;
-      el("bg-stardust").hidden = !e.target.checked;
       savePrefs();
     });
     el("opt-particles")?.addEventListener("change", (e) => {
@@ -1324,7 +1322,7 @@
     initStardust();
     initNebulaCore();
     document.addEventListener("visibilitychange", () => {
-      if (document.hidden) clearTimeout(ambientTimer);
+      if (document.hidden) stopFlows();
       else if (el("tab-nebula").classList.contains("active")) scheduleDraw();
     });
     matchMedia("(prefers-reduced-motion: reduce)").addEventListener("change",scheduleDraw);
