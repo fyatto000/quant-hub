@@ -220,6 +220,24 @@ class BoardTests(unittest.TestCase):
             self.assertEqual(len(bars), 10)
             self.assertEqual(bars[-1]["close"], 1000)
 
+    def test_watch_index_uses_fresh_trend_without_member_downloads(self):
+        from fastapi.testclient import TestClient
+        from backend.app import app
+
+        client = TestClient(app)
+        path = "/api/market/boards/880550?trend_only=true"
+        trend = {"code": "BK0877", "previous": 100, "points": [["2026-12-18 15:00", 101]]}
+        b._save(b.ROOT / "880550.json", {"ts": time.time(), "trend": trend})
+        with patch.object(b, "_snapshot", side_effect=AssertionError), patch.object(
+                b, "_intraday", return_value=None) as intraday:
+            result = client.get(path).json()
+            self.assertEqual(result["trend"], trend)
+            self.assertNotIn("rows", result)
+            intraday.assert_not_called()
+            self.assertIsNone(client.get(path + "&refresh=true").json()["trend"])
+            intraday.assert_called_once()
+            self.assertEqual(client.get("/api/market/boards/999999?trend_only=true").status_code, 404)
+
     def test_board_daily_history_and_validation(self):
         fake_bars = [
             dict(date="2026-12-16", open=1000.0, high=1015.0, low=995.0, close=1010.0, volume=100000, amount=1e9),

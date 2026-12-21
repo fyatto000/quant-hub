@@ -504,6 +504,22 @@ def _snapshot(code, board):
     return dict(ts=time.time(), quotes=quotes, trend=line.result(), quote_source=q_source, verified_stamps=True)
 
 
+def index_trend(code, refresh=False):
+    """A watch card only needs the mapped index, never hundreds of member quotes."""
+    if not re.fullmatch(r"88[01]\d{3}", code):
+        raise ValueError("板块代码无效")
+    data, _ = catalog()
+    board = data["boards"].get(code)
+    if not board:
+        raise ValueError("未找到该通达信板块")
+    snap = _read(ROOT / (code + ".json"))
+    trend = snap.get("trend")
+    if refresh or not trend or not 0 <= time.time() - snap.get("ts", 0) < 90:
+        with _fetch, httpx.Client(trust_env=False, timeout=3.5, headers={"User-Agent": "Mozilla/5.0"}) as client:
+            trend = _intraday(client, code, board["name"])
+    return dict(code=code, expected=latest_session(datetime.now(CST)).isoformat(), trend=trend)
+
+
 def detail(code, refresh=False):
     if not re.fullmatch(r"88[01]\d{3}", code):
         raise ValueError("板块代码无效")

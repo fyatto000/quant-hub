@@ -26,6 +26,7 @@ const state = {
   activeCondPreset: null,
   watchlist: [],
   boardWatchlist: [],
+  boardLoadError: null,
   factors: [],
   topPicks: [],
   reviewData: null,
@@ -1294,7 +1295,10 @@ function applyLoadedSymbolData(data, { fromCache = false, silentLive = false } =
     && JSON.stringify(state.histBars) === JSON.stringify(data.bars)
     && JSON.stringify(state.displayIndex) === JSON.stringify(data.display_index || null);
   if (sameChart && !state.symbolLoading && state.name === data.name
-      && Boolean(state.isIndex) === Boolean(data.is_index)) return;
+      && Boolean(state.isIndex) === Boolean(data.is_index)) {
+    if (data.is_board) window.nebulaUI?.refresh();
+    return;
+  }
   state.symbol = data.symbol;
   state.canonicalKey = data.canonical_key;
   state.name = data.name;
@@ -1373,6 +1377,8 @@ async function refreshActiveSymbolLive({ manual = false } = {}) {
       return;
     }
     if (data.fallback_bar || seq !== state.loadSeq) return;
+    if (data.is_board) await attachBoardReference(data);
+    if (seq !== state.loadSeq) return;
     cacheSymbolBars(activeKey, data, requestedAt);
     if (seq === state.loadSeq && state.canonicalKey === activeKey && !state.symbolLoading
         && (manual || (!document.hidden && state.liveRefreshEnabled && $("tab-workbench")?.classList.contains("active")))) {
@@ -1392,9 +1398,69 @@ async function refreshActiveSymbolLive({ manual = false } = {}) {
   }
 }
 
+// A sampled daily series can even move in the opposite direction to the
+// index. Keep the mapped intraday quote separate from those OHLC bars.
+async function boardIndexReference(key, lastDate) {
+  const code = key.slice(4);
+  try {
+    const res = await fetch(`/api/market/boards/${encodeURIComponent(code)}?trend_only=true`);
+    if (!res.ok) return null;
+    const {code: returned, trend, expected} = await res.json();
+    const points = trend?.points;
+    if (returned !== code || !/^BK\d+$/.test(trend?.code) || !Number.isFinite(trend.previous) ||
+        trend.previous <= 0 || !Array.isArray(points) || points.length < 2 || !expected || expected < lastDate ||
+        !points.every(([stamp,price],i)=>stamp.slice(0,10) === expected && Number.isFinite(price) &&
+          price > 0 && (!i || stamp > points[i-1][0]))) return null;
+    const [stamp,close] = points.at(-1);
+    const samples = Math.min(24,points.length);
+    const spark = Array.from({length:samples},(_,i)=>({
+      close:points[Math.round(i*(points.length-1)/(samples-1))][1],
+    }));
+    return {stamp,close,previous:trend.previous,code:trend.code,spark};
+  } catch {
+    return null;
+  }
+}
+
+async function attachBoardReference(data) {
+  if (data.is_board && data.data_source?.includes("估算") && data.bars?.length) {
+    data.indexReference = await boardIndexReference(data.canonical_key, data.bars.at(-1).date);
+  }
+}
+
+// An explicit selection and the visible watch row share one request. A
+// preview can populate the cache, but must never change the focused symbol.
+const boardRequests = new Map();
+function requestBoardHistory(key, { preview = false } = {}) {
+  if (boardRequests.has(key)) return boardRequests.get(key);
+  const requestedAt = Date.now();
+  const seq = state.loadSeq;
+  const pending = (async () => {
+    const res = await fetch(`/api/market/history?symbol=${encodeURIComponent(key)}&days=180`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "板块日线读取失败");
+    if (!data.is_board || data.canonical_key !== key || data.fallback_bar ||
+        !Array.isArray(data.bars) || data.bars.length < 2 ||
+        !data.bars.every(b=>[b.open,b.close,b.high,b.low].every(v=>Number.isFinite(v) && v>0))) {
+      throw new Error("板块日线不完整");
+    }
+    await attachBoardReference(data);
+    cacheSymbolBars(key, data, requestedAt);
+    window.nebulaUI?.updateQuote(key);
+    const latest = state.historyCache.get(key)?.data || data;
+    if (preview && seq === state.loadSeq && state.canonicalKey === key && !state.symbolLoading && !state.boardLoadError) {
+      applyLoadedSymbolData(latest, { silentLive: true });
+    }
+    return latest;
+  })().finally(()=>boardRequests.delete(key));
+  boardRequests.set(key,pending);
+  return pending;
+}
+
 async function loadSymbol(symbol, opts = {}) {
   const sym = symbol.trim();
   if (!sym) return;
+  state.boardLoadError = null;
   const force = Boolean(opts && opts.force);
   const seq = ++state.loadSeq;
   const requestedAt = Date.now();
@@ -1432,17 +1498,25 @@ async function loadSymbol(symbol, opts = {}) {
   }
 
   try {
-    const qs = force ? "&force=true" : "";
-    const res = await fetch(`/api/market/history?symbol=${encodeURIComponent(sym)}&days=180${qs}`);
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "加载失败");
+    const shared = !force && cacheKey.startsWith("TDX:");
+    let data;
+    if (shared) {
+      data = await requestBoardHistory(cacheKey);
+    } else {
+      const qs = force ? "&force=true" : "";
+      const res = await fetch(`/api/market/history?symbol=${encodeURIComponent(sym)}&days=180${qs}`);
+      data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "加载失败");
+      if (data.is_board) await attachBoardReference(data);
+    }
     if (seq !== state.loadSeq) return;
     if (usedCache && (data.fallback_bar || data.bars?.at(-1)?.date < cached.data.bars?.at(-1)?.date)) return;
-    cacheSymbolBars(cacheKey, data, requestedAt);
+    if (!shared) cacheSymbolBars(cacheKey, data, requestedAt);
     state.loadingKey = "";
     applyLoadedSymbolData(data, { fromCache: false, silentLive: usedCache });
   } catch (err) {
     if (seq === state.loadSeq && !cached) {
+      if (cacheKey.startsWith("TDX:")) state.boardLoadError = {key:cacheKey, message:err.message};
       state.symbolLoading = false;
       state.loadingKey = "";
       renderWatchlist();
@@ -7975,6 +8049,8 @@ function initSystemSettingsEvents() {
 window.quantHub = {
   state,
   loadSymbol,
+  requestBoardHistory,
+  historyCacheTtlMs,
   runKronosForecast,
   runQuantScreen,
   syncQuantPool,

@@ -996,3 +996,138 @@ test("board favorites work before quotes load and stay out of securities and pre
   assert.match(el("bv-watch").textContent,/加入自选/);
   assert.deepEqual(calls,[["/api/watchlist","POST"],["/api/watchlist/TDX%3A880656","DELETE"]]);
 });
+
+const boardSample = {
+  is_board:true, is_index:true, canonical_key:"TDX:880656", symbol:"880656", name:"CPO概念",
+  data_source:"成分等权估算",
+  bars:[
+    {date:"2026-12-17",open:99,low:98,high:101,close:100,volume:6},
+    {date:"2026-12-18",open:101,low:99,high:103,close:102,volume:8},
+  ]
+};
+
+test("board preview shares one request, rejects unrelated bars and permits retry",async()=>{
+  const {context,state}=loadPage();
+  const get=context.window.quantHub.requestBoardHistory;
+  const key=boardSample.canonical_key;
+  let requests=0;
+  context.fetch=async url=>{
+    assert.equal(url,"/api/market/history?symbol=TDX%3A880656&days=180");
+    requests++;
+    return {ok:true,json:async()=>requests===1?{...boardSample,canonical_key:"TDX:880550"}:{...boardSample,data_source:"东方财富板块指数"}};
+  };
+  await assert.rejects(get(key),/不完整/);
+  assert.equal(state.historyCache.size,0);
+  state.canonicalKey="XSHG:600519";
+  await Promise.all([get(key),get(key)]);
+  assert.equal(requests,2);
+  assert.equal(state.canonicalKey,"XSHG:600519");
+  assert.equal(state.historyCache.get(key).data.bars,boardSample.bars);
+  assert.equal(state.historyCache.has("880656"),false);
+});
+
+test("visible board rows show a sparkline and change, open candles in place and keep members separate",async()=>{
+  const {context,state,load}=loadPage();
+  const el=id=>context.document.getElementById(id);
+  const key=boardSample.canonical_key;
+  const quote={},label={},charts=[],opened=[];
+  const row={dataset:{key},isConnected:true,querySelector:sel=>sel===".quote-data"?quote:label};
+  let observe,click,requests=0;
+  context.IntersectionObserver=class {
+    constructor(cb){observe=cb;}
+    observe(r){assert.equal(r,row);}
+    disconnect(){}
+  };
+  context.fetch=async url=>{
+    if (url.includes("trend_only")) return {ok:true,json:async()=>({
+      code:"880656",expected:"2026-12-18",trend:{code:"BK1128",previous:6200,points:[
+        ["2026-12-18 09:30",6105],["2026-12-18 15:00",6138]]},
+    })};
+    requests++;
+    return {ok:true,json:async()=>({...boardSample})};
+  };
+  context.Atlas={stars(){},paintCore(){},icon:()=>"",spark:()=>"<svg/>",closeChart(){},resizeChart(){},
+    mountChart(root,bars,digits,board){charts.push({bars,board});}};
+  context.window.boardView={open:code=>opened.push(code)};
+  el("tab-nebula").classList.contains=()=>true;
+  el("nebula-col-2").querySelectorAll=sel=>sel.startsWith(".quote-row")?[row]:[];
+  el("nebula-layout").addEventListener=(name,cb)=>{if(name==="click") click=cb;};
+  el("nebula-hub-col").children=Array.from({length:9},()=>({
+    classList:{toggle(){}},setAttribute(){},querySelector:()=>({}),
+  }));
+  el("btn-toggle-watch").classList.toggle=()=>{};
+  for(const id of ["pred-table-wrap","btn-lock-kronos"]) el(id).classList.add=()=>{};
+  context.renderChart=()=>{};
+  context.updateCloseKpi=()=>{};
+  state.promptEdited=true;
+  state.boardWatchlist=[{canonical_key:key,code:"880656",type:"board",name:"CPO概念"}];
+  state.canonicalKey="XSHG:600519";
+  state.histBars=[{date:"2026-12-17",close:12}];
+  load("nebula_ui.js");
+  context.window.nebulaUI.init();
+  assert.equal(requests,0);
+  observe([{isIntersecting:true,target:row}]);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(quote.innerHTML,/<svg\/>.*6138\.00.*-1\.00%/);
+  assert.match(quote.title,/2026-12-18.*BK1128/);
+  assert.match(label.textContent,/东财/);
+  assert.equal(charts.length,1);
+  const action=act=>click({target:{closest:sel=>sel==="[data-act]"?{dataset:{act,key}}:null}});
+  action("select-watch");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(requests,1);
+  assert.equal(opened.length,0);
+  assert.equal(charts.at(-1).board,true);
+  assert.equal(charts.at(-1).bars,boardSample.bars);
+  const detail=el("nebula-col-3").innerHTML;
+  assert.match(detail,/CPO概念/);
+  assert.match(detail,/成分等权估算/);
+  assert.match(detail,/6138\.00/);
+  assert.match(detail,/样本估算日线.*102\.00/);
+  assert.doesNotMatch(detail,/go-kronos/);
+  action("board-detail");
+  assert.deepEqual(opened,["880656"]);
+  state.boardLoadError={key,message:"日线缺失"};
+  context.window.nebulaUI.refresh();
+  assert.match(el("nebula-col-3").innerHTML,/日线缺失.*[\s\S]*重试日线/);
+  assert.doesNotMatch(el("nebula-col-3").innerHTML,/102\.00/);
+});
+
+test("board candles use open-close-low-high and do not alter the stock chart preference",()=>{
+  const {context,load}=loadPage();
+  const series=[];
+  const controls={querySelectorAll:()=>[]};
+  context.ResizeObserver=class{observe(){} disconnect(){}};
+  context.clearTimeout=clearTimeout;
+  context.clearInterval=clearInterval;
+  context.echarts={graphic:{LinearGradient:class{}},init:()=>({
+    getDom:()=>({}),setOption:o=>series.push(o.series[0]),dispose(){},
+  })};
+  load("atlas.js");
+  const atlas=context.window.Atlas;
+  const mount=board=>atlas.mountChart({querySelector:()=>controls},boardSample.bars,2,board);
+  const choose=dataset=>controls.onclick({target:{closest:()=>({dataset})}});
+  mount(true);
+  assert.equal(series.at(-1).type,"candlestick");
+  assert.deepEqual(Array.from(series.at(-1).data[1]),[101,102,99,103]);
+  choose({mode:"line"});
+  choose({days:"120"});
+  assert.equal(series.at(-1).type,"line");
+  choose({mode:"candle"});
+  atlas.closeChart();
+  mount(false);
+  assert.equal(series.at(-1).type,"line");
+});
+
+
+test("a stale index trend cannot replace a newer estimated board close",async()=>{
+  const {context,run,state}=loadPage();
+  context.fetch=async url=>({ok:true,json:async()=>url.includes("trend_only")?{
+    code:"880656",expected:"2026-12-18",trend:{code:"BK1128",previous:20,points:[
+      ["2026-12-17 09:30",19],["2026-12-17 15:00",21]]},
+  }:{...boardSample}});
+  await run('requestBoardHistory("TDX:880656")');
+  const data=state.historyCache.get(boardSample.canonical_key).data;
+  assert.equal(data.indexReference,null);
+  assert.equal(data.bars.at(-1).close,102);
+});

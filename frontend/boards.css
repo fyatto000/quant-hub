@@ -80,3 +80,5 @@ body:has(#board-view[open]) {overflow:hidden}
   .bv-header h2 { font-size:15px }
   .bv-header .btn { font-size:12px; padding:6px }
 }
+.quote-actions.board-actions {grid-template-columns:repeat(2,minmax(0,1fr))}
+.quote-stamp b {color:#f1cd88}

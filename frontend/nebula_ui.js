@@ -383,6 +383,57 @@
     return /^(50|51|52|56|58|15|16|18)/.test(String(key).split(':').pop()) ? 3 : 2;
   }
 
+  // Board history may require a sample of member securities. Fetch only
+  // visible rows, one at a time, and stop scheduling when the tab is hidden.
+  const visibleBoards = new Set();
+  const boardRetry = new Map();
+  let boardObserver, warming = false;
+
+  async function warmBoardRows() {
+    const q = getQ();
+    if (!q || warming) return;
+    warming = true;
+    try {
+      while (!document.hidden && uiState.activeHub==="watchlist" && el("tab-nebula").classList.contains("active")) {
+        const now = Date.now();
+        const ttl = q.historyCacheTtlMs();
+        const row = [...visibleBoards].find(r=>{
+          const k = r.dataset.key;
+          const cached = q.state.historyCache.get(k);
+          return r.isConnected && (!cached || now-cached.ts>=ttl) && now >= (boardRetry.get(k)||0);
+        });
+        if (!row) break;
+        const key = row.dataset.key;
+        boardRetry.set(key,now+60000);
+        try {
+          await q.requestBoardHistory(key, {preview:true});
+        } catch (err) {
+          if (!row.isConnected || q.state.historyCache.has(key)) continue;
+          const box = row.querySelector(".quote-data");
+          box.textContent = "暂无日线";
+          box.title = err.message + " · 点击重试";
+        }
+      }
+    } finally {
+      warming = false;
+    }
+  }
+
+  function observeBoards(col) {
+    boardObserver?.disconnect();
+    visibleBoards.clear();
+    boardRetry.clear();
+    if (uiState.activeHub!=="watchlist" || !getQ().state.boardWatchlist?.length) return;
+    boardObserver ??= new IntersectionObserver(entries=>{
+      for (const entry of entries) {
+        if (entry.isIntersecting && entry.target.isConnected) visibleBoards.add(entry.target);
+        else visibleBoards.delete(entry.target);
+      }
+      warmBoardRows();
+    });
+    col.querySelectorAll('.quote-row[data-key^="TDX:"]').forEach(row=>boardObserver.observe(row));
+  }
+
   const renderedQuotes = new WeakMap();
   function updateQuote(key) {
     const q = getQ();
@@ -397,10 +448,19 @@
       if (renderedQuotes.get(quote)?.bars === bars) return;
       const last = bars.at(-1);
       const prev = bars.at(-2);
-      const pct = prev.close ? (last.close/prev.close-1)*100 : null;
+      const ref = data.indexReference;
+      const price = ref?.close ?? last.close;
+      const previous = ref?.previous ?? prev.close;
+      const pct = previous ? (price/previous-1)*100 : null;
       quote.className = 'quote-data ' + (pct>0?'up':pct<0?'down':'flat');
-      quote.title = last.date;
-      const content = Atlas.spark(bars) + '<span><b>'+last.close.toFixed(quoteDigits(row.dataset.key))+
+      quote.title = data.is_board ? last.date+" · "+data.data_source : last.date;
+      if (data.is_board) {
+        const label = row.querySelector(".quote-name small");
+        if (ref) quote.title = ref.stamp+" · 东财分时 "+ref.code;
+        const kind = ref ? "东财" : data.data_source?.includes("估算") ? "估算" : "板块";
+        if (label) label.textContent = kind+" · "+row.dataset.key.slice(4);
+      }
+      const content = Atlas.spark(ref?.spark || bars) + '<span><b>'+price.toFixed(quoteDigits(row.dataset.key))+
         '</b><small>'+(pct===null?'—':q.fmtPct(pct))+'</small></span>';
       if (renderedQuotes.get(quote)?.content !== content) quote.innerHTML = content;
       renderedQuotes.set(quote, {bars, content});
@@ -463,6 +523,7 @@
     uiState.col2Sig = sig;
     col2.scrollTop = 0;
     col2.innerHTML = htmlBuilder();
+    observeBoards(col2);
     return true;
   }
 
@@ -485,7 +546,9 @@
 
     if (uiState.activeHub === "watchlist") {
       const list = [...(s.boardWatchlist || []), ...(s.watchlist || [])];
-      const key = s.symbolLoading ? s.loadingKey : s.canonicalKey;
+      const failed = s.boardLoadError && list.some(w=>w.canonical_key===s.boardLoadError.key) ? s.boardLoadError : null;
+      const key = s.symbolLoading ? s.loadingKey : failed?.key || s.canonicalKey;
+      const board = Boolean(key?.startsWith("TDX:"));
       const picked = list.find(w=>w.canonical_key===key || w.code===key);
       const curSel = picked?.canonical_key || key;
       const waiting = !s.watchlistLoaded && !list.length;
@@ -495,7 +558,7 @@
           <div class="nebula-node-card quote-row ${w.canonical_key===curSel?'active':''}"
               data-act="select-watch" role="button" tabindex="0" title="${esc(w.name)}" data-key="${esc(w.canonical_key)}">
             <span class="quote-name"><b>${esc(w.name)}</b><small>${w.type==="board"?"板块 · ":""}${esc(w.code)}</small></span>
-            <div class="quote-data"><span>${w.type==="board"?"板块行情 →":"—"}</span></div>
+            <div class="quote-data"><span>${w.type==="board"?"加载中…":"—"}</span></div>
             <div class="row-tools">
               <span class="drag-grip" title="拖动卡片">⠿</span>
               <button data-act="del-watch" data-key="${esc(w.canonical_key)}" title="从自选移除" aria-label="移除${esc(w.name)}">${Atlas.icon('close')}</button>
@@ -514,17 +577,23 @@
           col2.scrollTop = top - col2.clientHeight/2 + selected.offsetHeight/2;
       }
       col2.dataset.selected = curSel || '';
-      const bars = s.symbolLoading ? [] : (s.histBars || []);
+      const bars = s.symbolLoading || failed ? [] : (s.histBars || []);
       const last = bars.at(-1);
       const prev = bars.at(-2);
-      const diff = prev ? last.close-prev.close : null;
-      const ratio = prev?.close ? diff/prev.close*100 : null;
+      const history = board && last ? s.historyCache.get(key)?.data : null;
+      const ref = history?.indexReference;
+      const price = ref?.close ?? last?.close;
+      const previous = ref?.previous ?? prev?.close;
+      const diff = previous ? price-previous : null;
+      const ratio = previous ? diff/previous*100 : null;
       const dir = ratio===null || !diff ? '' : diff>0 ? 'up' : 'down';
       const dec = quoteDigits(key);
       const format = v => Number.isFinite(v) ? v.toFixed(dec) : '—';
-      const cardName = s.symbolLoading ? '正在加载' : (picked?.name || s.name || '行情概览');
-      const f = s.forecast;
-      const code = String((s.symbolLoading ? key : curSel) || '').replace(/^XSHG:/,'沪市 · ').replace(/^XSHE:/,'深市 · ');
+      const cardName = picked?.name || (s.symbolLoading ? "正在加载" : s.name || "行情概览");
+      const f = board ? null : s.forecast;
+      const source = board ? (history?.data_source || "板块日线") :
+        (s.isIndex ? "指数日线" : "前复权日线");
+      const code = String((s.symbolLoading ? key : curSel) || '').replace(/^XSHG:/,'沪市 · ').replace(/^XSHE:/,'深市 · ').replace(/^TDX:/,'板块 · ');
       const stat = (label,value)=>`<div><small>${label}</small><b>${value}</b></div>`;
       detailHTML = `<article class="nebula-detail-card quote-detail">
         <div class="node-head">
@@ -532,30 +601,33 @@
           <span class="drag-grip" title="拖动详情卡">⠿</span>
         </div>
         <div class="last-price">
-          <strong>${format(last?.close)}</strong>
+          <strong>${format(price)}</strong>
           <span class="${dir}">${diff>0?'+':''}${format(diff)}　${ratio===null?'':q.fmtPct(ratio)}</span>
         </div>
-        <div class="quote-stamp">${last ? esc(last.date) + "　·　" + (key?.startsWith("TDX:") ? "板块日线" : s.isIndex ? "指数日线" : "前复权日线") : "—"}</div>
+        <div class="quote-stamp" title="${esc(source)}">${ref
+          ? `东财 ${esc(ref.code)} · ${esc(ref.stamp)}<br><b>下方为样本估算日线</b> · ${esc(last.date)} · 收 ${format(last.close)}`
+          : last ? esc(last.date) + "　·　" + esc(source) : "—"}</div>
         <div class="range">
           ${[20,60,120,180].map(d=>`<button data-days="${d}">${d}日</button>`).join('')}
           <span></span>
           <button title="走势" aria-label="走势" data-mode="line">${Atlas.icon('line')}</button>
           <button title="K 线" aria-label="K 线" data-mode="candle">${Atlas.icon('candle')}</button>
         </div>
-        <div class="quote-chart${last ? "" : " pending-quote"}" aria-label="行情走势及成交量">${last ? "" : (s.symbolLoading ? "正在加载行情…" : esc(el("active-meta")?.textContent || "暂无行情"))}</div>
+        <div class="quote-chart${last ? "" : " pending-quote"}" aria-label="行情走势及成交量">${last ? "" : (s.symbolLoading ? "正在加载行情…" : esc(failed?.message || el("active-meta")?.textContent || "暂无行情"))}</div>
         <div class="quote-stats">
-          ${stat('开盘',format(last?.open))}${stat('最高',format(last?.high))}${stat('最低',format(last?.low))}
-          ${stat('成交额',last?.amount>0?(last.amount/1e8).toFixed(2)+'亿':'—')}
+          ${stat(ref?'估算开盘':'开盘',format(last?.open))}${stat('最高',format(last?.high))}${stat('最低',format(last?.low))}
+          ${stat(ref?'样本成交额':'成交额',last?.amount>0?(last.amount/1e8).toFixed(2)+'亿':'—')}
         </div>
         ${f ? `<div class="prediction">Kronos 上涨概率 ${(f.up_probability*100).toFixed(1)}% · 预期收益 ${q.fmtPct(f.expected_return_pct)}</div>`:''}
-        <div class="quote-actions">
-          ${key?.startsWith("TDX:") ? `<button class="btn btn-primary" data-act="select-watch" data-key="${esc(key)}">板块成分</button>` :
+        <div class="quote-actions${board ? " board-actions" : ""}">
+          ${board ? `<button class="btn btn-primary" data-act="board-detail" data-key="${esc(key)}">板块成分</button>` :
             `<button class="btn btn-primary" data-act="go-kronos" ${!last?'disabled':''}>${Atlas.icon('spark')}Kronos 预测</button>`}
-          <button class="btn btn-secondary" data-act="go-workbench">${Atlas.icon('candle')}专业图表</button>
-          <button class="btn btn-secondary" data-act="open-ai-drawer" aria-label="AI 研判" title="AI 研判">AI</button>
+          ${failed ? `<button class="btn btn-secondary" data-act="select-watch" data-key="${esc(key)}">重试日线</button>` :
+            `<button class="btn btn-secondary" data-act="go-workbench" ${s.symbolLoading?"disabled":""}>${Atlas.icon('candle')}专业图表</button>`}
+          ${board ? "" : '<button class="btn btn-secondary" data-act="open-ai-drawer" aria-label="AI 研判" title="AI 研判">AI</button>'}
         </div>
       </article>`;
-      if (last) chartData = {bars, dec};
+      if (last) chartData = {bars, dec, board};
     } else if (uiState.activeHub === "factors") {
       const factors = s.factors || [];
       const groups = [
@@ -976,7 +1048,7 @@
     if (changed) {
       Atlas.closeChart();
       col3.innerHTML = detailHTML;
-      if (chartData) Atlas.mountChart(col3, chartData.bars, chartData.dec);
+      if (chartData) Atlas.mountChart(col3, chartData.bars, chartData.dec, chartData.board);
       previousDetail = detailKey;
     } else if (chartData) {
       Atlas.resizeChart();
@@ -1113,9 +1185,10 @@
         q.showConfirmModal(`将 ${key} 从自选列表移除？`).then(ok=>{
           if(ok) return q.removeFromWatchlist(key);
         }).catch(err=>q.showNoticeModal(String(err)));
+      } else if (act === "board-detail") {
+        window.boardView.open(actEl.dataset.key.slice(4));
       } else if (act === "select-watch") {
         const selectedKey = actEl.dataset.key;
-        if (selectedKey.startsWith("TDX:")) return window.boardView.open(selectedKey.slice(4));
         if (el("symbol-search")) el("symbol-search").value = actEl.dataset.key;
         // Highlight clicked card in-place without rebuilding col2 DOM (zero flicker/lag)
         document.querySelectorAll("#nebula-col-2 .nebula-node-card").forEach((c) => {
@@ -1325,7 +1398,10 @@
     initNebulaCore();
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) stopFlows();
-      else if (el("tab-nebula").classList.contains("active")) scheduleDraw();
+      else if (el("tab-nebula").classList.contains("active")) {
+        scheduleDraw();
+        warmBoardRows();
+      }
     });
     matchMedia("(prefers-reduced-motion: reduce)").addEventListener("change",scheduleDraw);
     el("nebula-col-2").addEventListener("keydown",e=>{

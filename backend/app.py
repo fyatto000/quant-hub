@@ -351,8 +351,10 @@ def board_directory():
 
 
 @app.get("/api/market/boards/{code}")
-def board_detail(code: str, refresh: bool = False):
+def board_detail(code: str, refresh: bool = False, trend_only: bool = False):
     try:
+        if trend_only:
+            return board_service.index_trend(code, refresh)
         return board_service.detail(code, refresh)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

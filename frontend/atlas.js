@@ -175,7 +175,7 @@ window.Atlas = (() => {
     return '<svg class="micro" viewBox="0 0 72 26" aria-hidden="true"><polyline points="'+pts+'" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
   }
 
-  let chart, candle=false, period=60;
+  let chart, stockCandle=false, period=60;
   let resizeTimer;
   const observer = new ResizeObserver(() => {
     // A panel can pass through intermediate sizes when its tab or browser pane changes.
@@ -188,7 +188,7 @@ window.Atlas = (() => {
     chart?.dispose();
     chart=null;
   }
-  function plot(bars, digits) {
+  function plot(bars, digits, candle) {
     const data=bars.slice(-period);
     const dates=data.map(b=>b.date);
     const gold='#ffd38a', muted='#b7b0a1', green='#2addb4', red='#ff657e';
@@ -232,7 +232,10 @@ window.Atlas = (() => {
       }]
     },true);
   }
-  function mountChart(root,bars,digits) {
+  function mountChart(root,bars,digits,board=false) {
+    // A fresh board selection always opens K-lines without changing the
+    // preferred stock/ETF mode. Period changes retain the current mode.
+    let candle = board || stockCandle;
     if(!root || !bars.length) return;
     const controls=root.querySelector('.range');
     chart=echarts.init(root.querySelector('.quote-chart'));
@@ -242,13 +245,16 @@ window.Atlas = (() => {
         const chosen=b.dataset.days ? Number(b.dataset.days)===period : b.dataset.mode===(candle?'candle':'line');
         b.setAttribute('aria-pressed',chosen);
       });
-      plot(bars,digits);
+      plot(bars,digits,candle);
     }
     controls.onclick=e=>{
       const btn=e.target.closest('button');
       if(!btn) return;
       if(btn.dataset.days) period=Number(btn.dataset.days);
-      else candle=btn.dataset.mode==='candle';
+      else {
+        candle=btn.dataset.mode==='candle';
+        if (!board) stockCandle=candle;
+      }
       draw();
     };
     draw();
