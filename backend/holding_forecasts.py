@@ -56,13 +56,31 @@ def _pair(data, key, at, quote):
 
 
 def refresh(cfg, started):
-    from . import intraday as agent
     from .kronos_service import kronos_service
+    try:
+        return _refresh(cfg, started, kronos_service)
+    finally:
+        research_session.release_predictor_if_needed(kronos_service, batch_finished=True)
+
+
+def _refresh(cfg, started, kronos_service):
+    from . import intraday as agent
     from .market_quality import require_uncontested
     account, revision = cfg["account_id"], cfg["revision"]
     positions = agent._positions(account)
     quotes = market.quotes([x["canonical_key"] for x in positions])
     day = str(started.date())
+    # Do not let one volatile holding consume every budget-limited round.
+    # Missing pairs first, then the oldest, rotating ties between five-minute slots.
+    if positions:
+        offset = (started.hour * 12 + started.minute // 5) % len(positions)
+        positions = positions[offset:] + positions[:offset]
+        with agent.db() as c:
+            ages = {r[0]: r[1] for r in c.execute("""
+                SELECT position_id, max(created_at) FROM holding_forecasts
+                WHERE account_id=? AND revision=? AND day=? GROUP BY position_id
+            """, (account, revision, day))}
+        positions.sort(key=lambda p: ages.get(p["id"], ""))
     count = reused = 0
     notes = []
     for pos in positions:
@@ -83,7 +101,7 @@ def refresh(cfg, started):
             if usable(rows, at, quote["price"], max_age=14*60):
                 reused += 1
                 continue
-            research_session.check_memory("kronos")
+            research_session.check_memory("kronos", intraday=True)
             require_uncontested(key, day)
             data = kronos_service.resilient_forecast(key, horizons=[1,2], sample_count=12, force_refresh=True)
             if not market.fresh(quote, agent.now()):

@@ -69,13 +69,38 @@ def release_after_research():
         logging.getLogger(__name__).warning("无法回收空闲模型内存", exc_info=True)
 
 
-def check_memory(step, *, after_close=False):
+class MemoryPressure(RuntimeError):
+    """The operation has not started and may be retried within its original slot."""
+
+
+def release_predictor_if_needed(service, *, connected=True, batch_finished=False):
+    """Retain a warm worker only with headroom. Never wait for an in-flight inference."""
+    if not service.is_loaded:
+        return False
+    free = available_mb()
+    if free is not None and free < 1536:
+        return service.release_idle(0 if batch_finished else 10)
+    if batch_finished:
+        return False
+    idle_seconds = 180 if free is not None and free < 3072 else 600
+    return service.release_idle(idle_seconds if connected else 90)
+
+
+def check_memory(step, *, after_close=False, intraday=False):
     if step in ("daily_diagnostics", "adaptive_forward", "weekly_validation", "daily_evolution", "strategy_comparison", "shadow_forward", "screen", "kronos", "meta_predict", "preview"):
         free = available_mb()
+        if intraday and free is not None and free < 1024:
+            # Release only our idle model. Do not page the API or risk monitor out.
+            from .kronos_service import kronos_service
+            if kronos_service.is_loaded and kronos_service.release_idle():
+                measured = available_mb()
+                if measured is not None:
+                    free = measured
         if after_close and free is not None and free < 1024:
             _reclaim_idle_memory()
             measured = available_mb()
             if measured is not None:
                 free = measured
         if free is not None and free < 1024:
-            raise RuntimeError(f"可用物理内存仅 {free} MB，低于 1 GiB，推迟研究")
+            action = "本轮盘中评估未完成" if intraday else "推迟研究"
+            raise MemoryPressure(f"可用物理内存仅 {free} MB，低于 1 GiB，{action}")

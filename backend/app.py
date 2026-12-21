@@ -115,11 +115,11 @@ async def lifespan(_app: FastAPI):
     from . import exchange_calendar
     exchange_calendar.restore()
     async def reclaim_predictor():
-        from .research_session import present
+        from .research_session import present, release_predictor_if_needed
         while True:
-            await asyncio.sleep(30)
+            await asyncio.sleep(10 if kronos_service.is_loaded else 30)
             if kronos_service.is_loaded:
-                await asyncio.to_thread(kronos_service.release_idle, 600 if present() else 90)
+                await asyncio.to_thread(release_predictor_if_needed, kronos_service, connected=present())
 
     reclaim_task = asyncio.create_task(reclaim_predictor())
     calendar_task = asyncio.create_task(exchange_calendar.loop())

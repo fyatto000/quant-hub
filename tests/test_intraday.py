@@ -1,5 +1,6 @@
 """P17 integration tests using an isolated WAL database, fixed time and offline inputs."""
 import asyncio
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -72,6 +73,52 @@ class IntradayTests(unittest.TestCase):
         self.quote.update(quoted_at=self.at.isoformat())
         agent.tick(cfg,job,agent.schedule(self.at)[job])
         return agent.overview()
+
+    def test_missing_pairs_precede_stale_pairs_when_only_one_can_fit(self):
+        cfg = self.rolling()
+        self.run_job(cfg, "forecast")
+        self.hold(OTHER)
+        sample = self.infer.return_value
+        self.infer.side_effect = lambda key, **_: dict(sample, canonical_key=key)
+        with patch.object(research_session, "available_mb", side_effect=[2000, 400]):
+            report = self.run_job(cfg, "forecast", 15)
+        self.assertIn("1/2", report["updates"][0]["summary"])
+        self.assertEqual(self.infer.call_args.args[0], OTHER)
+        with agent.db() as c:
+            self.assertEqual(c.execute("SELECT count(DISTINCT symbol) FROM holding_forecasts").fetchone()[0], 2)
+        self.assertFalse(report["fills"])
+
+    def test_low_memory_retry_before_model_only_once_and_never_after_stop(self):
+        cfg = agent.configure(1, "auto", 6, 30, "")
+        with patch.object(agent.time, "sleep") as sleep, patch.object(agent, "model", return_value={"summary":"ok"}) as screen, \
+             patch.object(research_session, "available_mb", side_effect=[300, 1800, 1700]):
+            result = self.run_job(cfg, "model")
+            self.assertEqual(result["updates"][0]["state"], "observed")
+            screen.assert_called_once()
+            sleep.assert_called_once_with(5)
+        with patch.object(agent.time, "sleep", side_effect=lambda _:agent.stop()), \
+             patch.object(agent, "model") as screen, patch.object(research_session, "available_mb", return_value=300):
+            self.run_job(cfg, "model", 15)
+            screen.assert_not_called()
+
+    def test_low_memory_exhaustion_does_not_block_stop(self):
+        self.hold()
+        cfg = agent.configure(1, "auto", 6, 30, "")
+        with patch.object(agent.time, "sleep") as sleep, patch.object(agent, "model") as screen, \
+             patch.object(research_session, "available_mb", return_value=300):
+            result = self.run_job(cfg, "model")
+            self.assertEqual(result["updates"][0]["state"], "error")
+            self.assertEqual(sleep.call_count, 2)
+            screen.assert_not_called()
+            self.assertEqual(len(self.run_job(cfg, "risk")["fills"]), 1)
+
+    def test_fundamental_repair_only_requests_missing_positions(self):
+        self.hold(KEY)
+        self.hold(OTHER)
+        with patch("backend.portfolio_risk.classifications", return_value=({KEY:"已核验"}, set())), \
+             patch("backend.fundamentals_store.sync_pool_fundamentals") as sync:
+            agent._refresh_held_data(1)
+            sync.assert_called_once_with(symbols=[OTHER], force_refresh=True, require_industry=True)
 
     def test_rolling_profit_exit_and_reuse(self):
         cfg = self.rolling()
@@ -278,18 +325,34 @@ class IntradayTests(unittest.TestCase):
             c.execute("CREATE TABLE watchlist(canonical_key TEXT)")
         agent.configure(1, "auto", 6, 30, "")
 
+        started, release = threading.Event(), threading.Event()
+
+        def screen(*args):
+            started.set()
+            release.wait(10)
+            return {"summary": "test"}
+
         async def test_loop():
             sleep = asyncio.sleep
 
             async def fast_poll(_):
                 await sleep(.02)
 
-            with patch.object(agent.asyncio, "sleep", fast_poll), \
+            with patch.object(agent, "_refresh_held_data"), \
+                 patch.object(agent.asyncio, "sleep", fast_poll), \
                  patch.object(agent.holding_forecasts, "refresh", return_value={"summary":"ready"}) as refresh, \
-                 patch.object(agent, "model", return_value={"summary":"test"}) as model, \
+                 patch.object(agent, "model", side_effect=screen) as model, \
                  patch.object(market, "radar", return_value={"summary":"test"}) as radar:
                 task = asyncio.create_task(agent.loop())
                 try:
+                    for _ in range(100):
+                        await sleep(.03)
+                        if started.is_set() and agent.overview()["fills"]:
+                            break
+                    self.assertTrue(started.is_set())
+                    self.assertTrue(agent.overview()["fills"])
+                    refresh.assert_not_called()
+                    release.set()
                     for _ in range(100):
                         await sleep(.05)
                         status = agent.overview()
@@ -302,6 +365,7 @@ class IntradayTests(unittest.TestCase):
                     model.assert_called_once()
                     radar.assert_called_once()
                 finally:
+                    release.set()
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
 
@@ -370,7 +434,7 @@ class IntradayTests(unittest.TestCase):
                                 return_value={"active":False, "symbol_signals":{}}))
         self.enterContext(patch("backend.fundamentals_store.load_fundamentals_df", return_value=pd.DataFrame([
             dict(symbol=KEY, updated_ts=time.time(), source="test", industry="同行业", has_risk_flag=False)])))
-        validation = dict(grade="B", passed=False, reasons=["拦截"])
+        validation = dict(grade="C", passed=False, reasons=["留出验证未通过"])
         pick = dict(canonical_key=KEY, name="测试", last_close=10, last_date=DAY, rank=1,
                     score=0.8, ret_5d_pct=1, ann_vol_20d_pct=15.)
         screen = dict(as_of_date=DAY, model_type="prism_moe", pool_id="ashare_core",
@@ -388,6 +452,9 @@ class IntradayTests(unittest.TestCase):
         self.assertNotIn("qty", ideas["cards"][0])
         self.assertFalse(agent.overview()["fills"])
         self.assertFalse(agent.overview(guide=True)["desk"]["signals"])
+        self.assertIn("留出验证未通过", blocked["notes"])
+        validation.update(grade="B", passed=False, reasons=["拦截"])
+        self.assertFalse(self.scan(job="model")["orders"])
         validation.update(passed=True,reasons=[])
         row = self.scan(job="model")
         self.assertEqual(row["state"], "filled", row)

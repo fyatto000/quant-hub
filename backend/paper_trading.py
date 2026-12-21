@@ -938,6 +938,7 @@ def mark_to_market(
     auto_stop_loss: bool = False,
     force_refresh: bool = False,
     expected_trade_date: str | None = None,
+    *, retry_intraday: bool = False,
 ) -> dict[str, Any]:
     init_paper_db()
     today_str, now_iso = _today_cst()
@@ -964,8 +965,13 @@ def mark_to_market(
     if symbols_to_fetch:
         def _fetch_px(sym: str) -> tuple[str, float | None, float | None]:
             try:
-                _, _, df = fetch_daily_ohlcv(sym, lookback_days=40, force_refresh=force_refresh)
-                if not force_refresh and (
+                try:
+                    _, _, df = fetch_daily_ohlcv(sym, lookback_days=40, force_refresh=force_refresh)
+                except Exception:
+                    if not retry_intraday:
+                        raise
+                    df = None
+                if (not force_refresh or retry_intraday) and (
                     df is None
                     or df.empty
                     or df.attrs.get("fallback_bar")
@@ -1160,7 +1166,8 @@ def run_auto_quant_rebalance(
 
     # Recheck after the potentially slow screen. A failed input must not prevent independent exits.
     expected_td = _recent_trade_date_str()
-    mtm_res = mark_to_market(account_id, auto_stop_loss=False, force_refresh=True, expected_trade_date=expected_td)
+    mtm_res = mark_to_market(account_id, auto_stop_loss=False, force_refresh=True,
+                             expected_trade_date=expected_td, retry_intraday=intraday_preview and dry_run)
     snap = mtm_res["snapshot"]
     mtm_alerts = mtm_res.get("risk_alerts") or []
     acc, summary, positions = snap["account"], snap["summary"], snap["positions"]

@@ -7,6 +7,7 @@ from datetime import datetime
 import json
 import logging
 import sqlite3
+import time
 from uuid import uuid4
 
 from . import holding_forecasts, intraday_market as market, paper_trading as paper, research_session
@@ -278,7 +279,11 @@ def risk(account):
                         position_id=p["id"],position_qty=p["total_qty"],position_cost=p["avg_cost"]))
             except (ValueError, KeyError, TypeError, sqlite3.Error):
                 notes.append(f"{p['name']} · 预测无法核对，保留独立止损止盈")
-        levels.append(f"{p['name']} · 现价 {q['price']} · 止损 {sl or '未设'} · 止盈 {tp or '未设'}")
+        cost = p["avg_cost"]
+        pnl = f" · 浮动 {100*(q['price']/cost-1):+.2f}%" if cost else ""
+        gap = f"（再跌 {100*(1-sl/q['price']):.2f}%）" if sl and q["price"] > sl else ""
+        holdings[-1]["avg_cost"] = cost
+        levels.append(f"{p['name']} · 现价 {q['price']}{pnl} · 止损 {sl or '未设'}{gap} · 止盈 {tp or '未设'}")
         if reason:
             if qty > 0:
                 orders.append(dict(symbol=key,name=p["name"],side="sell",qty=qty,ref_price=q["price"],
@@ -292,8 +297,20 @@ def risk(account):
                 holdings=holdings, notes=notes+levels, orders=orders, alerts=len(notes)+len(orders), warnings=notes)
 
 
+def _refresh_held_data(account):
+    # A 24 h TTL can expire between Friday and Monday. Never replace a
+    # classification with a stub or refresh the whole stock universe here.
+    from .fundamentals_store import sync_pool_fundamentals
+    from .portfolio_risk import classifications
+    held = {p["canonical_key"] for p in _positions(account)}
+    if held:
+        groups, _ = classifications(held)
+        missing = sorted(held - groups.keys())
+        if missing:
+            sync_pool_fundamentals(symbols=missing, force_refresh=True, require_industry=True)
+
+
 def model(account, at, pool_id="ashare_core"):
-    research_session.check_memory("screen")
     plan = paper.run_auto_quant_rebalance(account_id=account, pool_id=pool_id, top_n=4,
         # The risk worker owns rolling exits and validates their batch again before a fill.
         model_type="prism_moe", dry_run=True, intraday_preview=True, allow_odd_lots=False,
@@ -303,7 +320,9 @@ def model(account, at, pool_id="ashare_core"):
     orders = list(plan["sell_plan"])
     if gate["allow_buy"] and plan["data_freshness_ok"] and plan["mtm_refreshed"]:
         orders.extend(plan["buy_plan"])
-    notes = [*plan["no_trade_reasons"][:2], *gate["reasons"][:2]]
+    notes = [*plan["no_trade_reasons"][:2], *gate["reasons"]]
+    if not gate.get("validation_passed"):
+        notes.extend(gate.get("validation_reasons") or [])
     notes.extend(f"{x['name']} · {x['reason']}" for x in plan["skipped_t1"])
     notes.extend(x["note"] for x in plan["forecast_exits"] if x.get("note"))
     notes.extend(f"{x['name']} · {x['reason']}" for x in plan["hold_diagnostics"][:6])
@@ -324,8 +343,8 @@ def schedule(at):
         return {"auction": 1}
     if phase != "live":
         return {}
-    return {"risk":minutes*2+at.second//30, "radar":minutes//5, "forecast":minutes//5,
-            "model":100 if minutes >= 14*60+50 else minutes//15}
+    return {"risk":minutes*2+at.second//30, "radar":minutes//5,
+            "model":100 if minutes >= 14*60+50 else minutes//15, "forecast":minutes//5}
 
 
 def next_model(at):
@@ -360,6 +379,37 @@ def _work(cfg, job, at):
     if job == "risk":
         return risk(account)
     if job == "model":
+        # Retry only a preflight refusal. No second plan, claim or order may
+        # be created, and the original 180 s execution deadline still applies.
+        refreshed = False
+        for delay in (0, 5, 10):
+            if delay:
+                time.sleep(delay)
+                current = now()
+                with db() as c:
+                    if (not _valid(c, cfg) or current.date() != at.date()
+                            or schedule(current).get("model") != schedule(at).get("model")
+                            or not 0 <= (current-at).total_seconds() < 60):
+                        raise RuntimeError("账户、时段或工作台已变化，取消内存重试")
+            try:
+                research_session.check_memory("screen", intraday=True)
+                if not refreshed:
+                    refreshed = True
+                    try:
+                        _refresh_held_data(account)
+                    except Exception:
+                        # The rebalance gate re-reads and rejects missing inputs.
+                        LOG.warning("持仓基本面刷新未完成，继续独立风控", exc_info=True)
+                    research_session.check_memory("screen", intraday=True)
+                break
+            except research_session.MemoryPressure:
+                if delay == 10:
+                    raise
+        with db() as c:
+            current = now()
+            if (not _valid(c,cfg) or current.date() != at.date()
+                    or schedule(current).get("model") != schedule(at).get("model")):
+                raise RuntimeError("时段或账户已变化，取消本轮评估")
         return model(account, at, cfg["pool_id"])
     if job == "morning":
         return market.morning()
@@ -552,6 +602,11 @@ async def loop():
             if not cfg["enabled"]:
                 continue
             for key,slot in due.items():
+                # Reserve the shared compute lane for the 15-minute model first.
+                # Do not consume the other job's slot until it really starts.
+                # Risk and radar continue independently even during a memory retry.
+                if key in ("forecast", "model") and ("model" in running or "forecast" in running):
+                    continue
                 identity = (cfg["revision"],at.date(),slot)
                 if key not in running and seen.get(key) != identity:
                     seen[key] = identity

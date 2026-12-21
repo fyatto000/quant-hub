@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import multiprocessing
+from multiprocessing.connection import wait
 import random
 import sys
 
@@ -45,7 +46,8 @@ def _serve(pipe):
                     torch.manual_seed(seed)
                     if gpu:
                         torch.cuda.manual_seed_all(seed)
-                pipe.send(("ok", predictor.predict_batch(**kwargs)))
+                with torch.inference_mode():
+                    pipe.send(("ok", predictor.predict_batch(**kwargs)))
                 del request, kwargs
         except (EOFError, BrokenPipeError):
             return
@@ -74,6 +76,12 @@ class PredictorProcess:
 
     def _receive(self):
         try:
+            # A Windows spawn failure can leave a duplicate pipe handle open
+            # without a child to send a response. Never hold the model lock
+            # waiting for a dead worker. Prefer a final queued OOM message.
+            ready = wait([self.pipe, self.process.sentinel])
+            if self.pipe not in ready and not self.pipe.poll():
+                raise EOFError("predictor exited")
             status, result = self.pipe.recv()
         except (EOFError, OSError) as exc:
             raise RuntimeError("Kronos 预测进程已退出，请检查可用内存") from exc

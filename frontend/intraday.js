@@ -103,8 +103,15 @@
     else if (["observed","pending"].includes(model?.state) && model.orders.some(o => o.side === "buy") && model.remaining > 0) status = "有模拟买入方案 · 以顶部盘口复核结果为准";
     else if (model) status = "当前不新增仓位 · " + (alert || (model.orders.length ? "无有效买入方案" : "未选出可买标的"));
 
+    const forecast = find("forecast");
+    const lastFill = next.fills[0];
+    const activity = lastFill ? "今日已模拟成交 " + next.fills.length + " 笔 · 最近 " +
+      clock(lastFill.created) + " " + (lastFill.side === "sell" ? "卖出" : "买入") +
+      lastFill.name + " " + lastFill.qty + units(lastFill.etf) : "今日暂无盘中模拟成交";
     put("decision", "<b>" + esc(status) + "</b>" +
-      (ideas.grade ? "<span>组合 " + esc(ideas.grade) + " 级 · 买入需 A/B 级且通过账户风控</span>" : ""));
+      (ideas.grade ? "<span>组合 " + esc(ideas.grade) + " 级 · 新买需 A/B 且通过风控，止损独立检查</span>" : "") +
+      "<span>" + esc(activity) + "</span>" +
+      (forecast?.summary ? "<span>" + esc(forecast.summary) + "</span>" : ""));
     const cards = ideas.cards || [];
     const watches = radar?.ideas?.cards || [];
     const label = item => "<b>" + esc(item.name) + "</b> <small>" + esc(item.symbol.split(":").pop()) + "</small>";
@@ -144,12 +151,15 @@
       const unit = units(isETF(h));
       const state = sold ? "已模拟卖出 " + sold.qty + unit : !live || risk.age > 45 ? "历史快照" : risk.state === "running" ? "复核中" :
         h.price == null ? "报价缺失" : !h.available ? "T+1 冻结" : signal ? "触发风控 · 请看顶部复核状态" :
-        triggered ? (risk.errors[0] || "已触线，等待复核") : "继续持有 · 卖出 0";
+        triggered ? (risk.errors[0] || "已触线，等待复核") : "未触及止损止盈线";
+      const cost = h.avg_cost > 0 && h.price > 0 ? " · 浮动 " + ((h.price/h.avg_cost-1)*100).toFixed(2) + "%" : "";
+      const gap = h.price > h.stop && h.stop > 0 ? "（再跌 " + (100*(1-h.stop/h.price)).toFixed(2) + "%）" : "";
       return "<article><div>" + label(h) + "<em>" + esc(state) + "</em></div><p>现价 " +
         esc(h.price ?? "—") + " · 持有 " + h.qty + unit + " · 可卖 " + h.available + unit +
-        "</p><p>止损 ≤ " + esc(h.stop ?? "未设") + " · 止盈 ≥ " + esc(h.target ?? "未设") + "</p>" +
+        esc(cost) + "</p><p>止损 ≤ " + esc(h.stop ?? "未设") + esc(gap) + " · 止盈 ≥ " + esc(h.target ?? "未设") + "</p>" +
         (h.pair ? "<p>1 日 " + esc(h.pair[0]) + "%　2 日 " + esc(h.pair[1]) + "%</p><p>" +
-          esc(h.forecast_note || "") + "</p>" : "") + "</article>";
+          esc(h.forecast_note || "") + "</p>" : live && risk.age <= 45 && risk.state !== "running" && !sold && !triggered && !signal && h.price != null ?
+          "<p>暂无有效双周期预测，独立止损止盈仍在检查</p>" : "") + "</article>";
     }).join("");
     put("exit", '<div class="day-pair">' + (held || "<p>暂无持仓快照</p>") + "</div>");
     el("foot").textContent = "仅限模拟 · 自动模式只执行通过风控的方案。入场需最新价、卖一价均在方案参考价 ±0.5% 内，最长 90 秒有效。持仓触及止损或止盈时复核全部可卖数量，受 T+1、冷却和每日笔数限制。";

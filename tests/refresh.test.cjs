@@ -776,6 +776,21 @@ test("intraday renders every job against real page IDs, even before the first sc
   assert.match(el("day-forecast").innerHTML,/持仓双周期 5\/5/);
   assert.match(el("day-fills").innerHTML,/暂无盘中模拟成交/);
 
+  snapshot.phase="live";
+  snapshot.fills.push({created:"2026-12-18T10:02:00+08:00",name:"测试标的",symbol:"XSHG:688256",
+    qty:38,side:"sell",etf:false,fill_price:906.28,order_id:12});
+  snapshot.updates.push({job:"risk",state:"observed",age:10,stamp:"2026-12-18T10:03:00+08:00",
+    summary:"持仓报价 1/1",orders:[],notes:[],fills:[],errors:[],
+    holdings:[{name:"测试ETF",symbol:"XSHE:159928",qty:1000,available:1000,
+               avg_cost:0.7506,price:0.725,stop:0.712,target:0.825}]});
+  el("day-open").onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(el("day-decision").innerHTML,/最近 10:02:00 卖出测试标的 38股/);
+  assert.match(el("day-exit").innerHTML,/浮动 -3.41%/);
+  assert.match(el("day-exit").innerHTML,/再跌 1.79%/);
+  assert.match(el("day-exit").innerHTML,/暂无有效双周期预测/);
+  assert.doesNotMatch(el("day-exit").innerHTML,/继续持有/);
+
   // Reproduce the settings submission path without POSTing to a real account.
   context.showConfirmModal=async()=>true;
   el("paper-account-select").selectedOptions=[{textContent:"测试账户"}];

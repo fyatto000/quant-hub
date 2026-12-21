@@ -103,6 +103,20 @@ class PaperGateTests(unittest.TestCase):
             self.assertAlmostEqual(marked["snapshot"]["positions"][0]["last_price"], 10.2)
             self.assertFalse(marked["risk_alerts"])
 
+    def test_intraday_forced_mark_retries_without_certifying_fallback_bars(self):
+        self.hold(10.)
+        stale = pd.DataFrame([dict(date=DAY, high=10., close=7.)])
+        stale.attrs["fallback_bar"] = True
+        fresh = pd.DataFrame([dict(date=DAY, high=10.5, close=10.2)])
+        kwargs = dict(force_refresh=True, expected_trade_date=DAY, retry_intraday=True)
+        with patch.object(paper, "fetch_daily_ohlcv", side_effect=[OSError(),(None,None,fresh)]):
+            self.assertEqual(paper.mark_to_market(1, **kwargs)["refreshed_symbols"], [SYM])
+        with patch.object(paper, "fetch_daily_ohlcv", return_value=(None,None,stale)) as get:
+            marked = paper.mark_to_market(1, **kwargs)
+            self.assertEqual(get.call_count, 2)
+            self.assertFalse(marked["refreshed_symbols"])
+            self.assertFalse(marked["risk_alerts"])
+
     def test_peak_ignores_buy_day_high_and_stale_auto_stop(self):
         self.hold(10.2, locked=True)
         bars = pd.DataFrame([dict(date=DAY, high=15., close=10.2)])
