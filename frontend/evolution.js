@@ -114,6 +114,9 @@
         '<p>自 '+esc(live.start)+' 起 · 跟随组合 '+pct(live.managed)+' · 基准 '+pct(live.returns.reference)+' · 候选 '+pct(live.returns.candidate)+' · 候选最大回撤 '+pct(live.drawdown)+'</p>'+
         '<p>扩展池行业映射 '+esc(live.industry?.mapped)+'/'+esc(live.industry?.total)+' · 前瞻至少 12 期再评估切换，仅限影子组合。'+esc(live.latest?.reason||"")+'</p>'+cards+'</div></details>';
     }
+    const profit=r.steps.profit_research?.summary;
+    if (profit?.lanes) html+='<details class="evo-research"><summary>分池研究 · '+esc(profit.action)+'</summary>'+
+      profitPanel({paired:profit,daily:r.steps.daily_evolution?.summary})+'</details>';
     const d=r.steps.daily_diagnostics?.summary;
     if (d?.versions) {
       const versions=d.versions.map(v=>'<p>'+esc(v.id)+' · '+(v.paused ? esc(v.paused) :

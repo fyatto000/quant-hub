@@ -94,3 +94,20 @@ body:has(#evo-dialog[open]) {overflow:hidden}
 .ops-year strong {font-weight:500}
 .evo-research td {overflow-wrap:anywhere}
 @media(max-width:600px){.evo-foot{flex-wrap:wrap}.evo-foot span{flex-basis:100%}}
+
+.profit-panel { border:1px solid #cda75a44; border-radius:16px; padding:16px; margin:14px 0;
+  background:linear-gradient(115deg,#dca54d0b,transparent 60%),#100f0dde; font-size:13px; line-height:1.6; text-align:left }
+.profit-panel header { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; color:#f0d99b; font-weight:600 }
+.profit-panel>header { font-size:16px; padding:6px 0 }
+.profit-panel small { display:block; color:#c3b69d; font-size:12px; font-weight:400; overflow-wrap:anywhere }
+.profit-panel p { color:#e7dfce; margin:8px 0; overflow-wrap:anywhere }
+.profit-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(245px,100%),1fr)); gap:10px; margin:10px 0 }
+.profit-grid.paired { grid-template-columns:repeat(auto-fit,minmax(min(330px,100%),1fr)) }
+.profit-grid article { min-width:0; padding:13px; background:linear-gradient(135deg,#fff3cc09,#19171475); border:1px solid #eed6a126; border-radius:12px; transition:border-color .2s ease }
+.profit-grid article:hover { border-color:#e6bd6e80 }
+.profit-grid header b { color:#ffda8d; background:#d9a44616; border-radius:6px; padding:1px 8px }
+.profit-panel table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; font-size:12px; margin:10px 0 }
+.profit-panel caption { text-align:left; padding:7px 0; color:#efd396 }
+.profit-panel :is(th,td) { text-align:right; padding:5px; border-bottom:1px solid #d6ae691f; color:#ddcfb8 }
+.profit-panel :is(th,td):first-child { text-align:left }
+.profit-panel .rs-scroll { overflow-x:auto }

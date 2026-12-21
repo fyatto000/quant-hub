@@ -904,3 +904,19 @@ test("watchlist sparkline is reused only until its history changes", () => {
   assert.match(quote.className,/down/);
   assert.equal(quote.title,"2026-12-21");
 });
+
+test("P22 separates grades and escapes notes from shadow and account records", () => {
+  const {run,context} = loadPage();
+  const r={grade:"C",icir:.12,excess:-1,hold:2,dsr:.2,starts:{positive:2},reasons:["<unsafe>"]};
+  context.diag={weekly:{day:"2026-12-21",grade:"C"},gates:[{pool:"mixed_all",grade:"D",reasons:["<bad>"]}],
+    paired:{version:"v1",day:"2026-12-21",expansion:{etf_core:{size:80,target:80,screened:71,source:"初筛"}},
+    lanes:{etf_core:{ratings:{candidate:r,reference:r},returns:{candidate:1,reference:2},samples:0,wins:0,invested:0,
+     frozen:"2026-12-21",due:"2026-12-29",targets:[],reason:"<danger>",regime:"防御"}}}};
+  const html=run("profitPanel(diag)");
+  assert.match(html,/股票＋ETF · PRISM/);
+  assert.match(html,/周度融合/);
+  assert.match(html,/2\/5/);
+  assert.match(html,/仅影子研究/);
+  assert.doesNotMatch(html,/<bad>|<unsafe>|<danger>|NaN|undefined/);
+  assert.equal(run("profitPanel(null)"),"");
+});

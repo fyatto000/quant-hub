@@ -137,12 +137,18 @@ def _mark(book, data, day):
                         event["blocked"].append(key)
                     continue
                 allocated = plan["initial"] * plan["target"] / len(picks)
+                # P22 can only shrink a frozen slot. Never redistribute unused cash.
+                if "fraction" in pick:
+                    share = pick["fraction"]
+                    if not 0 <= share <= 1 / len(picks):
+                        raise ValueError("影子权重超过单槽预算")
+                    allocated = plan["initial"] * plan["target"] * share
                 if allocated:
                     plan["invested"] = True
                     plan["cash"] -= allocated
                     positions[key] = allocated * q["close"] / (q["open"] * (1 + fee))
             elif key in positions:
-                if due or plan["stop"]:
+                if due or plan["stop"] or key in cycle.get("exit_next", {}):
                     if q and q["open"] > q["prev"] * (2 - pick["limit"]):
                         plan["cash"] += positions.pop(key) * q["open"] / q["prev"] * (1 - fee)
                         event["exits"].setdefault(mode, []).append(key)

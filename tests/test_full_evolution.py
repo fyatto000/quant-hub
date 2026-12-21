@@ -81,6 +81,22 @@ class EvolutionTests(TestCase):
         picks = [dict(canonical_key=str(n)) for n in range(6)]
         self.assertEqual(autonomy.targets(["1","9"],dict(picks=picks)),list("012349"))
 
+    def test_p22_repair_only_adds_paired_research(self):
+        from backend import autonomy
+        day = str(self.now.date())
+        self.run_at(scheduled=True)
+        old = full.report(day)
+        old.pop("p22")
+        old["selected"].remove("profit_research")
+        old["ledger"].pop("profit_research")
+        old["steps"].pop("profit_research")
+        ops._write_meta_json("p16:"+day,old)
+        self.assertTrue(autonomy.needs_update(day))
+        self.effects.clear()
+        self.run_at(5,scheduled=True)
+        self.assertEqual(self.effects,["profit_research"])
+        self.assertFalse(autonomy.needs_update(day))
+
     def test_upgrade_only_rebuilds_diagnostics_and_shadow(self):
         from backend import autonomy
         day = "2026-12-16"

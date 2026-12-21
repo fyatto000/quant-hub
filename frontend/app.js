@@ -5926,11 +5926,56 @@ function connectResearchSession() {
   });
 }
 
-const researchTasks = {daily_diagnostics:"前瞻版本与每日诊断",adaptive_forward:"股票与 ETF 前瞻对照",weekly_validation:"每周滚动与融合验证",events:"政策与传闻",global:"全球市场",attribution:"归因与校准",reflection:"AI 错题反思",
+const researchTasks = {profit_research:"分池盈利验证",daily_diagnostics:"前瞻版本与每日诊断",adaptive_forward:"股票与 ETF 前瞻对照",weekly_validation:"每周滚动与融合验证",events:"政策与传闻",global:"全球市场",attribution:"归因与校准",reflection:"AI 错题反思",
   screen:"量化选股与回测",conditions:"多条件选股",kronos:"Kronos 多周期入库",meta_predict:"五维预测入库",
   analysis:"AI 综合研判",preview:"调仓预览",paper_execute:"模拟买卖",market_quality:"行情核验",sentiment:"收盘情绪",settle_review:"复盘结算",meta_evolve:"五维进化",
   daily_evolution:"每日研究",strategy_comparison:"策略对照",shadow_forward:"影子记账",
   paper_mtm:"持仓估值",monitor_scan:"监控扫描",auto_backup:"数据备份"};
+
+function profitPanel(d) {
+  if (!d) return "";
+  const esc = value => escapeHtml(String(value ?? "—"));
+  const pct = v => Number.isFinite(v) ? esc(v.toFixed(2))+"%" : "—";
+  const money = v => Number.isFinite(v) ? esc(v.toLocaleString("zh-CN",{minimumFractionDigits:2, maximumFractionDigits:2})) : "—";
+  const pool = k => ({mixed_all:"股票＋ETF",ashare_core:"核心股票",etf_core:"ETF",ashare_broad:"百股池"})[k] || k;
+  const a=d.account || {}, run=d.paired, week=d.weekly, scan=d.scan;
+  const card = (label, g) => `<article><header>${esc(label)}<b>${esc(g.grade || "待评")}</b></header>
+    <small>${esc(g.day)}</small><p>${esc(g.reasons?.join(" · ") || (g.allowed ? "本次买入许可通过，仍需逐笔复核" : "暂无拦截明细"))}</p></article>`;
+  const actual=(d.gates || []).map(g=>card(pool(g.pool)+" · PRISM",g)).join("");
+  const lanes=Object.entries(run?.lanes || {}).map(([key,l])=>{
+    const r=l.ratings.candidate, b=l.ratings.reference, x=run.expansion[key];
+    const fields=[["样本外 ICIR",r.icir,b.icir],["样本外年化超额",pct(r.excess),pct(b.excess)],
+      ["留出年化超额",pct(r.hold),pct(b.hold)],["DSR",pct(r.dsr*100),pct(b.dsr*100)],
+      ["留出跑赢起点",r.starts.positive+"/5",b.starts.positive+"/5"],
+      ["前瞻净收益",pct(l.returns.candidate),pct(l.returns.reference)]];
+    const exits=Object.entries(l.pending || {}).map(([s,e])=>s+" "+e.reason+" · 等待可成交开盘");
+    const last=(l.exits || []).map(e=>e.executed+" "+e.symbol+" "+e.reason);
+    return `<article><header>${esc(pool(key))} · ${esc(l.regime)}<b>${esc(l.selected==="candidate"?"影子候选":"影子基准")}</b></header>
+      <p>已结算 ${esc(l.samples)} 期 · 近 12 期跑赢 ${esc(l.wins)} 期 / 有仓 ${esc(l.invested)} 期</p>
+      <table><thead><tr><th>同池排序验证</th><th>候选 ${esc(r.grade)}</th><th>PRISM ${esc(b.grade)}</th></tr></thead>
+      <tbody>${fields.map(row=>"<tr>"+row.map(v=>"<td>"+esc(v)+"</td>").join("")+"</tr>").join("")}</tbody></table>
+      <p>${esc(r.reasons.join(" · ") || (l.review?"历史条件通过，仍需独立前瞻检验":"留出收益、起点稳定性或样本量未通过复核"))}</p>
+      <small>影子跟随收益 ${pct(l.managed)} · 候选双倍成本 ${pct(l.stress)} · 60 / 120 日回撤 ${pct(l.dd60)} / ${pct(l.dd120)}</small>
+      <p>${esc(l.paused || ("冻结 "+l.frozen+" → "+l.due+" · 组内预算 "+pct(l.allocation)))} · ${esc(l.reason)}</p>
+      ${l.targets.map(t=>"<small>"+esc(t.symbol)+"　"+pct(t.weight)+"　"+esc(t.reasons.join(" · "))+"</small>").join("")}
+      <p>${esc([...exits,...last].join(" · ") || "尚无提前退出记录")}</p>
+      <small>${key==="ashare_core"?"有行业记录 "+esc(l.coverage.industry_days)+"/"+esc(l.bars)+" 日 · 基本面待核 "+esc(l.unverified)+" 只<br>":""}
+      扩展目录 ${esc(x.size)}/${esc(x.target)} · 初筛 ${esc(x.screened)} 只 · ${esc(x.source)}</small></article>`;
+  }).join("");
+  const loss=(a.items || []).slice(0,5).map(t=>`<tr><td>${esc(t.name)}</td><td>${t.held?"持有":"已平仓"}</td>
+    <td>¥${money(t.pnl)}</td><td>${t.held ? esc(t.price)+" / "+esc(t.stop) : "—"}</td></tr>`).join("");
+  return `<section class="profit-panel"><header><b>盈利能力诊断</b><small>P22　仅影子研究 · 不下单</small></header>
+    ${d.issue ? "<p>"+esc(d.issue)+"</p>" : ""}
+    <p>${esc(d.daily?.day || "最近进化")} · ${esc(d.daily?.action || "等待当日研究")} · 正式晋升 ${esc(d.daily?.promoted)}</p>
+    <div class="profit-grid">${actual}${week?.day?card("周度融合 · 仅研究",week):""}</div>
+    ${scan?.stamp ? "<p>上次盘中评估 "+esc(scan.stamp)+" · "+esc(scan.summary || scan.state)+"</p><small>"+esc(scan.notes.join(" · "))+"</small>" : ""}
+    ${a.issue?"<p>"+esc(a.issue)+"</p>":loss?`<div class="rs-scroll"><table><caption>模拟账户 #${esc(a.account)} · 合计 ¥${money(a.total)} · 最大单项占亏损合计 ${pct(a.concentration)}</caption>
+    <thead><tr><th>按盈亏升序 · 前五</th><th>状态</th><th>含费损益</th><th>账面价 / 止损线</th></tr></thead><tbody>${loss}</tbody></table></div>`:""}
+    <header><b>分池前瞻对照</b><small>${run?esc(run.day)+" · 版本 "+esc(run.version):"等待首次盘后验证"}</small></header>
+    ${run?.reset?"<p>协议或因子发生变化，已归档旧版，独立重新计期。</p>":""}
+    <div class="profit-grid paired">${lanes}</div>
+    <small>历史评级仅衡量同池排序。切换影子候选还需 A/B、DSR ≥ 50%、留出超额为正且 5 个起点至少 3 个跑赢、至少 12 期前瞻及回撤与成本检验。扩展目录只作筛查，不参与本期评级。</small></section>`;
+}
 
 function researchStatusHtml(d) {
   const esc = v => escapeHtml(String(v ?? "—"));
@@ -5962,6 +6007,7 @@ function researchStatusHtml(d) {
   return `<div class="rs-head"><b>自动研究 · ${esc(states[d.state])}</b><span>${esc(next)}（北京时间）</span></div>
     <div class="rs-caption">${d.interface_only?"仅工作台打开时":"后端运行时"} · 最近完整执行 ${esc(d.last_success || "暂无")} · 影子账本 ${esc(shadow.day || "待建立")}
     ${shadow.rollback ? " · 已回滚 "+esc(shadow.rollback.reason) : shadow.day ? " · 暂停 "+Number(shadow.paused)+" 组" : ""}</div>
+    ${profitPanel(d.profit)}
     <div class="rs-pairs">${rows}</div>
     ${d.issues.length ? `<div class="rs-warn">${d.issues.map(esc).join("　·　")}</div>` : ""}
     <details class="lab-method"><summary>运行记录与统计口径 · ${d.recent.length} 次</summary>

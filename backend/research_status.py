@@ -150,7 +150,8 @@ def overview(cfg, now=None):
         next_day += timedelta(days=1)
     while cfg["weekdays_only"] and not is_session(next_day):
         next_day += timedelta(days=1)
-    return {"state": state, "expected": str(expected), "interface_only": cfg.get("interface_only", False),
+    from .profit_report import overview as profit_overview
+    return {"profit": profit_overview(), "state": state, "expected": str(expected), "interface_only": cfg.get("interface_only", False),
             "time": cfg["run_time"], "next_day": str(next_day) if cfg["enabled"] and next_day.year in CLOSURES else None,
             "current": progress.get("current"), "retry_at": progress.get("retry_at"),
             "last_success": cfg["last_run_date"], "pairs": pairs, "shadow": shadow,
