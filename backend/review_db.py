@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -39,8 +41,8 @@ def _connect() -> sqlite3.Connection:
     return conn
 
 
-def init_db() -> None:
-    with _connect() as conn:
+def init_db(connection: sqlite3.Connection | None = None) -> None:
+    with (connection if connection is not None else _connect()) as conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS predictions (
@@ -100,6 +102,18 @@ def init_db() -> None:
             )
             """
         )
+        # Keep non-tradable collections out of every stock/ETF consumer,
+        # including workflows which read the watchlist table directly.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS board_watchlist (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                canonical_key TEXT NOT NULL UNIQUE,
+                code TEXT NOT NULL,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
         seeded = conn.execute(
             "SELECT value FROM app_meta WHERE key = 'watchlist_seeded'"
         ).fetchone()
@@ -643,21 +657,72 @@ def get_review_summary(
     }
 
 
+@contextmanager
+def _watch_db():
+    with closing(_connect()) as conn:
+        init_db(conn)
+        with conn:
+            yield conn
+
+
 def list_watchlist() -> list[dict[str, Any]]:
-    init_db()
-    with _connect() as conn:
+    with _watch_db() as conn:
         rows = conn.execute(
             "SELECT canonical_key, code, name, created_at FROM watchlist ORDER BY id ASC"
         ).fetchall()
     return [dict(r) for r in rows]
 
 
+def list_board_watchlist() -> list[dict[str, Any]]:
+    with _watch_db() as conn:
+        rows = conn.execute("""
+            SELECT canonical_key, code, name, kind, created_at
+            FROM board_watchlist ORDER BY id DESC
+        """).fetchall()
+    return [dict(row, type="board") for row in rows]
+
+
+def _board_code(symbol: str) -> str | None:
+    raw = symbol.strip().upper()
+    code = raw.removeprefix("TDX:")
+    if re.fullmatch(r"88[01][0-9]{3}", code):
+        return code
+    if raw.startswith("TDX:"):
+        raise ValueError("板块代码无效")
+    return None
+
+
+def _save_board(code: str) -> dict[str, Any]:
+    from . import board_service
+    # Saving does not depend on live member quotes or a working K-line source.
+    entry = board_service._catalog().get("boards", {}).get(code)
+    if not entry and code in board_service.FEATURED:
+        name, kind = board_service.FEATURED[code][:2]
+        entry = dict(name=name, kind=kind)
+    if not entry:
+        raise ValueError("未找到通达信板块，请刷新板块目录后重试")
+    key = "TDX:" + code
+    with _watch_db() as conn:
+        conn.execute("""
+            INSERT INTO board_watchlist (canonical_key, code, name, kind, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(canonical_key) DO UPDATE SET name=excluded.name, kind=excluded.kind
+        """, (key, code, entry["name"], entry["kind"], datetime.now(CST).isoformat(timespec="seconds")))
+        row = conn.execute("""
+            SELECT canonical_key, code, name, kind, created_at
+            FROM board_watchlist WHERE canonical_key=?
+        """, (key,)).fetchone()
+    return dict(row, type="board")
+
+
 def add_watchlist_item(symbol: str, name: str | None = None) -> dict[str, Any]:
-    init_db()
+    code = _board_code(symbol)
+    if code:
+        return _save_board(code)
     parsed = parse_symbol(symbol)
     resolved_name = (name or "").strip() or KNOWN_SYMBOL_NAMES.get(parsed.code) or resolve_chinese_name(parsed)
     now_iso = datetime.now(CST).isoformat(timespec="seconds")
-    with _connect() as conn:
+    with _watch_db() as conn:
         conn.execute(
             """
             INSERT INTO watchlist (canonical_key, code, name, created_at)
@@ -680,8 +745,13 @@ def add_watchlist_item(symbol: str, name: str | None = None) -> dict[str, Any]:
 
 
 def remove_watchlist_item(symbol: str) -> dict[str, Any]:
-    init_db()
     raw = symbol.strip()
+    board = _board_code(raw)
+    if board:
+        key = "TDX:" + board
+        with _watch_db() as conn:
+            cur = conn.execute("DELETE FROM board_watchlist WHERE canonical_key = ?", (key,))
+        return {"removed": bool(cur.rowcount), "canonical_key": key}
     try:
         parsed = parse_symbol(raw)
         key = parsed.canonical_key
@@ -689,10 +759,10 @@ def remove_watchlist_item(symbol: str) -> dict[str, Any]:
     except ValueError:
         key = raw.upper()
         code = raw
-    with _connect() as conn:
+    with _watch_db() as conn:
         cur = conn.execute(
-            "DELETE FROM watchlist WHERE canonical_key = ? OR code = ?",
-            (key, code),
+            "DELETE FROM watchlist WHERE canonical_key = ? OR (code = ? AND ?)",
+            (key, code, ":" not in raw),
         )
         conn.commit()
     return {"removed": bool(cur.rowcount), "canonical_key": key}

@@ -69,3 +69,14 @@ body:has(#board-view[open]) {overflow:hidden}
   #btn-boards {right:3px;padding:3px 5px;font-size:11px}
   #bv-breadth small {font-size:9px}
 }
+
+#board-watchlist[hidden], :is(#btn-board-detail,#btn-quick-paper-buy,#btn-kronos,#btn-run-agent)[hidden] { display:none }
+#board-watchlist { border-top:1px solid #dbb77326; padding-bottom:4px }
+.board-watch-label { flex:none; color:var(--gold); font-size:12px; margin-right:4px }
+#board-watchlist .chip-main small { color:#bfae89; font-variant-numeric:tabular-nums }
+#bv-watch { white-space:nowrap }
+#bv-watch[aria-pressed="true"] { color:#ffda8d; border-color:#dfb76488; background:#d9a4461a }
+@media(max-width:560px) {
+  .bv-header h2 { font-size:15px }
+  .bv-header .btn { font-size:12px; padding:6px }
+}

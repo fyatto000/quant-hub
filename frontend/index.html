@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="/static/style.css?v=stable2" />
   <link rel="stylesheet" href="/static/terminal.css?v=idle2" />
   <link rel="stylesheet" href="/static/liquid.css?v=idle4" />
-  <link rel="stylesheet" href="/static/boards.css?v=boards-1" />
+  <link rel="stylesheet" href="/static/boards.css?v=board-watch1" />
   <link rel="stylesheet" href="/static/evolution.css?v=p23-layout" />
   <link rel="stylesheet" href="/static/intraday.css?v=desk2" />
   <script src="/static/motion.js?v=stable2" defer></script>
@@ -165,6 +165,7 @@
         <button id="btn-batch-kronos-watch" class="btn btn-amber btn-xs" type="button" title="一键对全部自选运行 Kronos GPU 1/2/3/5 天预测并自动锁定入库">全自选1/2/3/5天入库</button>
         <label class="bento-check-pill" style="font-size:11px;padding:3px 8px;white-space:nowrap;" title="勾选后用最新行情重新预测并覆盖今日已入库的同周期 Kronos 记录（不影响 AI 研判记录）"><input id="opt-batch-overwrite" type="checkbox" /> 覆盖今日旧Kronos</label>
         <div id="watchlist-bar" class="watchlist" tabindex="0"></div>
+        <div id="board-watchlist" class="watchlist" aria-label="自选板块" tabindex="0" hidden></div>
       </div>
 
       <div class="workbench-grid">
@@ -175,6 +176,7 @@
               <div class="title-row">
                 <h2 id="active-title">XSHG:600519 贵州茅台</h2>
                 <button id="btn-toggle-watch" class="btn btn-secondary btn-xs" type="button" title="加入或移出顶部自选栏">☆ 加入自选</button>
+                <button id="btn-board-detail" class="btn btn-secondary btn-xs" type="button" hidden>板块成分</button>
                 <button id="btn-quick-paper-buy" class="btn btn-secondary btn-xs" type="button" title="一键带入 Phase 5 A股 T+1 模拟盘">模拟买入</button>
                 <button id="btn-live-refresh" class="btn btn-secondary btn-xs" type="button" title="立即强制拉取当前标的最新盘中行情">刷新</button>
                 <button id="btn-live-toggle" class="btn btn-secondary btn-xs" type="button" title="交易时段 (09:25-11:35 / 12:55-15:05) 每30秒自动静默刷新当前行情">盘中自动刷新: 开</button>
@@ -1690,6 +1692,7 @@
     <header class="bv-header">
       <h2 id="board-heading">板块行情</h2>
       <span class="muted" id="bv-source">通达信板块目录</span>
+      <button type="button" class="btn btn-secondary" id="bv-watch" aria-pressed="false" disabled>☆ 加入自选</button>
       <button type="button" class="btn btn-amber" id="bv-open-kline">📈 工作台K线</button>
       <button type="button" class="btn btn-secondary" id="bv-refresh">刷新行情</button>
       <button type="button" class="btn" id="bv-close" aria-label="关闭板块行情">✕</button>
@@ -1723,11 +1726,11 @@
       </main>
     </div>
   </dialog>
-  <script src="/static/app.js?v=p23-layout"></script>
-  <script src="/static/boards.js?v=boards-2"></script>
+  <script src="/static/app.js?v=board-watch1"></script>
+  <script src="/static/boards.js?v=board-watch1"></script>
   <script src="/static/evolution.js?v=p23"></script>
   <script src="/static/trade-reference.js?v=desk1"></script>
   <script src="/static/intraday.js?v=desk3"></script>
-  <script src="/static/nebula_ui.js?v=desktop5"></script>
+  <script src="/static/nebula_ui.js?v=board-watch1"></script>
 </body>
 </html>

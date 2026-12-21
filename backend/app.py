@@ -83,6 +83,7 @@ from .review_db import (
     get_review_summary,
     init_db,
     list_watchlist,
+    list_board_watchlist,
     record_prediction,
     remove_watchlist_item,
     settle_due_predictions,
@@ -366,7 +367,7 @@ class WatchlistAddRequest(BaseModel):
 
 @app.get("/api/watchlist")
 def watchlist_list():
-    return {"items": list_watchlist()}
+    return {"items": list_watchlist(), "boards": list_board_watchlist()}
 
 
 @app.post("/api/watchlist")
@@ -375,13 +376,16 @@ def watchlist_add(req: WatchlistAddRequest):
         item = add_watchlist_item(req.symbol, req.name)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"item": item, "items": list_watchlist()}
+    return {"item": item, **watchlist_list()}
 
 
 @app.delete("/api/watchlist/{symbol:path}")
 def watchlist_delete(symbol: str):
-    res = remove_watchlist_item(symbol)
-    return {**res, "items": list_watchlist()}
+    try:
+        res = remove_watchlist_item(symbol)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {**res, **watchlist_list()}
 
 
 @app.post("/api/agent/stream")

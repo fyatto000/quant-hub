@@ -422,7 +422,7 @@
     const metaCount = (s.metaOverview?.forecasts || []).length;
 
     const hubs = [
-      { id: "watchlist", title: "自选标的", sub: "WATCHLIST", count: (s.watchlist || []).length },
+      { id: "watchlist", title: "自选标的", sub: "WATCHLIST", count: ((s.watchlist || []).length + (s.boardWatchlist || []).length) },
       { id: "sentiment", title: "情绪梯队", sub: "SENTIMENT", count: sentTemp === "--" ? "--" : `${sentTemp}°` },
       { id: "alpha", title: "自进化算法", sub: "META-ALPHA", count: metaCount },
       { id: "factors", title: "量化因子", sub: "FACTORS", count: factors.length || activeFactors },
@@ -484,7 +484,7 @@
     const esc = q.escapeHtml;
 
     if (uiState.activeHub === "watchlist") {
-      const list = s.watchlist || [];
+      const list = [...(s.boardWatchlist || []), ...(s.watchlist || [])];
       const key = s.symbolLoading ? s.loadingKey : s.canonicalKey;
       const picked = list.find(w=>w.canonical_key===key || w.code===key);
       const curSel = picked?.canonical_key || key;
@@ -494,8 +494,8 @@
         ? list.map(w=>`
           <div class="nebula-node-card quote-row ${w.canonical_key===curSel?'active':''}"
               data-act="select-watch" role="button" tabindex="0" title="${esc(w.name)}" data-key="${esc(w.canonical_key)}">
-            <span class="quote-name"><b>${esc(w.name)}</b><small>${esc(w.code)}</small></span>
-            <div class="quote-data"><span>—</span></div>
+            <span class="quote-name"><b>${esc(w.name)}</b><small>${w.type==="board"?"板块 · ":""}${esc(w.code)}</small></span>
+            <div class="quote-data"><span>${w.type==="board"?"板块行情 →":"—"}</span></div>
             <div class="row-tools">
               <span class="drag-grip" title="拖动卡片">⠿</span>
               <button data-act="del-watch" data-key="${esc(w.canonical_key)}" title="从自选移除" aria-label="移除${esc(w.name)}">${Atlas.icon('close')}</button>
@@ -535,7 +535,7 @@
           <strong>${format(last?.close)}</strong>
           <span class="${dir}">${diff>0?'+':''}${format(diff)}　${ratio===null?'':q.fmtPct(ratio)}</span>
         </div>
-        <div class="quote-stamp">${last ? esc(last.date) + "　·　" + (s.isIndex ? "指数日线" : "前复权日线") : "—"}</div>
+        <div class="quote-stamp">${last ? esc(last.date) + "　·　" + (key?.startsWith("TDX:") ? "板块日线" : s.isIndex ? "指数日线" : "前复权日线") : "—"}</div>
         <div class="range">
           ${[20,60,120,180].map(d=>`<button data-days="${d}">${d}日</button>`).join('')}
           <span></span>
@@ -549,7 +549,8 @@
         </div>
         ${f ? `<div class="prediction">Kronos 上涨概率 ${(f.up_probability*100).toFixed(1)}% · 预期收益 ${q.fmtPct(f.expected_return_pct)}</div>`:''}
         <div class="quote-actions">
-          <button class="btn btn-primary" data-act="go-kronos" ${!last?'disabled':''}>${Atlas.icon('spark')}Kronos 预测</button>
+          ${key?.startsWith("TDX:") ? `<button class="btn btn-primary" data-act="select-watch" data-key="${esc(key)}">板块成分</button>` :
+            `<button class="btn btn-primary" data-act="go-kronos" ${!last?'disabled':''}>${Atlas.icon('spark')}Kronos 预测</button>`}
           <button class="btn btn-secondary" data-act="go-workbench">${Atlas.icon('candle')}专业图表</button>
           <button class="btn btn-secondary" data-act="open-ai-drawer" aria-label="AI 研判" title="AI 研判">AI</button>
         </div>
@@ -1114,6 +1115,7 @@
         }).catch(err=>q.showNoticeModal(String(err)));
       } else if (act === "select-watch") {
         const selectedKey = actEl.dataset.key;
+        if (selectedKey.startsWith("TDX:")) return window.boardView.open(selectedKey.slice(4));
         if (el("symbol-search")) el("symbol-search").value = actEl.dataset.key;
         // Highlight clicked card in-place without rebuilding col2 DOM (zero flicker/lag)
         document.querySelectorAll("#nebula-col-2 .nebula-node-card").forEach((c) => {
@@ -1224,7 +1226,7 @@
         </div>
         <div class="modal-stat-card">
           <div class="title">持久化自选与因子库</div>
-          <div class="val">${(s.watchlist || []).length} 自选 · ${actFac} 活跃因子</div>
+          <div class="val">${((s.watchlist || []).length + (s.boardWatchlist || []).length)} 自选 · ${actFac} 活跃因子</div>
           <div class="muted">共 ${(s.factors || []).length} 个版本化因子 · SQLite WAL 存储</div>
         </div>
         <div class="modal-stat-card">

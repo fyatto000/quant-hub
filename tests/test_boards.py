@@ -31,6 +31,40 @@ class BoardTests(unittest.TestCase):
         self.boards = sample()
         b._save(b.CATALOG, dict(boards=self.boards, version=b.VERSION, ts=time.time()))
 
+    def test_board_watchlist_persists_without_changing_predictable_symbols(self):
+        from backend import app as server, review_db as db
+        from fastapi.testclient import TestClient
+        self.enterContext(patch.multiple(db, DATA_DIR=b.ROOT, DB_PATH=b.ROOT/"test.db"))
+        client = TestClient(server.app)
+        stocks = db.list_watchlist()
+        self.assertTrue(stocks)
+        self.assertEqual(client.get("/api/watchlist").json()["boards"], [])
+        with patch.object(b, "detail", side_effect=AssertionError), patch.object(
+                b, "board_daily_history", side_effect=AssertionError):
+            for code in [*self.boards, "880656", "881321"]:
+                result = client.post("/api/watchlist",json={"symbol":"TDX:"+code,"name":"untrusted"})
+                self.assertEqual(result.status_code,200)
+                item = result.json()["item"]
+                self.assertEqual(item["canonical_key"],"TDX:"+code)
+                self.assertEqual(item["type"],"board")
+                self.assertNotEqual(item["name"],"untrusted")
+                self.assertEqual(result.json()["items"],stocks)
+            saved = client.post("/api/watchlist",json={"symbol":"tdx:880656"}).json()
+            self.assertEqual(saved["item"]["name"],"CPO概念")
+            self.assertEqual(len(saved["boards"]),len(self.boards)+2)
+            self.assertEqual(db.list_watchlist(),stocks)
+            self.assertEqual(client.post("/api/watchlist",json={"symbol":"880656"}).json()["boards"],saved["boards"])
+        with patch.object(b,"_catalog",return_value={}):
+            self.assertEqual(TestClient(server.app).get("/api/watchlist").json()["boards"],saved["boards"])
+            for code in ("TDX:123456","TDX:880999","TDX:880656:extra"):
+                self.assertEqual(client.post("/api/watchlist",json={"symbol":code}).status_code,400)
+            self.assertEqual(client.delete("/api/watchlist/TDX%3A000001").status_code,400)
+            res = client.delete("/api/watchlist/TDX%3A880656").json()
+            self.assertTrue(res["removed"])
+            self.assertEqual(res["boards"],[x for x in saved["boards"] if x["code"]!="880656"])
+            self.assertFalse(client.delete("/api/watchlist/880656").json()["removed"])
+            self.assertEqual(db.list_watchlist(), stocks)
+
     def test_block_layout_and_corruption(self):
         payload = bytearray(386+2813)
         struct.pack_into("<H9sH", payload, 384, 1, "机器人".encode("gbk"), 1)

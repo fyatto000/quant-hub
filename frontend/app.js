@@ -25,6 +25,7 @@ const state = {
   condLoaded: false,
   activeCondPreset: null,
   watchlist: [],
+  boardWatchlist: [],
   factors: [],
   topPicks: [],
   reviewData: null,
@@ -1005,13 +1006,29 @@ function renderChart({ preserveZoom = false } = {}) {
 function isInWatchlist(keyOrCode) {
   const target = String(keyOrCode || "").trim().toUpperCase();
   if (!target) return false;
+  if (target.startsWith("TDX:")) return state.boardWatchlist.some(w=>w.canonical_key===target);
   if (target.includes(":")) {
     return state.watchlist.some((w) => w.canonical_key === target);
   }
   return state.watchlist.some((w) => w.canonical_key === target || w.code === target);
 }
 
+function renderBoardWatchlist() {
+  const bar = $("board-watchlist");
+  if (!bar) return;
+  bar.hidden = !state.boardWatchlist.length;
+  if (bar.hidden) { bar.innerHTML = ""; return; }
+  const key = state.loadingKey || state.canonicalKey;
+  bar.innerHTML = '<span class="board-watch-label">自选板块</span>' + state.boardWatchlist.map(w=>{
+    const sym = escapeHtml(w.canonical_key), name = escapeHtml(w.name);
+    return `<span class="chip-item ${key===w.canonical_key?"active":""}">
+      <button class="chip-main" type="button" data-key="${sym}" title="查看${name}成分和行情">${name} <small>${escapeHtml(w.code)}</small></button>
+      <button class="chip-del" type="button" data-key="${sym}" aria-label="移除${name}" title="移出自选板块">×</button></span>`;
+  }).join("");
+}
+
 function renderWatchlist() {
+  renderBoardWatchlist();
   const bar = $("watchlist-bar");
   if (!bar) return;
   if (!state.watchlist.length) {
@@ -1057,11 +1074,15 @@ function syncLinkedSymbolInputs() {
 function updateWatchButton() {
   const btn = $("btn-toggle-watch");
   const board = Boolean(state.canonicalKey?.startsWith("TDX:"));
-  for (const id of ["btn-toggle-watch", "btn-quick-paper-buy", "btn-kronos", "btn-run-agent"]) {
+  const detail = $("btn-board-detail");
+  if (detail) detail.hidden = !board;
+  window.boardView?.syncWatch?.();
+  for (const id of ["btn-quick-paper-buy", "btn-kronos", "btn-run-agent"]) {
     const control = $(id);
     if (control) control.hidden = board;
   }
   if (btn) {
+    btn.disabled = Boolean(state.symbolLoading);
     const active = isInWatchlist(state.canonicalKey);
     btn.textContent = active ? "★ 已在自选" : "☆ 加入自选";
     btn.classList.toggle("btn-watch-active", active);
@@ -1174,17 +1195,25 @@ async function preloadWatchlistHistory() {
   await Promise.allSettled(workers);
 }
 
+let watchRevision = 0;
+function applyWatchlist(data) {
+  state.watchlist = data.items || [];
+  state.boardWatchlist = data.boards || [];
+  state.watchlistLoaded = true;
+  renderWatchlist();
+  updateWatchButton();
+  window.nebulaUI?.refresh();
+  maybeRenderDashboard();
+}
+
 async function loadWatchlist() {
+  const revision = watchRevision;
   try {
     const res = await fetch("/api/watchlist");
     if (!res.ok) return;
     const data = await res.json();
-    state.watchlist = data.items || [];
-    state.watchlistLoaded = true;
-    renderWatchlist();
-    updateWatchButton();
-    window.nebulaUI?.refresh();
-    maybeRenderDashboard();
+    if (revision !== watchRevision) return;
+    applyWatchlist(data);
     if (!state.watchlistPreloaded) {
       state.watchlistPreloaded = true;
       preloadWatchlistHistory();
@@ -1207,11 +1236,8 @@ async function addToWatchlist(symbol, name) {
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data.detail || "加入自选失败");
-  state.watchlist = data.items || [];
-  renderWatchlist();
-  updateWatchButton();
-  window.nebulaUI?.refresh();
-  maybeRenderDashboard();
+  watchRevision++;
+  applyWatchlist(data);
 }
 
 async function removeFromWatchlist(canonicalKey) {
@@ -1220,11 +1246,8 @@ async function removeFromWatchlist(canonicalKey) {
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data.detail || "移出自选失败");
-  state.watchlist = data.items || [];
-  renderWatchlist();
-  updateWatchButton();
-  window.nebulaUI?.refresh();
-  maybeRenderDashboard();
+  watchRevision++;
+  applyWatchlist(data);
 }
 
 async function toggleCurrentWatchlist() {
@@ -1423,6 +1446,7 @@ async function loadSymbol(symbol, opts = {}) {
       state.symbolLoading = false;
       state.loadingKey = "";
       renderWatchlist();
+      updateWatchButton();
       $("active-meta").textContent = `加载失败: ${err.message}`;
       if ($("tab-nebula")?.classList.contains("active")) {
         window.nebulaUI?.refresh();
@@ -1432,6 +1456,7 @@ async function loadSymbol(symbol, opts = {}) {
 }
 
 async function runKronosForecast() {
+  if (state.canonicalKey?.startsWith("TDX:")) return;
   const btn = $("btn-kronos");
   const predLen = Number($("pred-len").value);
   const sampleCount = Number($("sample-count").value);
@@ -6481,6 +6506,14 @@ function initEvents() {
     $("symbol-search").value = mainBtn.dataset.key || mainBtn.dataset.code;
     loadSymbol(mainBtn.dataset.key);
   });
+  $("board-watchlist").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-key]");
+    if (!btn) return;
+    if (btn.classList.contains("chip-del")) {
+      removeFromWatchlist(btn.dataset.key).catch(err=>{ $("active-meta").textContent = err.message; });
+    } else showBoard(btn.dataset.key.slice(4));
+  });
+  $("btn-board-detail").addEventListener("click",()=>showBoard(state.canonicalKey.slice(4)));
   $("btn-toggle-watch").addEventListener("click", toggleCurrentWatchlist);
   $("btn-live-refresh")?.addEventListener("click", () => refreshActiveSymbolLive({ manual: true }));
   $("btn-live-toggle")?.addEventListener("click", () => {
@@ -7125,14 +7158,14 @@ function renderBentoWidgetHtml(wid) {
   }
 
   if (wid === "w-watchlist") {
-    const list = state.watchlist || [];
+    const list = [...state.boardWatchlist, ...state.watchlist];
     const rowsHtml = list.length
       ? list
           .slice(0, 8)
           .map(
             (w) => `<div class="bento-list-row clickable" data-dash-act="jump-symbol" data-symbol="${escapeHtml(w.canonical_key)}">
               <span><b>${escapeHtml(w.name)}</b> <span class="muted">${escapeHtml(w.canonical_key)}</span></span>
-              <span style="color:var(--gold-bright);">载入 K线 →</span>
+              <span style="color:var(--gold-bright);">${w.type==="board"?"板块行情":"载入 K线"} →</span>
             </div>`,
           )
           .join("")
@@ -7609,6 +7642,7 @@ function initDashboardEvents() {
     if (!actEl) return;
     const act = actEl.dataset.dashAct;
     if (act === "jump-symbol") {
+      if (actEl.dataset.symbol.startsWith("TDX:")) return showBoard(actEl.dataset.symbol.slice(4));
       $("symbol-search").value = actEl.dataset.symbol;
       switchTab("workbench");
       loadSymbol(actEl.dataset.symbol);

@@ -10,6 +10,31 @@
 
   const normalized = text => text.normalize("NFKC").toUpperCase().replace(/\s+/g, "").replace(/^TDX:/,"").replace(/板块$/, "");
 
+  const watch = by("bv-watch");
+  let saving = false;
+  function syncWatch() {
+    const saved = isInWatchlist("TDX:"+chosen);
+    watch.disabled = saving || (!saved && !directory.some(b=>b.code===chosen) && !primary.includes(chosen));
+    watch.textContent = saved ? "★ 已在自选" : "☆ 加入自选";
+    watch.setAttribute("aria-pressed", String(saved));
+    watch.title = saved ? "从自选板块移除" : "仅关注板块行情，不参与批量预测和交易";
+  }
+  watch.onclick = async () => {
+    if (watch.disabled) return;
+    const code = chosen, key = "TDX:"+code;
+    saving = true;
+    syncWatch();
+    try {
+      if (isInWatchlist(key)) await removeFromWatchlist(key);
+      else await addToWatchlist(key, directory.find(b=>b.code===code)?.name);
+    } catch (err) {
+      if (chosen===code) by("bv-status").textContent = "板块自选操作失败："+err.message;
+    } finally {
+      saving = false;
+      syncWatch();
+    }
+  };
+
   function categories() {
     const select = by("bv-kind");
     const was = select.value;
@@ -129,6 +154,7 @@
     }
     const keep=refresh && current?.code===code;
     chosen=code;
+    syncWatch();
     if (!keep) {
       by("bv-table").scrollLeft=0;
       current=null;
@@ -152,6 +178,7 @@
         });
         categories();
       }
+      syncWatch();
       list(true);
       by("bv-status").textContent="正在读取板块行情…";
       const d=await get("/api/market/boards/"+encodeURIComponent(code)+(refresh?"?refresh=true":""),signal);
@@ -199,5 +226,5 @@
     by("search-dropdown").classList.add("hidden");
   });
   new ResizeObserver(()=>{ if (dialog.open) fitChart(chart); }).observe(by("bv-chart"));
-  window.boardView={open};
+  window.boardView={open,syncWatch};
 })();

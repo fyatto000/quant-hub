@@ -959,3 +959,40 @@ test("evolution keeps the long report below both cards and preserves it during s
   assert.match(summary.innerHTML,/正在执行/);
   assert.equal(writes,0);
 });
+
+test("board favorites work before quotes load and stay out of securities and preload", async () => {
+  const {context,run,load,state}=loadPage();
+  const el=id=>context.document.getElementById(id);
+  const board={canonical_key:"TDX:880656",code:"880656",name:"CPO概念",type:"board"};
+  const stock={canonical_key:"XSHG:600519",code:"600519",name:"贵州茅台"};
+  const calls=[];
+  context.ResizeObserver=class { observe(){} };
+  context.AbortController=AbortController;
+  el("btn-toggle-watch").classList.toggle=()=>{};
+  el("bv-watch").setAttribute=()=>{};
+  el("board-view").showModal=()=>{el("board-view").open=true;};
+  context.fetch=async(url,request)=>{
+    if(url==="/api/market/boards") throw Error("目录离线");
+    calls.push([url,request?.method]);
+    const result={items:[stock],boards:request?.method==="DELETE"?[]:[board]};
+    return {ok:true,json:async()=>result};
+  };
+  load("boards.js");
+  await context.window.boardView.open("880656");
+  assert.equal(el("bv-watch").disabled,false);
+  await el("bv-watch").onclick();
+  assert.match(el("bv-watch").textContent,/已在自选/);
+  assert.match(el("board-watchlist").innerHTML,/CPO概念/);
+  assert.doesNotMatch(el("watchlist-bar").innerHTML,/TDX/);
+  assert.equal(state.watchlist.length,1);
+  state.canonicalKey=board.canonical_key;
+  run("updateWatchButton()");
+  assert.equal(el("btn-quick-paper-buy").hidden,true);
+  assert.equal(el("btn-kronos").hidden,true);
+  assert.equal(el("btn-board-detail").hidden,false);
+  assert.match(el("btn-toggle-watch").textContent,/已在自选/);
+  await run("toggleCurrentWatchlist()");
+  assert.equal(el("board-watchlist").hidden,true);
+  assert.match(el("bv-watch").textContent,/加入自选/);
+  assert.deepEqual(calls,[["/api/watchlist","POST"],["/api/watchlist/TDX%3A880656","DELETE"]]);
+});
