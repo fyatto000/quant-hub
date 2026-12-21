@@ -5926,11 +5926,40 @@ function connectResearchSession() {
   });
 }
 
-const researchTasks = {profit_research:"分池盈利验证",daily_diagnostics:"前瞻版本与每日诊断",adaptive_forward:"股票与 ETF 前瞻对照",weekly_validation:"每周滚动与融合验证",events:"政策与传闻",global:"全球市场",attribution:"归因与校准",reflection:"AI 错题反思",
+const researchTasks = {expert_research:"P23 专家组合验证",profit_research:"分池盈利验证",daily_diagnostics:"前瞻版本与每日诊断",adaptive_forward:"股票与 ETF 前瞻对照",weekly_validation:"每周滚动与融合验证",events:"政策与传闻",global:"全球市场",attribution:"归因与校准",reflection:"AI 错题反思",
   screen:"量化选股与回测",conditions:"多条件选股",kronos:"Kronos 多周期入库",meta_predict:"五维预测入库",
   analysis:"AI 综合研判",preview:"调仓预览",paper_execute:"模拟买卖",market_quality:"行情核验",sentiment:"收盘情绪",settle_review:"复盘结算",meta_evolve:"五维进化",
   daily_evolution:"每日研究",strategy_comparison:"策略对照",shadow_forward:"影子记账",
   paper_mtm:"持仓估值",monitor_scan:"监控扫描",auto_backup:"数据备份"};
+
+function expertPanel(run) {
+  if (!run?.lanes) return "";
+  const esc = v => escapeHtml(String(v ?? "—"));
+  const pct = x => Number.isFinite(x) ? x.toFixed(2)+"%" : "—";
+  const titles = {PRISM:"同池基准", A:"A · 自适应", B:"B · 低换手", C:"C · 动态降险"};
+  const pools = Object.entries(run.lanes).map(([key,lane])=>{
+    const queue=run.discovery?.[key];
+    const models=Object.entries(lane.models).sort(([a],[b])=>Number(b==="PRISM")-Number(a==="PRISM"));
+    const rows=models.map(([m,x])=>`<tr><td>${esc(titles[m])}</td><td>${esc(x.rating.grade)}</td>
+      <td>${pct(x.oos.net)}</td><td>${x.hold.trades?pct(x.hold.net):"无成交"}</td>
+      <td>${x.hold.trades?pct(x.hold.stress):"—"}</td><td>${pct(x.net)}</td>
+      <td>${m==="PRISM"?"对照":esc(x.samples)+" / 12"}</td></tr>`).join("");
+    const reasons=models.filter(([m])=>m!=="PRISM").map(([m,x])=>
+      `<p><b>${esc(m)} · ${x.selected==="candidate"?"影子达标":"观察中"}</b>　留出回撤 ${pct(x.hold.dd)} · 剔除最佳交易 ${pct(x.hold.ex_best)} · 休眠或零仓位 ${esc(x.hold.idle)} / ${esc(x.hold.cycles)} 期 · 成交 ${esc(x.hold.trades)} 笔 · 拦截 ${esc(x.hold.blocked)} 次<br>${esc(x.reasons.join(" · ") || "仅跟踪影子表现")}</p>`).join("");
+    const experts=Object.entries(lane.experts).sort((a,b)=>b[1].weight-a[1].weight);
+    const active=experts.filter(([,e])=>e.weight>0).map(([n,e])=>esc(n)+" "+pct(e.weight)).join("　");
+    return `<article><header><b>${key==="ashare_core"?"股票":"ETF"}</b><small>${lane.due?"下次结算 "+esc(lane.due):"等待已核实的日历"}</small></header>
+      <p>${active || "专家休眠 · 暂留现金"}</p>
+      <div class="rs-scroll"><table><thead><tr><th>组合</th><th>评级</th><th>样本外</th><th>留出</th><th>双倍成本</th><th>前瞻</th><th>结算期</th></tr></thead><tbody>${rows}</tbody></table></div>
+      <details class="expert-${esc(key)}"><summary>专家权重与未通过原因</summary>
+      ${reasons}<div class="rs-scroll"><table><thead><tr><th>独立专家</th><th>有效日</th><th>评级</th><th>样本外</th><th>留出</th><th>双倍成本</th></tr></thead>
+      <tbody>${experts.map(([name,e])=>`<tr><td>${esc(name)}</td><td>${esc(e.days)}</td><td>${esc(e.grade || "待积累")}</td><td>${pct(e.execution?.oos.net)}</td><td>${pct(e.execution?.hold.net)}</td><td>${pct(e.execution?.hold.stress)}</td></tr>`).join("")}</tbody></table></div>
+      ${queue?`<p>扩展初筛 ${esc(queue.screened)} / ${esc(queue.size)} · ${esc(queue.symbol)} ${esc(queue.status)}</p>`:""}</details></article>`;
+  }).join("");
+  return `<header><b>P23 · 专家组合对照</b><small>${esc(run.day)} · ${esc(run.version)} · 仅研究</small></header>
+    <div class="profit-grid expert-pools">${pools}</div>
+    <small>字母 A / B / C 为方案代号，评级单列。样本外和留出均为模拟扣费累计收益，双倍成本取留出期。前瞻从 ${esc(run.start)} 独立计期，不改 P22 或模拟盘买卖权限。</small>`;
+}
 
 function profitPanel(d) {
   if (!d) return "";
@@ -5971,6 +6000,7 @@ function profitPanel(d) {
     ${scan?.stamp ? "<p>上次盘中评估 "+esc(scan.stamp)+" · "+esc(scan.summary || scan.state)+"</p><small>"+esc(scan.notes.join(" · "))+"</small>" : ""}
     ${a.issue?"<p>"+esc(a.issue)+"</p>":loss?`<div class="rs-scroll"><table><caption>模拟账户 #${esc(a.account)} · 合计 ¥${money(a.total)} · 最大单项占亏损合计 ${pct(a.concentration)}</caption>
     <thead><tr><th>按盈亏升序 · 前五</th><th>状态</th><th>含费损益</th><th>账面价 / 止损线</th></tr></thead><tbody>${loss}</tbody></table></div>`:""}
+    ${expertPanel(d.experts)}
     <header><b>分池前瞻对照</b><small>${run?esc(run.day)+" · 版本 "+esc(run.version):"等待首次盘后验证"}</small></header>
     ${run?.reset?"<p>协议或因子发生变化，已归档旧版，独立重新计期。</p>":""}
     <div class="profit-grid paired">${lanes}</div>
@@ -6028,12 +6058,12 @@ async function loadResearchStatus() {
     if (seq !== researchRequest) return;
     const html = researchStatusHtml(data);
     if (el.dataset.rendered !== html) {
-      const open = el.querySelector("details")?.open;
+      const open = [...el.querySelectorAll("details")].filter(x=>x.open).map(x=>x.className);
       const scroll = el.querySelector("ol")?.scrollTop;
       el.innerHTML = html;
       el.dataset.rendered = html;
-      if (open) el.querySelector("details").open = true;
-      if (scroll) el.querySelector("ol").scrollTop = scroll;
+      el.querySelectorAll("details").forEach(x=>{x.open=open.includes(x.className);});
+      if (scroll && el.querySelector("ol")) el.querySelector("ol").scrollTop = scroll;
     }
     $("research-error").textContent = "";
   } catch {

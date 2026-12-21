@@ -111,3 +111,9 @@ body:has(#evo-dialog[open]) {overflow:hidden}
 .profit-panel :is(th,td) { text-align:right; padding:5px; border-bottom:1px solid #d6ae691f; color:#ddcfb8 }
 .profit-panel :is(th,td):first-child { text-align:left }
 .profit-panel .rs-scroll { overflow-x:auto }
+
+.profit-grid.expert-pools { grid-template-columns:repeat(auto-fit,minmax(min(490px,100%),1fr)) }
+.expert-pools table { white-space:nowrap }
+.expert-pools summary { color:#f0cf90; cursor:pointer; font-size:13px; padding:6px 0 }
+.expert-pools summary:hover { color:#ffedbd }
+.expert-pools details p { font-size:12px; line-height:1.7 }

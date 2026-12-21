@@ -920,3 +920,18 @@ test("P22 separates grades and escapes notes from shadow and account records", (
   assert.doesNotMatch(html,/<bad>|<unsafe>|<danger>|NaN|undefined/);
   assert.equal(run("profitPanel(null)"),"");
 });
+
+test("P23 separates strategy names, grades, idle periods and independent samples", () => {
+  const {run,context}=loadPage();
+  context.experiment={day:"2026-12-21",version:"test",lanes:{etf_core:{
+    due:"2026-12-29",experts:{"<test>":{days:4,weight:0}},
+    models:{B:{rating:{grade:"D"},oos:{net:0.5},hold:{trades:0,cycles:15,idle:15},
+      net:0,samples:0,reasons:["<failed>"]}}}}};
+  const html=run("expertPanel(experiment)");
+  assert.match(html,/低换手/);
+  assert.match(html,/无成交/);
+  assert.match(html,/0 \/ 12/);
+  assert.match(html,/2026-12-29/);
+  assert.doesNotMatch(html,/<failed>|<test>/);
+  assert.equal(run("expertPanel(undefined)"),"");
+});

@@ -191,6 +191,14 @@ def _fundamentals(symbols, day):
     return portfolio_risk.classifications(symbols) if missing else (known,flagged)
 
 
+def frozen_factors(library, identities):
+    by_id = {f["id"]: f for f in library}
+    rows = [by_id.get(identity["id"]) for identity in identities]
+    if any(not f or shadow._identity(f) != ref for f, ref in zip(rows, identities)):
+        raise ValueError("冻结因子缺失或内容变化")
+    return rows
+
+
 def run(day):
     lab._check(day)
     if not strategy_lab._LOCK.acquire(blocking=False):
@@ -208,6 +216,16 @@ def run(day):
                 for k in lab.POOLS}
         library = shadow.list_factors()
         factors = sorted((f for f in library if f["status"]=="active"), key=lambda f:f["id"])
+        # Membership changes in the live library must not restart a pending
+        # experiment. A changed formula still requires a separate version.
+        if previous:
+            identities = previous["protocol"]["factors"]
+            if not {item["id"] for item in identities} <= {f["id"] for f in library}:
+                raise ValueError("P22 冻结因子缺失，保留进度")
+            try:
+                factors = frozen_factors(library, identities)
+            except ValueError:
+                pass  # same ID edited: archive, never splice incompatible results
         if not factors:
             raise ValueError("无活跃因子")
         protocol = dict(version=signals.VERSION, account=feedback.get("account"), pools=spec, factors=[shadow._identity(f) for f in factors])

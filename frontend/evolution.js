@@ -116,7 +116,7 @@
     }
     const profit=r.steps.profit_research?.summary;
     if (profit?.lanes) html+='<details class="evo-research"><summary>分池研究 · '+esc(profit.action)+'</summary>'+
-      profitPanel({paired:profit,daily:r.steps.daily_evolution?.summary})+'</details>';
+      profitPanel({paired:profit,experts:r.steps.expert_research?.summary,daily:r.steps.daily_evolution?.summary})+'</details>';
     const d=r.steps.daily_diagnostics?.summary;
     if (d?.versions) {
       const versions=d.versions.map(v=>'<p>'+esc(v.id)+' · '+(v.paused ? esc(v.paused) :

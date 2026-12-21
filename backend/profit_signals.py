@@ -57,7 +57,7 @@ def start_checks(panel, frame):
     return dict(offsets=results, positive=sum(x>0 for x in results), worst=min(results))
 
 
-def analyse(frames, etf, factors, day, trials):
+def reference_panel(frames, etf, factors, day):
     panel = bt._build_panel(frames, {s:{"is_etf":etf} for s in frames}, HORIZON)
     dates = panel["dates"]
     if len(dates) < 320 or str(dates[-1].date()) != day:
@@ -67,6 +67,12 @@ def analyse(frames, etf, factors, day, trials):
     prism, *_ = bt._build_prism_moe_scores(mats, ics, panel, int(len(dates)*.55), HORIZON,
                                            use_cached_sentiment=False, score_training=False)
     states = ensemble_lab._states(panel)
+    return panel, groups, coverage, prism, states
+
+
+def analyse(frames, etf, factors, day, trials):
+    panel, groups, coverage, prism, states = reference_panel(frames, etf, factors, day)
+    dates = panel["dates"]
     candidate = scores(panel, etf, prism, states, groups)
     ratings = {}
     for key, frame in (("reference",prism), ("candidate",candidate)):

@@ -421,7 +421,7 @@ def sync_pool_fundamentals(
 
 
 def point_in_time_fundamentals(
-    symbols: list[str], dates: pd.DatetimeIndex, store_path: Path = FUNDAMENTALS_PARQUET_PATH,
+    symbols: list[str], dates: pd.DatetimeIndex, store_path: Path = FUNDAMENTALS_PARQUET_PATH, *, quality=None,
 ) -> tuple[dict, dict]:
     """Last observed snapshot by signal close. Unknown dates have no flags or industry."""
     history = _read_raw_fundamentals(store_path.with_suffix(".history.parquet"))
@@ -446,6 +446,9 @@ def point_in_time_fundamentals(
             if not row["source"] or row["source"] == "stub":
                 continue
             flags.setdefault(day, {})[sym] = bool(row["has_risk_flag"])
+            score = _safe_float(row.get("quality_score"))
+            if quality is not None and score is not None and not row["has_risk_flag"]:
+                quality.setdefault(day, {})[sym] = score
             if row["industry"]:
                 industries.setdefault(day, {})[sym] = str(row["industry"])
     return flags, industries
