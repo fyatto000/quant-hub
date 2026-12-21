@@ -117,3 +117,15 @@ body:has(#evo-dialog[open]) {overflow:hidden}
 .expert-pools summary { color:#f0cf90; cursor:pointer; font-size:13px; padding:6px 0 }
 .expert-pools summary:hover { color:#ffedbd }
 .expert-pools details p { font-size:12px; line-height:1.7 }
+
+/* Keep variable-length reports out of the two overview cards. */
+.alpha-overview, .evolution-diagnostics, #research-profit .profit-grid { align-items:start }
+#ev-hub-card .rs-pairs { grid-template-columns:repeat(auto-fit,minmax(min(100%,235px),1fr)) }
+#ev-hub-card a { text-decoration:none }
+#research-profit { scroll-margin-top:14px; overflow-wrap:anywhere }
+#research-profit:empty { display:none }
+#tab-alpha > .evolution-diagnostics {
+  grid-template-columns:repeat(auto-fit,minmax(min(100%,480px),1fr));
+  margin-bottom:14px;
+}
+#tab-alpha > .evolution-diagnostics > div { min-width:0 }

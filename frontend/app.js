@@ -6037,13 +6037,22 @@ function researchStatusHtml(d) {
   return `<div class="rs-head"><b>自动研究 · ${esc(states[d.state])}</b><span>${esc(next)}（北京时间）</span></div>
     <div class="rs-caption">${d.interface_only?"仅工作台打开时":"后端运行时"} · 最近完整执行 ${esc(d.last_success || "暂无")} · 影子账本 ${esc(shadow.day || "待建立")}
     ${shadow.rollback ? " · 已回滚 "+esc(shadow.rollback.reason) : shadow.day ? " · 暂停 "+Number(shadow.paused)+" 组" : ""}</div>
-    ${profitPanel(d.profit)}
     <div class="rs-pairs">${rows}</div>
     ${d.issues.length ? `<div class="rs-warn">${d.issues.map(esc).join("　·　")}</div>` : ""}
     <details class="lab-method"><summary>运行记录与统计口径 · ${d.recent.length} 次</summary>
       <ol>${logs || "<li>尚无定时执行记录</li>"}</ol>
       同业池最新连续版本，使用已结算的扣费收益。胜率按正收益期数计算，回撤按结算点计算。保护组只统计事先冻结选择的期数。对照不足 6 期时仅展示样本。仅作研究，不下单。
     </details>`;
+}
+
+function updateResearchSection(el, html) {
+  if (!el || el.dataset.rendered === html) return;
+  const open = [...el.querySelectorAll("details")].filter(x=>x.open).map(x=>x.className);
+  const scroll = el.querySelector("ol")?.scrollTop;
+  el.innerHTML = html;
+  el.dataset.rendered = html;
+  el.querySelectorAll("details").forEach(x=>{x.open=open.includes(x.className);});
+  if (scroll && el.querySelector("ol")) el.querySelector("ol").scrollTop = scroll;
 }
 
 let researchRequest = 0;
@@ -6056,15 +6065,10 @@ async function loadResearchStatus() {
     if (!res.ok) throw new Error();
     const data = await res.json();
     if (seq !== researchRequest) return;
-    const html = researchStatusHtml(data);
-    if (el.dataset.rendered !== html) {
-      const open = [...el.querySelectorAll("details")].filter(x=>x.open).map(x=>x.className);
-      const scroll = el.querySelector("ol")?.scrollTop;
-      el.innerHTML = html;
-      el.dataset.rendered = html;
-      el.querySelectorAll("details").forEach(x=>{x.open=open.includes(x.className);});
-      if (scroll && el.querySelector("ol")) el.querySelector("ol").scrollTop = scroll;
-    }
+    const summary = researchStatusHtml(data);
+    const report = profitPanel(data.profit);
+    updateResearchSection(el, summary);
+    updateResearchSection($("research-profit"), report);
     $("research-error").textContent = "";
   } catch {
     if (seq === researchRequest) $("research-error").textContent = "状态读取失败，保留上次结果，请刷新诊断。";

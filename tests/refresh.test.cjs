@@ -935,3 +935,27 @@ test("P23 separates strategy names, grades, idle periods and independent samples
   assert.doesNotMatch(html,/<failed>|<test>/);
   assert.equal(run("expertPanel(undefined)"),"");
 });
+
+test("evolution keeps the long report below both cards and preserves it during status updates", async () => {
+  const page=readFileSync(path.join(__dirname,"../frontend/index.html"),"utf8");
+  const overview=page.slice(page.indexOf('class="alpha-overview"'),page.indexOf("<!-- Part B: Quant-Hub"));
+  assert.match(overview,/id="ev-hub-card"/);
+  assert.match(overview,/id="research-status"/);
+  assert.doesNotMatch(overview,/id="research-profit"|class="evolution-diagnostics"/);
+  assert.equal(page.split('id="research-profit"').length,2);
+  const {run,context}=loadPage();
+  const summary=context.document.getElementById("research-status");
+  const report=context.document.getElementById("research-profit");
+  const state={state:"done",shadow:{},pairs:[],recent:[],issues:[],profit:{daily:{action:"独立诊断"}}};
+  context.fetch=async()=>({ok:true,json:async()=>state});
+  await run("loadResearchStatus()");
+  assert.match(summary.innerHTML,/今日完成/);
+  assert.doesNotMatch(summary.innerHTML,/独立诊断/);
+  assert.match(report.innerHTML,/独立诊断/);
+  let writes=0;
+  Object.defineProperty(report,"innerHTML",{set(){writes++;}});
+  state.state="running";
+  await run("loadResearchStatus()");
+  assert.match(summary.innerHTML,/正在执行/);
+  assert.equal(writes,0);
+});
