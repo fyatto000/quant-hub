@@ -6043,7 +6043,7 @@ function connectResearchSession() {
   });
 }
 
-const researchTasks = {minute_research:"P25 分钟验证",short_research:"P24 短线独立验证",expert_research:"P23 专家组合验证",profit_research:"分池盈利验证",daily_diagnostics:"前瞻版本与每日诊断",adaptive_forward:"股票与 ETF 前瞻对照",weekly_validation:"每周滚动与融合验证",events:"政策与传闻",global:"全球市场",attribution:"归因与校准",reflection:"AI 错题反思",
+const researchTasks = {replay_research:"P26 历史初筛与独立前瞻",minute_research:"P25 分钟验证",short_research:"P24 短线独立验证",expert_research:"P23 专家组合验证",profit_research:"分池盈利验证",daily_diagnostics:"前瞻版本与每日诊断",adaptive_forward:"股票与 ETF 前瞻对照",weekly_validation:"每周滚动与融合验证",events:"政策与传闻",global:"全球市场",attribution:"归因与校准",reflection:"AI 错题反思",
   screen:"量化选股与回测",conditions:"多条件选股",kronos:"Kronos 多周期入库",meta_predict:"五维预测入库",
   analysis:"AI 综合研判",preview:"调仓预览",paper_execute:"模拟买卖",market_quality:"行情核验",sentiment:"收盘情绪",settle_review:"复盘结算",meta_evolve:"五维进化",
   daily_evolution:"每日研究",strategy_comparison:"策略对照",shadow_forward:"影子记账",
@@ -6117,6 +6117,8 @@ function profitPanel(d) {
     ${scan?.stamp ? "<p>上次盘中评估 "+esc(scan.stamp)+" · "+esc(scan.summary || scan.state)+"</p><small>"+esc(scan.notes.join(" · "))+"</small>" : ""}
     ${a.issue?"<p>"+esc(a.issue)+"</p>":loss?`<div class="rs-scroll"><table><caption>模拟账户 #${esc(a.account)} · 合计 ¥${money(a.total)} · 最大单项占亏损合计 ${pct(a.concentration)}</caption>
     <thead><tr><th>按盈亏升序 · 前五</th><th>状态</th><th>含费损益</th><th>账面价 / 止损线</th></tr></thead><tbody>${loss}</tbody></table></div>`:""}
+    <header><b>P26 · 历史初筛与独立前瞻</b><small>仅研究 · 不下单</small></header>
+    ${window.shortDesk?.replayPanel?.(d.replay)||""}
     <header><b>P25 · 分钟验证</b><small>仅研究 · 不下单</small></header>
     ${window.shortDesk?.minutePanel?.(d.minute)||""}
     ${window.shortDesk?.panel(d.short)||""}

@@ -1252,3 +1252,18 @@ test("P25 separates unobserved data from settled cash, escapes diagnostics and e
   assert.match(html,/50% · 1\/2/);
   assert.doesNotMatch(html,/<img>|data-plan|<button/);
 });
+
+test("P26 historical screen keeps ETF coverage and live counts distinct and escapes external text",()=>{
+  const {context,load}=loadPage();
+  load("short.js");
+  const {replayPanel}=context.window.shortDesk;
+  const result={total:{fills:20,net:-.2,locked:19},hold:{net:-.01,stress:-.04,active:2,dd:-.05},
+    oos:{net:.5},dsr:.21,reasons:["<img>"],status:"淘汰"};
+  const p={count:5,target:20,days:120,arms:{confirm:result},pending:0};
+  const lane={count:1,gaps:0,arms:{confirm:{invested:1,wins:0}}};
+  const html=replayPanel({history:{pools:{stock:p,etf:p}},frozen_at:"2026-12-23T00:00",lanes:{stock:lane,etf:lane}});
+  assert.match(html,/独立前瞻 1 期/);
+  assert.match(html,/覆盖 5 \/ 20 只/);
+  assert.match(html,/淘汰/);
+  assert.doesNotMatch(html,/<img>|data-plan|<button/);
+});

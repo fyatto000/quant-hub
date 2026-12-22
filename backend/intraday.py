@@ -579,6 +579,10 @@ def _overview(guide):
                            "WHERE key GLOB 'p25:minute:*' AND json_valid(value) ORDER BY key DESC LIMIT 1").fetchone()
         if minute and minute[0]:
             status["minute"] = json.loads(minute[0])
+        replay = c.execute("SELECT json_extract(value,'$.summary') FROM app_meta "
+                           "WHERE key GLOB 'p26:replay:*' AND json_valid(value) ORDER BY key DESC LIMIT 1").fetchone()
+        if replay and replay[0]:
+            status["replay"] = json.loads(replay[0])
         if guide and active:
             acc = c.execute("SELECT * FROM paper_accounts WHERE id=? AND status='active'", (account,)).fetchone()
             if acc:

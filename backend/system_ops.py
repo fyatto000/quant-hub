@@ -642,6 +642,7 @@ def run_after_close_pipeline(
 
 async def scheduler_loop() -> None:
     """Background loop checking every 30s whether the daily after-close job should fire."""
+    replay_checked = False
     while True:
         try:
             await asyncio.sleep(30)
@@ -649,6 +650,17 @@ async def scheduler_loop() -> None:
             if not cfg.get("enabled") or ((cfg["interface_only"] or cfg["full_evolution"]) and not research_session.present()):
                 continue
             now_cst = datetime.now(CST)
+            if (not replay_checked and cfg["full_evolution"] and research_session.present()
+                    and (not is_session(now_cst.date()) or now_cst.hour < 9 or now_cst.hour >= 16)):
+                from .replay_lab import bootstrap
+                try:
+                    await asyncio.to_thread(bootstrap)
+                    replay_checked = True
+                except research_session.MemoryPressure:
+                    pass
+                except Exception as exc:
+                    replay_checked = True
+                    print(f"[P26] 历史初筛待核查 {exc}")
             if (cfg["full_evolution"] or cfg.get("weekdays_only", True)) and not is_session(now_cst.date()):
                 continue
             if not await asyncio.to_thread(audit.due, cfg, now_cst):

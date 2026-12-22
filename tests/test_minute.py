@@ -183,7 +183,13 @@ class MinuteTests(unittest.TestCase):
             self.enterContext(patch.object(module,name,return_value=value))
         self.enterContext(patch.object(lab.ops,"_connect",side_effect=db))
         self.enterContext(patch.object(intraday.paper,"_connect",side_effect=db))
+        from backend import replay_lab as p26
+        self.enterContext(patch.object(p26.replay_history,"manifest",return_value={}))
+        self.enterContext(patch.object(p26,"datetime",wraps=datetime))
+        p26.datetime.now.return_value = AT-timedelta(days=1)
         lab.run("2026-12-21")
+        p26.bootstrap()
+        self.assertEqual(p26.latest(c)["summary"]["lanes"]["stock"]["count"],0)
         times = [AT,AT+timedelta(minutes=1)]
         from backend.trading_calendar import future_sessions
         for d in future_sessions(DAY,5):
@@ -199,8 +205,16 @@ class MinuteTests(unittest.TestCase):
                 self.assertEqual(result["orders"],[])
             if t.minute==36:
                 out = lab.run(str(t.date()))
+                sealed = arc.latest(c)["seal"]
+                study=p26.run(str(t.date()))
+                self.assertEqual(study,p26.run(str(t.date())))
+                self.assertEqual(arc.latest(c)["seal"],sealed)
                 if t.date()==AT.date():
                     self.assertEqual(out["today"]["filled"],1)
+        self.assertEqual(study["lanes"]["stock"]["count"],1)
+        self.assertEqual(study["lanes"]["stock"]["arms"]["confirm"]["fills"],1)
+        self.assertEqual(study["lanes"]["etf"]["count"],0)
+        self.assertTrue(study["research_only"])
         self.assertEqual(out["days"],{"stock":1,"etf":0})
         self.assertEqual(out["models"]["stock"]["base"]["metrics"]["n"],1)
         self.assertFalse(out["ready"])

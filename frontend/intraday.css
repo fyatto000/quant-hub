@@ -142,3 +142,10 @@
 .minute-results details {max-width:300px;white-space:normal;min-width:160px}
 .minute-results summary {cursor:pointer;color:var(--brass)}
 .minute-results h5 {margin:14px 0 4px;font-size:14px}
+
+.replay-pool {border-top:var(--edge);font-size:13px}
+.replay-pool > summary {cursor:pointer;padding:10px 2px;color:var(--brass)}
+.replay-pool > summary span {display:inline-block;margin:2px 0 2px 20px;color:var(--muted)}
+.replay-pool > summary:hover span {color:inherit}
+.replay-pool:last-of-type {margin-bottom:6px}
+@media(max-width:690px){.replay-pool > summary span {display:block;margin-left:18px}}

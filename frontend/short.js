@@ -61,6 +61,45 @@
     }).join("");
     return `<div class="minute-results">${heading}${tables||"<small>待验证 · 每池至少 120 个已结算交易日，再观察至少 12 期独立前瞻。缺失盘口不补造。</small>"}</div>`;
   }
+  const replayNames={base:"动量对照",early:"原提前退出",breakout:"放量突破",confirm:"持续走弱退出",combined:"突破与退出"};
+  function replayPanel(run) {
+    if (!run?.history) return "<p>等待工作台在盘外时段冻结研究方案。已有验证继续独立运行。</p>";
+    const h=run.history;
+    const returns=x=>Number.isFinite(x)?`<b class="${x>0?"up":x<0?"down":"flat"}">${x>0?"+":""}${x.toFixed(4)}%</b>`:"—";
+    const blocks=[["stock","股票"],["etf","ETF"]].map(([kind,title])=>{
+      const p=h.pools[kind], lane=run.lanes[kind];
+      const rows=Object.entries(replayNames).map(([id,label])=>{
+        const m=p.arms[id], live=lane.arms[id];
+        if(!m) return "";
+        return `<tr><td>${label}</td><td>${esc(m.total.fills)}</td><td>${returns(m.total.net)}</td>
+          <td>${returns(m.oos.net)}</td><td>${returns(m.hold.net)}</td><td>${returns(m.hold.stress)}</td>
+          <td>${esc(m.total.locked)} / ${esc(m.total.fills)}</td><td><details><summary>${esc(m.status)}</summary>
+          ${esc(m.reasons.join(" · ")||"历史对照，仅用于比较")}<br>留出有仓 ${esc(m.hold.active)} 日 · 剔除最佳 ${returns(m.hold.ex_best)}
+          <br>末段单位买入金额收益 ${returns(m.hold.per_cash)} · 价格差异排除后 ${returns(m.hold.clean)}
+          <br>样本外 DSR ${esc((100*m.dsr).toFixed(1))}% · 留出回撤 ${returns(m.hold.dd)}
+          <br>前瞻近 12 期有仓 ${esc(live.invested)} 期 · 跑赢动量 ${esc(live.wins)} 期
+          <br>前瞻净收益 ${returns(live.net)} · 双倍成本 ${returns(live.stress)}</details></td></tr>`;
+      }).join("");
+      return `<details class="replay-pool"><summary><b>${title}</b><span>历史 ${esc(p.days)} 日 · 覆盖 ${esc(p.count)} / ${esc(p.target)} 只</span>
+        <span>独立前瞻 ${esc(lane.count)} 期 · 缺口 ${esc(lane.gaps)} 期</span>
+        <span>${p.count<p.target?"覆盖不全 · ":""}${esc(p.pending)} 笔待结算</span></summary>
+        ${rows?`<div class="rs-scroll"><table><thead><tr><th>方案</th><th>估算成交</th><th>全段</th><th>样本外</th><th>末段复核</th><th>末段双倍成本</th><th>当日触发退出</th><th>初筛</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>`:"<p>分钟样本不足，暂无历史收益。</p>"}</details>`;
+    }).join("");
+    return `<div class="minute-results"><div class="short-strip"><b>${esc(run.action)}</b>
+      <span>历史入场 ${esc(h.start)} 至 ${esc(h.last)}</span><span>冻结 ${esc(run.frozen_at.slice(0,16).replace("T"," "))} 北京</span>
+      <span>${esc(run.trials)} 次试验校正 · ${esc(run.version)}</span></div>${blocks}
+      <small>固定核心池 · 下一分钟均价估算 · 含交易成本。末段数据已用于研究，历史结果不计入正式前瞻，也不授予交易资格。</small></div>`;
+  }
+  let replaySnapshot="";
+  function renderReplay(next) {
+    const report=el("replay-report");
+    if (!report) return;
+    const sig=next.config.revision+"/"+next.replay?.version+"/"+next.replay?.day;
+    if (sig===replaySnapshot) return;
+    report.innerHTML=replayPanel(next.replay);
+    replaySnapshot=sig;
+  }
   let minuteSnapshot="",minuteScan="";
   function renderMinute(next) {
     const report=el("minute-report"), live=el("minute-live");
@@ -84,6 +123,7 @@
   let latest="", identity="";
   function render(next) {
     renderMinute(next);
+    renderReplay(next);
     const id=next.day+"/"+next.config.revision;
     if (id!==identity) {
       identity=id;
@@ -117,7 +157,7 @@
     const diff=(u,v)=>[...u].filter(x=>!v.has(x)).slice(0,6).join("，")||"无";
     return "本机 / 对照机　"+(changes.join(" · ")||"主要配置与损益相同")+"\n仅本机　"+diff(local,remote)+"\n仅对照机　"+diff(remote,local);
   }
-  window.shortDesk={panel,render,cards,compare,minutePanel};
+  window.shortDesk={panel,render,cards,compare,minutePanel,replayPanel};
   if (!el("body")) return;
   el("snapshot").onclick=async()=>{
     el("snapshot").disabled=true;

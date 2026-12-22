@@ -45,7 +45,7 @@ def needs_update(day):
         return False
     watch = _watchlist()
     required = targets(watch, old.get("steps", {}).get("screen", {}).get("summary", {}))
-    return (not old.get("p21") or not old.get("p22") or not old.get("p23") or not old.get("p24") or not old.get("p25") or watch != old.get("watch") or bool(missing(day, required)))
+    return (not old.get("p21") or not old.get("p22") or not old.get("p23") or not old.get("p24") or not old.get("p25") or not old.get("p26") or watch != old.get("watch") or bool(missing(day, required)))
 
 
 def weekly(day):
