@@ -1237,3 +1237,18 @@ test("TradingAgents comprehensive locks an immutable report, independent of Kron
   assert.equal(calls.length,3);
   assert.equal(calls[2].body.forecast,undefined);
 });
+
+test("P25 separates unobserved data from settled cash, escapes diagnostics and exposes no orders",()=>{
+  const {context,load}=loadPage();
+  load("short.js");
+  const {minutePanel}=context.window.shortDesk;
+  const first={day:"2026-12-22",action:"等待",days:{stock:0,etf:0},today:{peak_coverage:0,attempts:0,filled:0},trials:64};
+  assert.match(minutePanel(first),/120 个已结算交易日/);
+  assert.doesNotMatch(minutePanel(first),/0.00%/);
+  const m={metrics:{net:.1,relative:.05,p24:.07,dd:-1,turnover:12,win:55,loss:-35,attempts:2,filled:1,fill_pct:50},
+    reasons:["<img>"],grade:"—",rounds:0};
+  const html=minutePanel({...first,days:{stock:1,etf:0},models:{stock:{base:m,entry:m,exit:m,agent:m}}});
+  assert.match(html,/板块与回踩/);
+  assert.match(html,/50% · 1\/2/);
+  assert.doesNotMatch(html,/<img>|data-plan|<button/);
+});

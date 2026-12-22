@@ -352,7 +352,7 @@ def schedule(at):
         return {"auction": 1}
     if phase != "live":
         return {}
-    return {"risk":minutes*2+at.second//30, "radar":minutes//5, "short":minutes//3,
+    return {"risk":minutes*2+at.second//30, "radar":minutes//5, "short":minutes//3, "minute":minutes,
             "model":100 if minutes >= 14*60+50 else minutes//15, "forecast":minutes//5}
 
 
@@ -420,6 +420,9 @@ def _work(cfg, job, at):
                     or schedule(current).get("model") != schedule(at).get("model")):
                 raise RuntimeError("时段或账户已变化，取消本轮评估")
         return model(account, at, cfg["pool_id"])
+    if job == "minute":
+        from .minute_archive import collect
+        return collect(cfg,at)
     if job == "short":
         from .short_scan import scan
         return scan(at,_positions(account))
@@ -447,7 +450,7 @@ def _finish(cfg, run_id, job, at, result, failed=False):
         if job in ("model","risk"):
             c.execute("""UPDATE intraday_runs SET state='expired' WHERE account_id=? AND day=?
                          AND job=? AND state='pending' AND id<?""", (account,day,job,run_id))
-        if job=="short" and result.get("orders"):
+        if job in ("minute","short") and result.get("orders"):
             state, result = "error", dict(summary="观察任务不得生成委托")
         if result.get("orders") and (end-at).total_seconds() > 180:
             state = "error"
@@ -543,7 +546,7 @@ def _overview(guide):
         for f in fills:
             f["etf"] = market.parse_symbol(f["symbol"]).is_etf
         updates = []
-        for job in ("risk","model","forecast","radar","auction","morning","short"):
+        for job in ("risk","model","forecast","radar","auction","morning","short","minute"):
             row = c.execute("""SELECT * FROM intraday_runs WHERE account_id=? AND day=? AND revision=?
                                AND job=? AND state!='cancelled' ORDER BY id DESC LIMIT 1""",
                             (*args,cfg["revision"],job)).fetchone()
@@ -565,13 +568,17 @@ def _overview(guide):
                 state="interrupted"
             updates.append(dict(id=row["id"], job=job, state=state, stamp=stamp.isoformat(timespec="seconds"),
                 age=max(0, int(elapsed)),
-                watch=r.get("watch",{}), ideas=r.get("ideas", {}), holdings=r.get("holdings", previous_holdings),
+                minute=r.get("minute",{}), watch=r.get("watch",{}), ideas=r.get("ideas", {}), holdings=r.get("holdings", previous_holdings),
                 summary=r.get("summary",""), orders=r.get("orders",[]), notes=r.get("notes",[]),
                 fills=r.get("fills",[]), errors=r.get("errors",[]), notify=r.get("notify") and elapsed<=60,
                 remaining=max(0,int(TTL-elapsed))))
         status = dict(config=cfg, phase=phase, active=active, day=str(at.date()), updates=updates, fills=fills,
                     next_model=next_model(at), drift=market.DRIFT,
                     calendar_ready=at.year in market.CLOSURES, session_day=verified_session(at.date()))
+        minute = c.execute("SELECT json_extract(value,'$.summary') FROM app_meta "
+                           "WHERE key GLOB 'p25:minute:*' AND json_valid(value) ORDER BY key DESC LIMIT 1").fetchone()
+        if minute and minute[0]:
+            status["minute"] = json.loads(minute[0])
         if guide and active:
             acc = c.execute("SELECT * FROM paper_accounts WHERE id=? AND status='active'", (account,)).fetchone()
             if acc:

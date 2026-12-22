@@ -197,6 +197,9 @@ class IntradayTests(unittest.TestCase):
         with patch("backend.short_scan.scan",return_value=bogus):
             status = self.scan(job="short")
         self.assertEqual(status["state"],"error")
+        with patch("backend.minute_archive.collect",return_value=bogus):
+            status = self.scan(job="minute")
+        self.assertEqual(status["state"],"error")
         self.assertFalse(agent.overview()["fills"])
         self.assertEqual(len(agent._positions(1)),before)
 
@@ -346,6 +349,7 @@ class IntradayTests(unittest.TestCase):
             c.execute("CREATE TABLE watchlist(canonical_key TEXT)")
         agent.configure(1, "auto", 6, 30, "")
 
+        minute = self.enterContext(patch("backend.minute_archive.collect",return_value={"summary":"观察","orders":[]}))
         short = self.enterContext(patch("backend.short_scan.scan",return_value={"summary":"观察","orders":[]}))
         started, release = threading.Event(), threading.Event()
 
@@ -378,12 +382,13 @@ class IntradayTests(unittest.TestCase):
                     for _ in range(100):
                         await sleep(.05)
                         status = agent.overview()
-                        if status["fills"] and len(status["updates"]) == 5:
+                        if status["fills"] and len(status["updates"]) == 6:
                             break
                     await sleep(.1)
                     self.assertEqual(len(status["fills"]), 1)
-                    self.assertEqual({u["job"] for u in status["updates"]},{"forecast","risk","radar","short","model"})
+                    self.assertEqual({u["job"] for u in status["updates"]},{"forecast","risk","radar","short","model","minute"})
                     short.assert_called_once()
+                    minute.assert_called_once()
                     refresh.assert_called_once()
                     model.assert_called_once()
                     radar.assert_called_once()

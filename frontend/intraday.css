@@ -134,3 +134,11 @@
 .short-cards article {display:grid;align-content:start;gap:6px;border:var(--edge);background:#14130f77;border-radius:12px;padding:12px;font-size:13px}
 .short-cards strong {display:flex;justify-content:space-between;font-size:15px}
 #short-message {white-space:pre-line}
+
+#short-minute-live {font-size:13px;color:var(--muted);margin-top:8px}
+.minute-results .rs-scroll {overflow:auto;max-width:100%;scrollbar-gutter:stable}
+.minute-results table {width:100%;font-size:13px;border-collapse:collapse;white-space:nowrap}
+.minute-results th,.minute-results td {padding:8px 10px;text-align:left;border-bottom:var(--edge)}
+.minute-results details {max-width:300px;white-space:normal;min-width:160px}
+.minute-results summary {cursor:pointer;color:var(--brass)}
+.minute-results h5 {margin:14px 0 4px;font-size:14px}

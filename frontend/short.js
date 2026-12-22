@@ -33,8 +33,57 @@
         </article>`).join("") || "<p>本轮没有合格候选。缺失和过期报价不计入覆盖。</p>"}</div>
       ${w.exits?.length?"<p>持仓观察　"+w.exits.map(x=>esc(x.name)+" "+value(x.pct)+" · "+esc(x.reason)).join("　")+"</p>":""}`;
   }
+  const arms = {base:"动量对照",entry:"板块与回踩",exit:"提前退出",agent:"AI 过滤"};
+  function minutePanel(run) {
+    if (!run) return "<p>P25 · 等待首次盘后冻结</p>";
+    const t=run.today;
+    const heading = `<div class="short-strip"><b>${esc(run.day)} · ${esc(run.action)}</b>
+      <span>股票 ${esc(run.days.stock)} 日　ETF ${esc(run.days.etf)} 日</span>
+      <span>覆盖峰值 ${esc(t.peak_coverage)} 只 · 盘口匹配 ${esc(t.filled)} / ${esc(t.attempts)}</span>
+      <span>${esc(run.trials)} 次试验校正 · ${esc(run.version)}</span></div>`;
+    const tables = [["stock","股票"],["etf","ETF"]].map(([kind,title])=>{
+      if (!run.days[kind]) return "";
+      return `<h5>${title} · 已结算 ${esc(run.days[kind])} 日</h5>
+        <div class="rs-scroll"><table><thead><tr><th>方案</th><th>评级</th><th>净收益</th>
+        <th>相对动量</th><th>相对 P24</th><th>最大回撤</th><th>成交率</th><th>独立前瞻</th><th>复核</th></tr></thead>
+        <tbody>${Object.entries(arms).map(([key,label])=>{
+          const m=run.models[kind][key], s=m.metrics;
+          return `<tr><td>${label}</td><td>${esc(m.grade)}</td><td>${value(s.net)}</td>
+            <td>${key==="base"?"—":value(s.relative)}</td><td>${value(s.p24)}</td><td>${value(s.dd)}</td>
+            <td>${s.fill_pct==null?"—":esc(s.fill_pct)+"%"} · ${esc(s.filled)}/${esc(s.attempts)}</td>
+            <td>${esc(m.rounds)} 期</td><td><details><summary>${esc(m.reasons[0]||"达标待复核")}</summary>
+            ${esc(m.reasons.slice(1).join(" · "))}<p>双倍成本 ${value(s.stress)} · 剔除最佳 ${value(s.ex_best)}
+            · 换手 ${esc(s.turnover.toFixed(1))}% · 平均盈 / 亏（元） ${esc(s.win.toFixed(2))} / ${esc(s.loss.toFixed(2))}
+            · T+1 锁定 ${esc(s.locked)} 次 · AI 配对 ${esc(s.paired)} 次</p>
+            ${m.hold?`样本外 ${value(m.oos.net)} · 留出 ${value(m.hold.net)} · DSR ${esc((100*m.dsr).toFixed(1))}% · p ${esc(m.p.toFixed(3))} · 近 12 期有仓 ${esc(m.invested)} / 胜 ${esc(m.wins)}`:""}
+            </details></td></tr>`;
+        }).join("")}</tbody></table></div>`;
+    }).join("");
+    return `<div class="minute-results">${heading}${tables||"<small>待验证 · 每池至少 120 个已结算交易日，再观察至少 12 期独立前瞻。缺失盘口不补造。</small>"}</div>`;
+  }
+  let minuteSnapshot="",minuteScan="";
+  function renderMinute(next) {
+    const report=el("minute-report"), live=el("minute-live");
+    if (!report || !live) return;
+    const signature=next.day+"/"+next.config.revision+"/"+next.minute?.day+"/"+next.minute?.version;
+    if (signature!==minuteSnapshot) {
+      report.innerHTML=minutePanel(next.minute);
+      minuteSnapshot=signature;
+      minuteScan="";
+      live.textContent=next.config.enabled?"连续交易时段每分钟复核，早盘 10 点前记录入场，全天跟踪退出。":"盘中助手未启动。";
+    }
+    const scan=next.updates.find(x=>x.job==="minute");
+    if (!scan || scan.state==="running" || scan.id===minuteScan) return;
+    minuteScan=scan.id;
+    const m=scan.minute||{};
+    live.innerHTML=`<div class="short-strip"><b>${esc(scan.stamp?.slice(11,19))} 北京 · ${esc(scan.summary)}</b>
+      <span>${esc(m.source)}</span></div><div class="short-cards">${(m.cards||[]).map(x=>
+      `<article><strong>${esc(x.name)} ${value(x.pct)}</strong><small>${esc(x.symbol)} · ${esc(x.bar)}</small>
+      <span>${esc(x.sector)} · ${esc(x.reason)}</span></article>`).join("")}</div>`;
+  }
   let latest="", identity="";
   function render(next) {
+    renderMinute(next);
     const id=next.day+"/"+next.config.revision;
     if (id!==identity) {
       identity=id;
@@ -68,7 +117,7 @@
     const diff=(u,v)=>[...u].filter(x=>!v.has(x)).slice(0,6).join("，")||"无";
     return "本机 / 对照机　"+(changes.join(" · ")||"主要配置与损益相同")+"\n仅本机　"+diff(local,remote)+"\n仅对照机　"+diff(remote,local);
   }
-  window.shortDesk={panel,render,cards,compare};
+  window.shortDesk={panel,render,cards,compare,minutePanel};
   if (!el("body")) return;
   el("snapshot").onclick=async()=>{
     el("snapshot").disabled=true;

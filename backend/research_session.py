@@ -87,7 +87,7 @@ def release_predictor_if_needed(service, *, connected=True, batch_finished=False
 
 
 def check_memory(step, *, after_close=False, intraday=False):
-    if step in ("short_research", "expert_research", "profit_research", "daily_diagnostics", "adaptive_forward", "weekly_validation", "daily_evolution", "strategy_comparison", "shadow_forward", "screen", "kronos", "meta_predict", "preview"):
+    if step in ("minute_research", "short_research", "expert_research", "profit_research", "daily_diagnostics", "adaptive_forward", "weekly_validation", "daily_evolution", "strategy_comparison", "shadow_forward", "screen", "kronos", "meta_predict", "preview"):
         free = available_mb()
         if intraday and free is not None and free < 1024:
             # Release only our idle model. Do not page the API or risk monitor out.
