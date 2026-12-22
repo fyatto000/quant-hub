@@ -447,6 +447,27 @@ class IntradayTests(unittest.TestCase):
         self.assertNotIn("orders", result)
         self.assertEqual([x["etf"] for x in result["ideas"]["cards"]], [False, True])
 
+    def test_short_fill_checks_cash_again_at_new_ask(self):
+        import json
+        self.at = self.at.replace(hour=9,minute=45)
+        self.quote.update(price=10., ask=10.04, bid=10., previous=10.,
+                          ask_qty=6000, quoted_at=self.at.isoformat())
+        cfg = agent.configure(1,"auto",6,30,agent.overview()["config"]["revision"])
+        guard = dict(date=DAY,last_order=None,groups={KEY:"行业"},peak=1000000.,
+                     settings={},drawdown_pct=0.,target_pct=70.)
+        self.enterContext(patch("backend.short_route.verified_record",
+                          return_value=dict(version="v",summary=dict(ready=["测试"]))))
+        for qty,cap in [(1000,10030.),(5000,60000.),(1000,None)]:
+            order = dict(symbol=KEY,side="buy",qty=qty,ref_price=10.,short_version="v",
+                         short_strategy="p24:测试",short_cash_limit=cap)
+            ticket = dict(quote=self.quote,config=cfg,run_id=1,order=order)
+            row = dict(job="model",result=json.dumps(dict(orders=[order])))
+            with patch.object(agent,"_check_run",return_value=row), self.assertRaisesRegex(ValueError,"短线含费"):
+                paper.place_paper_order(1,KEY,"buy",qty,price=10.04,name="测试",source="auto_quant",
+                                        portfolio_guard=guard,intraday_ticket=ticket)
+        self.assertFalse(agent._positions(1))
+        self.assertFalse(agent.overview()["fills"])
+
     def test_quant_buy_and_gate(self):
         import time
         self.enterContext(patch("backend.sentiment_service._recent_trade_date_str",return_value=DAY))

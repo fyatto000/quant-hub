@@ -805,6 +805,13 @@ def place_paper_order(
             cur_mv = sum(float(r["total_qty"]) * float(r["last_price"]) for r in all_pos)
             equity_est = max(1.0, float(acc["cash"]) + cur_mv)
             existing_mv = float(pos["total_qty"]) * float(pos["last_price"]) if pos else 0.0
+            if intraday_ticket and intraday_ticket["order"].get("short_version"):
+                # Reprice at the actual ask, including slippage and fees, after preceding fills.
+                limit = intraday_ticket["order"].get("short_cash_limit")
+                nav_after = equity_est - total_cost + qty_int * ref_price
+                if (type(limit) not in (int, float) or not math.isfinite(limit)
+                        or not 0 < total_cost <= min(limit, nav_after * .05)):
+                    raise ValueError("短线含费成交金额超过计划或净值上限，请重新评估")
             single_pct_after = ((existing_mv + gross) / equity_est) * 100.0
             total_pct_after = ((cur_mv + gross) / equity_est) * 100.0
 
@@ -1570,7 +1577,8 @@ def run_auto_quant_rebalance(
                 "symbol": sym,
                 "name": pick["name"],
                 "side": "buy",
-                **({"short_version":gate["version_id"],"short_strategy":short_name} if short_name else {}),
+                **({"short_version":gate["version_id"], "short_strategy":short_name,
+                    "short_cash_limit":alloc} if short_name else {}),
                 "qty": qty,
                 "ref_price": px,
                 "est_amount": est_amt, **estimate,
