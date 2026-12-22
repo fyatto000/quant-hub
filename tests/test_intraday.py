@@ -179,6 +179,17 @@ class IntradayTests(unittest.TestCase):
         self.assertNotEqual(agent.schedule(self.at.replace(hour=14,minute=49))["model"],
                             agent.schedule(self.at.replace(hour=14,minute=50))["model"])
 
+    def test_chart_calendar_is_independent_of_order_phase_and_account(self):
+        self.at = self.at.replace(hour=14, minute=58)
+        snapshot = agent.overview()
+        self.assertEqual(snapshot["phase"], "closed")
+        self.assertTrue(snapshot["session_day"])
+        self.at = self.at.replace(month=10, day=1)
+        self.assertFalse(agent.overview()["session_day"])
+        self.at = self.at.replace(year=2098)
+        self.assertFalse(agent.overview()["calendar_ready"])
+        self.assertFalse(agent.overview()["session_day"])
+
     def test_default_advice_does_not_order(self):
         self.assertFalse(agent.overview()["config"]["enabled"])
         self.hold()

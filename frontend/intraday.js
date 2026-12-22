@@ -188,6 +188,7 @@
     }
   }
   function renderSnapshot(next) {
+    window.quantHub?.syncExchangeCalendar?.(next);
     const c = next.config;
     if (data?.config.revision !== c.revision) {
       for (const key of ["mode","limit","cooldown","pool_id"]) el(key).value = c[key] ?? "ashare_core";

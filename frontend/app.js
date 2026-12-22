@@ -1124,14 +1124,36 @@ function cacheSymbolBars(key, data, requestedAt) {
   trimHistoryCache();
 }
 
+// Mainland quotes use UTC+8 throughout the year, even when the desktop
+// follows daylight saving time. The chart has wider windows than order entry.
+let exchangeCalendar = null;
+function shanghaiClock(timestamp = Date.now()) {
+  const clock = new Date(timestamp + 8 * 3600000);
+  const day = clock.toISOString().slice(0, 10);
+  const weekday = clock.getUTCDay();
+  const calendar = exchangeCalendar?.day === day ? exchangeCalendar : null;
+  return {
+    day, minutes: clock.getUTCHours() * 60 + clock.getUTCMinutes(),
+    tradingDay: weekday >= 1 && weekday <= 5 && calendar?.open !== false,
+    unverified: calendar?.ready === false,
+  };
+}
+
+function syncExchangeCalendar({day, calendar_ready, session_day, phase}) {
+  const clock = shanghaiClock();
+  if (day !== clock.day) return;
+  // Older servers report "closed" from 14:57 onward, including the
+  // closing auction. Only infer a holiday within unambiguous hours.
+  const legacyClosed = phase === "closed" && clock.minutes >= 565 && clock.minutes < 897;
+  const open = calendar_ready !== false && (session_day ?? !legacyClosed);
+  if (exchangeCalendar?.day === day && exchangeCalendar.open === open && exchangeCalendar.ready === calendar_ready) return;
+  exchangeCalendar = {day, ready:calendar_ready, open};
+  updateLiveToggleUI();
+}
+
 function historyCacheTtlMs() {
-  const now = new Date();
-  const day = now.getDay();
-  const hhmm = now.getHours() * 60 + now.getMinutes();
-  if (day >= 1 && day <= 5 && hhmm >= 9 * 60 + 25 && hhmm <= 15 * 60 + 10) {
-    return 180_000;
-  }
-  return 1_800_000;
+  const {tradingDay, minutes} = shanghaiClock();
+  return tradingDay && minutes >= 565 && minutes <= 910 ? 180_000 : 1_800_000;
 }
 
 async function preloadWatchlistHistory() {
@@ -1267,25 +1289,29 @@ async function toggleCurrentWatchlist() {
 
 /* ---------- Symbol Loading & Kronos ---------- */
 
-function isAshareTradingSession() {
-  const now = new Date();
-  const day = now.getDay();
-  if (day < 1 || day > 5) return false;
-  const hhmm = now.getHours() * 60 + now.getMinutes();
-  return (hhmm >= 9 * 60 + 25 && hhmm <= 11 * 60 + 35) || (hhmm >= 12 * 60 + 55 && hhmm <= 15 * 60 + 5);
+function isAshareTradingSession(clock = shanghaiClock()) {
+  const {tradingDay, minutes} = clock;
+  return tradingDay && ((minutes >= 565 && minutes <= 695) || (minutes >= 775 && minutes <= 905));
 }
 
 function updateLiveToggleUI() {
   const btn = $("btn-live-toggle");
   if (!btn) return;
   if (!state.liveRefreshEnabled) {
-    btn.textContent = "盘中自动刷新: 关";
+    btn.textContent = "行情自动刷新 · 关";
     btn.style.borderColor = "";
     btn.style.color = "";
     return;
   }
-  const activeSession = isAshareTradingSession();
-  btn.textContent = activeSession ? "🟢 盘中自动刷新: 开" : "🕒 自动刷新: 休市待机";
+  const clock = shanghaiClock();
+  const activeSession = isAshareTradingSession(clock);
+  const lunch = clock.tradingDay && clock.minutes >= 690 && clock.minutes < 780;
+  const label = clock.unverified ? "日历待核验" :
+    !activeSession ? (lunch ? "午休待机" : "休市待机") :
+    clock.minutes < 570 ? "开盘前" : clock.minutes >= 900 ? "收盘后" :
+    lunch ? "午间" : "盘中";
+  const text = activeSession ? "🟢 行情自动刷新 · " + label : "🕒 行情刷新 · " + label;
+  if (btn.textContent !== text) btn.textContent = text;
   btn.style.borderColor = activeSession ? "rgba(16,185,129,0.55)" : "";
   btn.style.color = activeSession ? "#6ee7b7" : "";
 }
@@ -1328,7 +1354,7 @@ function applyLoadedSymbolData(data, { fromCache = false, silentLive = false } =
   updateCloseKpi();
   const srcLabel = data.data_source ? ` · 数据源 ${data.data_source}` : "";
   const cacheHint = fromCache ? " · 缓存" : "";
-  const nowStr = new Date().toTimeString().slice(0, 8);
+  const nowStr = new Date().toLocaleTimeString("zh-CN", {timeZone:"Asia/Shanghai", hourCycle:"h23"});
   const liveHint = silentLive ? ` · ${nowStr} 实时更新` : "";
   const basis = data.is_board ? "板块日线" : "前复权日线";
   $("active-meta").textContent = `${basis} · ${state.histBars.length} 个交易日 (截至 ${last?.date || "--"})${srcLabel}${cacheHint}${liveHint}`;
@@ -8051,6 +8077,7 @@ window.quantHub = {
   loadSymbol,
   requestBoardHistory,
   historyCacheTtlMs,
+  syncExchangeCalendar,
   runKronosForecast,
   runQuantScreen,
   syncQuantPool,

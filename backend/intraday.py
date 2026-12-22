@@ -557,7 +557,7 @@ def _overview(guide):
                 remaining=max(0,int(TTL-elapsed))))
         status = dict(config=cfg, phase=phase, active=active, day=str(at.date()), updates=updates, fills=fills,
                     next_model=next_model(at), drift=market.DRIFT,
-                    calendar_ready=at.year in market.CLOSURES)
+                    calendar_ready=at.year in market.CLOSURES, session_day=verified_session(at.date()))
         if guide and active:
             acc = c.execute("SELECT * FROM paper_accounts WHERE id=? AND status='active'", (account,)).fetchone()
             if acc:

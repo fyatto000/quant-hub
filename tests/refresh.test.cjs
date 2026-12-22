@@ -1131,3 +1131,51 @@ test("a stale index trend cannot replace a newer estimated board close",async()=
   assert.equal(data.indexReference,null);
   assert.equal(data.bars.at(-1).close,102);
 });
+
+test("workbench refresh and chart TTL use Shanghai time, regardless of host timezone", async()=>{
+  const {run,context,state}=loadPage();
+  const el=id=>context.document.getElementById(id);
+  el("tab-workbench").classList.contains=()=>true;
+  let requests=0;
+  context.fetch=async()=>{requests++;return {ok:false};};
+  const poll=async stamp=>{
+    context.instant=Date.parse(stamp);
+    run("Date.now=()=>instant");
+    await run("refreshActiveSymbolLive()");
+    return el("btn-live-toggle").textContent;
+  };
+  assert.match(await poll("2026-12-22T01:45:00-05:00"),/盘中/);
+  assert.equal(requests,1);
+  assert.equal(run("historyCacheTtlMs()"),180000);
+  assert.match(await poll("2026-07-05T21:30:00-04:00"),/盘中/); // New York Sunday, Shanghai Monday
+  assert.equal(requests,2);
+  assert.match(await poll("2026-12-22T12:00:00+08:00"),/午休/);
+  assert.match(await poll("2026-12-22T09:45:00-05:00"),/休市/);
+  assert.equal(run("historyCacheTtlMs()"),1800000);
+  assert.match(await poll("2026-12-19T10:30:00+08:00"),/休市/);
+  assert.equal(requests,2);
+  state.liveRefreshEnabled=false;
+  assert.match(await poll("2026-12-22T13:30:00+08:00"),/关/);
+  assert.equal(requests,2);
+});
+
+test("the chart respects verified holidays, unknown calendars and the closing auction",()=>{
+  const {run,context}=loadPage();
+  const sync=context.window.quantHub.syncExchangeCalendar;
+  const label=()=>context.document.getElementById("btn-live-toggle").textContent;
+  run('Date.now=()=>Date.parse("2026-10-01T10:00:00+08:00")');
+  sync({day:"2026-10-01",calendar_ready:true,phase:"closed",session_day:false});
+  assert.match(label(),/休市/);
+  assert.equal(run("isAshareTradingSession()"),false);
+  assert.equal(run("historyCacheTtlMs()"),1800000);
+  run('Date.now=()=>Date.parse("2026-12-22T14:58:00+08:00")');
+  sync({day:"2026-12-22",calendar_ready:true,phase:"closed"});
+  assert.match(label(),/盘中/);
+  assert.equal(run("isAshareTradingSession()"),true);
+  sync({day:"2026-10-01",session_day:false});
+  assert.equal(run("isAshareTradingSession()"),true);
+  run('Date.now=()=>Date.parse("2098-01-02T10:00:00+08:00")');
+  sync({day:"2098-01-02",calendar_ready:false,phase:"closed"});
+  assert.match(label(),/待核验/);
+  assert.equal(run("isAshareTradingSession()"),false);
+});
