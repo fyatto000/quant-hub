@@ -659,6 +659,64 @@ class LimitsUnavailable(RuntimeError):
     """No observed limit totals and no same-day record to fall back on."""
 
 
+def _beijing_limits(day):
+    """Use quoted exchange price bands. Turnover and the SH/SZ breadth stay separate."""
+    from . import board_service
+    from .data_providers import provider_registry
+    if not provider_registry.available_ohlcv("tencent"):
+        return None
+    symbols = sorted({key for board in board_service._catalog().get("boards", {}).values()
+                      for key in board.get("members", []) if key.startswith("bj") and len(key)==8})
+    if not symbols:
+        return None
+    quotes = {}
+    with httpx.Client(trust_env=False,timeout=2.5,headers={"User-Agent":_EM_HEADERS["User-Agent"]}) as client:
+        for start in range(0,len(symbols),80):
+            batch = board_service._batch(client,symbols[start:start+80])
+            if not batch:
+                return None
+            quotes.update(batch)
+    result = {f"limit_{side}_{kind}_codes":[] for side in ("up","down") for kind in ("st","nonst")}
+    covered = 0
+    for key,q in quotes.items():
+        code, name = key[2:],q["name"]
+        if not q["quoted_at"].startswith(day+"T") or q.get("volume") is None:
+            continue
+        if q["volume"] <= 0 or _is_non_limit_symbol(code,name):
+            covered += 1
+            continue
+        upper, lower = q.get("limit_up"),q.get("limit_down")
+        if not upper or not lower or not 0 < lower < q["previous"] < upper:
+            continue
+        covered += 1
+        kind = "st" if "ST" in name.upper() else "nonst"
+        for side,price in (("up",upper),("down",lower)):
+            if abs(q["price"]-price)<1e-6:
+                result[f"limit_{side}_{kind}_codes"].append(code)
+    if covered < len(symbols)*.98:
+        return None
+    return dict(codes=result,covered=covered,total=len(symbols))
+
+
+def _current_pool(frame, excluded):
+    if not excluded or not isinstance(frame,pd.DataFrame) or "代码" not in frame:
+        return frame
+    return frame.loc[~frame["代码"].map(lambda v:bool(_code_set([v]) & excluded))].copy()
+
+
+def _include_beijing(snapshot, bj):
+    # Preserve missing/partial SH/SZ lists as unverified; never promote a BJ-only scan.
+    result = dict(snapshot)
+    if bj:
+        for key, values in bj["codes"].items():
+            old = result.get(key)
+            count_key = key.removesuffix("_codes")
+            if isinstance(old,list) and len(_code_set(old)) == result.get(count_key,len(_code_set(old))):
+                result[key] = sorted(_code_set(old) | set(values))
+                result[count_key] = len(result[key])
+    return result
+
+
 def _limit_side(pool_df, snapshot, fallback, side: str) -> tuple[int | None, int, bool]:
     """Reconcile a single direction. Only combine code lists from the requested day."""
     prefix = f"limit_{side}"
@@ -730,12 +788,13 @@ def fetch_and_save_daily_sentiment(
     f_dt = pool.submit(_fetch_em_pool_with_fallback, "getTopicDTPool", ymd, ak.stock_zt_pool_dtgc_em, "fund:asc")
     f_em_st = pool.submit(_fetch_em_st_and_breadth_direct) if is_latest_day else None
     f_sina = pool.submit(_fetch_sina_limits_direct) if is_latest_day else None
+    f_bj = pool.submit(_beijing_limits, target_date) if is_latest_day else None
     f_sec = _submit_ak_guarded(pool, "concept_em", ak.stock_board_concept_name_em)
     f_ind = _submit_ak_guarded(pool, "industry_em", ak.stock_board_industry_name_em)
     f_spot = _submit_ak_guarded(pool, "spot_em", ak.stock_zh_a_spot_em)
     f_idx = pool.submit(_compute_index_turnover_metrics)
 
-    wait_list = [f for f in (f_zt, f_zb, f_dt, f_em_st, f_sina, f_sec, f_ind, f_spot, f_idx) if f is not None]
+    wait_list = [f for f in (f_zt, f_zb, f_dt, f_em_st, f_sina, f_bj, f_sec, f_ind, f_spot, f_idx) if f is not None]
     done, _ = wait_futures(wait_list, timeout=8.5)
     with _AK_GUARD_LOCK:
         for ak_key, ak_fut in (("concept_em", f_sec), ("industry_em", f_ind), ("spot_em", f_spot)):
@@ -755,6 +814,7 @@ def fetch_and_save_daily_sentiment(
     dt_df = _get_done(f_dt)
     em_direct = _get_done(f_em_st)
     sina_direct = _get_done(f_sina)
+    bj = _get_done(f_bj)
     sec_df = _get_done(f_sec)
     ind_df = _get_done(f_ind)
     spot_df = _get_done(f_spot)
@@ -764,6 +824,9 @@ def fetch_and_save_daily_sentiment(
     # Always cross-check the latest trade date, even when all domestic feeds responded.
     tv_snap = _safe_call(lambda: get_latest_market_turnover_snapshot(force_refresh=force_refresh)) if is_latest_day else None
 
+    tv_same_day = isinstance(tv_snap, dict) and str(tv_snap.get("trade_date") or "") == target_date
+    excluded = _code_set(tv_snap.get("limit_excluded_codes", [])) if tv_same_day else set()
+    zt_df, dt_df, zb_df = (_current_pool(df, excluded) for df in (zt_df, dt_df, zb_df))
     broken_count = int(len(zb_df)) if isinstance(zb_df, pd.DataFrame) and not zb_df.empty else 0
 
     if isinstance(zt_df, pd.DataFrame) or isinstance(zb_df, pd.DataFrame) or isinstance(dt_df, pd.DataFrame):
@@ -853,7 +916,6 @@ def fetch_and_save_daily_sentiment(
             if 1000.0 <= em_yi <= 45000.0:
                 tot_yi = em_yi
 
-    tv_same_day = isinstance(tv_snap, dict) and str(tv_snap.get("trade_date") or "") == target_date
     if isinstance(tv_snap, dict) and float(tv_snap.get("total_amount") or 0.0) > 1e11:
         tv_tot_yi = round(float(tv_snap["total_amount"]) / 1e8, 1)
         if tv_same_day and 1000.0 <= tv_tot_yi <= 45000.0 and ("全市场现货宽度" not in sources or tot_yi <= 0):
@@ -880,15 +942,18 @@ def fetch_and_save_daily_sentiment(
             sources.append(f"{label}全A涨跌停扫描(含ST)")
     if isinstance(em_direct, dict) and em_direct.get("has_st_exact") and not em_direct.get("has_limits"):
         scans.append({k: em_direct.get(k) for k in ("lu_st", "ld_st")})
-    snapshot = tv_snap if tv_same_day else {}
+    snapshot = _include_beijing(tv_snap if tv_same_day else {}, bj)
     if "limit_up_st" in snapshot or "limit_down_st" in snapshot:
-        sources.append("TradingView全A涨跌停(含ST)")
+        sources.append("TradingView沪深逐股核日")
+        if bj:
+            sources.append(f"腾讯北交所 {bj['covered']}/{bj['total']}")
     lu, limit_up_st_val, up_ok = _limit_side(zt_df, snapshot, scans, "up")
     ld, limit_down_st_val, down_ok = _limit_side(dt_df, snapshot, scans, "down")
     limits_reconciled = up_ok and down_ok
     if (lu is None or ld is None) and not prev_row:
         raise LimitsUnavailable("涨跌停明细暂不可用，请稍后重新采集。")
-    if not limits_reconciled and _has_closing_union(prev_row):
+    lost_bj = not bj and prev_row and "腾讯北交所" in str(prev_row.get("data_source"))
+    if (not limits_reconciled or lost_bj) and _has_closing_union(prev_row):
         # A transient network failure must not overwrite a verified closing result.
         return {**prev_row, "used_cache": True, "note": f"{prev_row['note']}；本次数据源不完整，保留已核对的收盘记录"}
     has_fresh_lu, has_fresh_ld = lu is not None, ld is not None
@@ -988,7 +1053,8 @@ def fetch_and_save_daily_sentiment(
     if has_fresh_lu and has_fresh_ld:
         ns_lu = max(0, limit_up_count - limit_up_st_val)
         ns_ld = max(0, limit_down_count - limit_down_st_val)
-        label = "全A含ST · 双源代码去重" if limits_reconciled else "部分数据源可用，未完成双源核对"
+        scope = "沪深北含ST" if bj else "沪深含ST（北交所未核）"
+        label = scope+" · 沪深双源代码去重" if limits_reconciled else "部分数据源可用，未完成双源核对"
         note_parts.append(
             f"{label}：涨停 {limit_up_count}家(非ST {ns_lu} / ST {limit_up_st_val}) · "
             f"跌停 {limit_down_count}家(非ST {ns_ld} / ST {limit_down_st_val})"

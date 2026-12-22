@@ -2006,7 +2006,7 @@ def _fetch_tradingview_market_turnover(
             "options": {"lang": "zh"},
             "markets": ["china"],
             "symbols": {"query": {"types": ["stock", "dr"]}},
-            "columns": ["exchange", "Value.Traded", "Value.Traded[1]", "Value.Traded[2]", "change", "description", "close", "close[1]"],
+            "columns": ["exchange", "Value.Traded", "Value.Traded[1]", "Value.Traded[2]", "change", "description", "close", "close[1]", "time", "volume"],
             "sort": {"sortBy": "Value.Traded", "sortOrder": "desc"},
             "range": [0, 6000],
         },
@@ -2024,6 +2024,8 @@ def _fetch_tradingview_market_turnover(
     lu_st_codes: list[str] = []
     ld_nonst_codes: list[str] = []
     ld_st_codes: list[str] = []
+    excluded_codes = set()
+    active_codes = set()
     for item in rows:
         d = item.get("d") or []
         if len(d) < 5:
@@ -2031,6 +2033,22 @@ def _fetch_tradingview_market_turnover(
         ex = d[0]
         if ex not in ("SSE", "SZSE"):
             continue
+        code = str(item.get("s") or "").split(":")[-1].strip()
+        if len(code) != 6 or not code.isdigit() or code.startswith(("200", "900")):
+            continue
+        # A halted stock's latest daily candle can predate the market by many sessions.
+        # Check each row before aggregating breadth, turnover or price limits.
+        try:
+            day = str(datetime.fromtimestamp(float(d[8]), CST).date())
+            volume = float(d[9])
+        except (IndexError, TypeError, ValueError, OSError, OverflowError):
+            continue
+        if day != lag_dates[0] or not math.isfinite(volume) or volume <= 0:
+            excluded_codes.add(code)
+            continue
+        if code in active_codes:
+            continue
+        active_codes.add(code)
         for k in range(3):
             val = d[1 + k]
             if val is not None:
@@ -2047,10 +2065,7 @@ def _fetch_tradingview_market_turnover(
                 adv_0 += 1
             elif fchg < 0:
                 dec_0 += 1
-            code = str(item.get("s") or "").split(":")[-1].strip()
-            desc = str(d[5] if len(d) > 5 and d[5] is not None else "").strip().upper()
-            if len(code) != 6 or not code.isdigit() or code.startswith(("200", "900")):
-                continue
+            desc = str(d[5] or "").strip().upper()
             if desc.startswith(("N", "C")):
                 continue
             is_st = "ST" in desc
@@ -2079,6 +2094,8 @@ def _fetch_tradingview_market_turnover(
                 else:
                     ld_nonst_codes.append(code)
 
+    if len(active_codes) < 3000:
+        return {}
     lu_nonst = len(lu_nonst_codes)
     lu_st = len(lu_st_codes)
     ld_nonst = len(ld_nonst_codes)
@@ -2099,11 +2116,12 @@ def _fetch_tradingview_market_turnover(
                 "limit_up_st": lu_st if k == 0 else 0,
                 "limit_down_nonst": ld_nonst if k == 0 else 0,
                 "limit_down_st": ld_st if k == 0 else 0,
+                "limit_excluded_codes": sorted(excluded_codes - active_codes) if k == 0 else [],
                 "limit_up_nonst_codes": lu_nonst_codes if k == 0 else [],
                 "limit_up_st_codes": lu_st_codes if k == 0 else [],
                 "limit_down_nonst_codes": ld_nonst_codes if k == 0 else [],
                 "limit_down_st_codes": ld_st_codes if k == 0 else [],
-                "source": "TradingView全A汇总",
+                "source": "TradingView沪深汇总",
             }
     return out
 
@@ -2351,6 +2369,7 @@ def get_market_turnover_map(
                     elif opt_k in ex_rec:
                         combined[opt_k] = int(ex_rec[opt_k])
                 for code_k in (
+                    "limit_excluded_codes",
                     "limit_up_nonst_codes",
                     "limit_up_st_codes",
                     "limit_down_nonst_codes",

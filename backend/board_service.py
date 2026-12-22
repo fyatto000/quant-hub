@@ -301,6 +301,8 @@ def _quotes(text, allowed):
                            quoted_at=stamp.replace(tzinfo=CST).isoformat(timespec="seconds"),
                            previous=prev, opening=_number(f[5]), volume=_number(f[6]),
                            bid=_number(f[9]), ask=_number(f[19]),
+                           limit_up=_number(f[47]) if len(f)>47 else None,
+                           limit_down=_number(f[48]) if len(f)>48 else None,
                            bid_qty=_lots(f[10]), ask_qty=_lots(f[20]))
     return out
 
