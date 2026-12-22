@@ -130,6 +130,15 @@ def check_ticket(c, ticket, account, pos, symbol, side, qty, px, day, guard):
         raise ValueError("对手价发生变化")
     if side == "buy" and (not guard or row["job"] != "model"):
         raise ValueError("买入缺少组合风控")
+    if side=="buy" and order.get("short_version"):
+        from .short_route import verified_record
+        record = verified_record(c,account,day)
+        q = ticket["quote"]
+        if (pos or at.strftime("%H:%M")>="10:00" or not record or record["version"]!=order["short_version"]
+                or order["short_strategy"].removeprefix("p24:") not in record["summary"]["ready"]
+                or not market.positive(q.get("ask_qty")) or not market.positive(q.get("previous"))
+                or px/q["previous"]>=1.09):
+            raise ValueError("短线授权、盘口或追涨限制未通过复核")
     if side == "buy" and pos:
         active = holding_forecasts.signal(c, cfg, pos, account, at, ticket["quote"]["price"])
         if active.get("avoid_add"):
@@ -343,7 +352,7 @@ def schedule(at):
         return {"auction": 1}
     if phase != "live":
         return {}
-    return {"risk":minutes*2+at.second//30, "radar":minutes//5,
+    return {"risk":minutes*2+at.second//30, "radar":minutes//5, "short":minutes//3,
             "model":100 if minutes >= 14*60+50 else minutes//15, "forecast":minutes//5}
 
 
@@ -411,6 +420,9 @@ def _work(cfg, job, at):
                     or schedule(current).get("model") != schedule(at).get("model")):
                 raise RuntimeError("时段或账户已变化，取消本轮评估")
         return model(account, at, cfg["pool_id"])
+    if job == "short":
+        from .short_scan import scan
+        return scan(at,_positions(account))
     if job == "morning":
         return market.morning()
     symbols = [x["canonical_key"] for x in _positions(account)]
@@ -435,6 +447,8 @@ def _finish(cfg, run_id, job, at, result, failed=False):
         if job in ("model","risk"):
             c.execute("""UPDATE intraday_runs SET state='expired' WHERE account_id=? AND day=?
                          AND job=? AND state='pending' AND id<?""", (account,day,job,run_id))
+        if job=="short" and result.get("orders"):
+            state, result = "error", dict(summary="观察任务不得生成委托")
         if result.get("orders") and (end-at).total_seconds() > 180:
             state = "error"
             result = dict(summary="评估耗时超过 3 分钟，已丢弃方案")
@@ -529,7 +543,7 @@ def _overview(guide):
         for f in fills:
             f["etf"] = market.parse_symbol(f["symbol"]).is_etf
         updates = []
-        for job in ("risk","model","forecast","radar","auction","morning"):
+        for job in ("risk","model","forecast","radar","auction","morning","short"):
             row = c.execute("""SELECT * FROM intraday_runs WHERE account_id=? AND day=? AND revision=?
                                AND job=? AND state!='cancelled' ORDER BY id DESC LIMIT 1""",
                             (*args,cfg["revision"],job)).fetchone()
@@ -551,7 +565,7 @@ def _overview(guide):
                 state="interrupted"
             updates.append(dict(id=row["id"], job=job, state=state, stamp=stamp.isoformat(timespec="seconds"),
                 age=max(0, int(elapsed)),
-                ideas=r.get("ideas", {}), holdings=r.get("holdings", previous_holdings),
+                watch=r.get("watch",{}), ideas=r.get("ideas", {}), holdings=r.get("holdings", previous_holdings),
                 summary=r.get("summary",""), orders=r.get("orders",[]), notes=r.get("notes",[]),
                 fills=r.get("fills",[]), errors=r.get("errors",[]), notify=r.get("notify") and elapsed<=60,
                 remaining=max(0,int(TTL-elapsed))))
@@ -605,6 +619,8 @@ async def loop():
                 # Reserve the shared compute lane for the 15-minute model first.
                 # Do not consume the other job's slot until it really starts.
                 # Risk and radar continue independently even during a memory retry.
+                if key=="short" and cfg["pool_id"]=="etf_core":
+                    continue
                 if key in ("forecast", "model") and ("model" in running or "forecast" in running):
                     continue
                 identity = (cfg["revision"],at.date(),slot)

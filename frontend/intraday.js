@@ -196,6 +196,8 @@
     }
     data = next;
     renderGuide(next);
+    try { window.shortDesk?.render(next); }
+    catch (error) { console.error("短线观察显示失败",error); }
     controls();
     const status = !c.enabled ? "未启动" : (next.active ? "已启动" : "等待工作台连接") + " · #" + c.account_id + " " + modes[c.mode];
     el("status").textContent = status + " · " + (next.calendar_ready === false ? "当年交易日历未更新，暂停运行" : phases[next.phase]) + "（北京）";

@@ -190,6 +190,16 @@ class IntradayTests(unittest.TestCase):
         self.assertFalse(agent.overview()["calendar_ready"])
         self.assertFalse(agent.overview()["session_day"])
 
+    def test_observation_cannot_place_an_order(self):
+        self.hold()
+        before = len(agent._positions(1))
+        bogus = {"summary":"test","orders":[{"symbol":KEY,"side":"sell","qty":1000}]}
+        with patch("backend.short_scan.scan",return_value=bogus):
+            status = self.scan(job="short")
+        self.assertEqual(status["state"],"error")
+        self.assertFalse(agent.overview()["fills"])
+        self.assertEqual(len(agent._positions(1)),before)
+
     def test_default_advice_does_not_order(self):
         self.assertFalse(agent.overview()["config"]["enabled"])
         self.hold()
@@ -336,6 +346,7 @@ class IntradayTests(unittest.TestCase):
             c.execute("CREATE TABLE watchlist(canonical_key TEXT)")
         agent.configure(1, "auto", 6, 30, "")
 
+        short = self.enterContext(patch("backend.short_scan.scan",return_value={"summary":"观察","orders":[]}))
         started, release = threading.Event(), threading.Event()
 
         def screen(*args):
@@ -367,11 +378,12 @@ class IntradayTests(unittest.TestCase):
                     for _ in range(100):
                         await sleep(.05)
                         status = agent.overview()
-                        if status["fills"] and len(status["updates"]) == 4:
+                        if status["fills"] and len(status["updates"]) == 5:
                             break
                     await sleep(.1)
                     self.assertEqual(len(status["fills"]), 1)
-                    self.assertEqual(len(status["updates"]), 4)
+                    self.assertEqual({u["job"] for u in status["updates"]},{"forecast","risk","radar","short","model"})
+                    short.assert_called_once()
                     refresh.assert_called_once()
                     model.assert_called_once()
                     radar.assert_called_once()

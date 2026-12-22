@@ -1179,3 +1179,18 @@ test("the chart respects verified holidays, unknown calendars and the closing au
   assert.match(label(),/待核验/);
   assert.equal(run("isAshareTradingSession()"),false);
 });
+
+test("short watch escapes source text, reports sample coverage and compares local diagnostics",()=>{
+  const {context,load}=loadPage();
+  load("short.js");
+  const {panel,cards,compare}=context.window.shortDesk;
+  const html=cards({stamp:"2026-12-22T10:00:00",source:"test",covered:10,total:20,hot:1,count:1,leaders:[],
+    cards:[{name:"<img>",symbol:"S",price:10,pct:6.2,tags:["MACD 多头"],reason:"延时",stamp:"09:44"}]});
+  assert.match(html,/有效 10 \/ 20/);
+  assert.match(html,/MACD 多头/);
+  assert.doesNotMatch(html,/<img>|data-plan/);
+  assert.match(panel({models:{},feedback:{observed:5,results:[]}}),/未买观察 5/);
+  const a={schema:"p24-v1",day:"2026-12-22",risk:{cash:100},settings:{},scans:[],performance:{},fills:[],audits:[]};
+  assert.match(compare(a,{...a,risk:{cash:80}}),/现金 100 \/ 80/);
+  assert.throws(()=>compare(a,{}));
+});

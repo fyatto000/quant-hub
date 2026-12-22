@@ -1479,6 +1479,29 @@ class IntradayOptions(BaseModel):
     acknowledge_auto: bool = False
 
 
+@app.get("/api/paper/short-report")
+def short_report(request: Request):
+    _workbench_only(request)
+    from .short_review import diagnostic
+    with intraday.db() as c:
+        c.execute("BEGIN")
+        return diagnostic(c,intraday.config(c),str(intraday.now().date()))
+
+
+@app.get("/api/paper/short-snapshot")
+def short_snapshot(request: Request):
+    _workbench_only(request)
+    from . import research_session, short_scan
+    if not research_session.present():
+        raise HTTPException(status_code=409,detail="等待本机工作台连接")
+    with intraday.db() as c:
+        cfg = intraday.config(c)
+    try:
+        return short_scan.scan(intraday.now(),intraday._positions(cfg["account_id"]))
+    except (ValueError,RuntimeError,OSError) as exc:
+        raise HTTPException(status_code=503,detail=str(exc)[:150]) from exc
+
+
 @app.get("/api/paper/intraday")
 def intraday_status(request: Request, guide: bool = False):
     _workbench_only(request)

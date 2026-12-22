@@ -68,7 +68,7 @@ def snapshot(c):
         data = json.loads(model["result"])
         scan = dict(stamp=model[0][:16].replace("T"," "), state=model[1], summary=data.get("summary"),
                     notes=data.get("notes",[])[:10])
-    return dict(account=acct, gates=gates, scan=scan, experts=latest("p23:experts:").get("summary"),
+    return dict(account=acct, gates=gates, scan=scan, short=latest("p24:short:").get("summary"), experts=latest("p23:experts:").get("summary"),
                 paired=_previous(c).get("summary"),
                 daily=dict(day=daily.get("day"),action=step.get("action"),promoted=step.get("promoted")),
                 weekly=dict(day=weekly.get("day"),grade=weekly.get("grade"),

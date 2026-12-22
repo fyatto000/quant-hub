@@ -253,6 +253,9 @@ def perform(key, day, options, summaries):
     if key == "shadow_forward":
         from .shadow_lab import run_shadow
         return run_shadow()
+    if key == "short_research":
+        from .short_lab import run
+        return run(day)
     if key == "expert_research":
         from .expert_lab import run
         return run(day)

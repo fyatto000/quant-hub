@@ -97,6 +97,22 @@ class EvolutionTests(TestCase):
         self.assertEqual(self.effects,["profit_research"])
         self.assertFalse(autonomy.needs_update(day))
 
+    def test_p24_repair_only_adds_short_research(self):
+        from backend import autonomy
+        day = str(self.now.date())
+        self.run_at(scheduled=True)
+        old = full.report(day)
+        old.pop("p24")
+        old["selected"].remove("short_research")
+        old["ledger"].pop("short_research")
+        old["steps"].pop("short_research")
+        ops._write_meta_json("p16:"+day,old)
+        self.assertTrue(autonomy.needs_update(day))
+        self.effects.clear()
+        self.run_at(5,scheduled=True)
+        self.assertEqual(self.effects,["short_research"])
+        self.assertFalse(autonomy.needs_update(day))
+
     def test_p23_repair_only_adds_expert_research(self):
         from backend import autonomy
         day = str(self.now.date())

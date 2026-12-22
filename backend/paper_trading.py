@@ -1205,6 +1205,21 @@ def run_auto_quant_rebalance(
             gate["allow_buy"] = False
             gate["reasons"].append("策略监测不可用，暂停自动买入" if monitor["status"] == "unavailable"
                                    else "同版本 5 日前瞻持续落后，暂停自动买入和排名轮动，继续跟踪")
+    short_exits = {}
+    short_name = ""
+    if intraday_preview and dry_run and model_type=="prism_moe":
+        from . import short_route
+        try:
+            with _connect() as conn:
+                record = short_route.verified_record(conn,acc,expected_td)
+                short_exits = short_route.owned_exits(conn,account_id,expected_td,record)
+            candidate = short_route.fallback(record,screener,gate,pool_id,expected_td,meta_gate,held,
+                datetime.now(CST),sentiment_ok=sentiment_ok,sent_date=sent_date,stale_positions=stale_positions)
+            if candidate:
+                gate, top_picks = candidate
+                short_name = gate["strategy"]
+        except (OSError,ValueError,TypeError,KeyError,AttributeError,sqlite3.Error):
+            logger.exception("P24 unavailable, keeping original controls")
     symbols = held | ({p["canonical_key"] for p in top_picks} if gate["allow_buy"] else set())
     try:
         groups, risk_flags = portfolio.classifications(symbols)
@@ -1286,7 +1301,7 @@ def run_auto_quant_rebalance(
         exiting_syms.update(already_trimmed)
     rank_cutoff = max(6, top_n + policy.rank_buffer)
     deep_rank_cutoff = max(10, top_n + policy.deep_rank_buffer)
-    all_ranks = screener["all_ranks"] if allow_buy else {}
+    all_ranks = screener["all_ranks"] if allow_buy and not short_name else {}
     regime_key = risk["regime"] if risk["valid"] else map_sentiment_cycle_to_regime(cycle_stage)
     signals = {}
     if positions and forecast_exit_mode != "off":
@@ -1344,6 +1359,8 @@ def run_auto_quant_rebalance(
             has_fundamental_risk=(sym in fund_risk_syms),
             rank_available=factor_rank is not None,
         )
+        if sym in short_exits and action != "sell_full":
+            action, reason = "sell_full", short_exits[sym]
         if action == "sell_full":
             sell_qty = avail_qty
         elif action == "sell_half":
@@ -1505,6 +1522,8 @@ def run_auto_quant_rebalance(
         vol_scale = min(1., risk["target_vol_pct"] / pick["ann_vol_20d_pct"])
         weight_cap = min(target_total_pct / slots * boost_mult, max_single_pct * .92) * vol_scale
         alloc = min(equity * weight_cap / 100 - existing_mv, rem_budget, single_cap_left, remaining_sector)
+        if short_name:
+            alloc = min(alloc, pick["short_budget"], equity*.05, pick["short_max_qty"]*px*1.002)
         if remaining_sector < min_order_notional:
             risk["skipped"].append(f"{sym} {group}剩余额度不足")
             continue
@@ -1519,6 +1538,12 @@ def run_auto_quant_rebalance(
         if qty <= 0 or (qty * px) < min_order_notional:
             continue
 
+        if short_name:
+            from .shadow_execution import _board
+            lot, step, _, maximum = _board(sym)
+            if qty<lot or qty>maximum or qty%step:
+                risk["skipped"].append(f"{sym} 短线整手与容量限制")
+                continue
         est_amt = round(qty * px, 2)
         estimate = roundtrip(px, qty, acc, parsed_pick.is_etf)
         if estimate["roundtrip_bps"] > acc["max_roundtrip_bps"] + 1e-9:
@@ -1531,6 +1556,10 @@ def run_auto_quant_rebalance(
         rem_budget -= estimate["cash_required"]
         by_group[group] += est_amt
         sl_px, tp_px = entry_levels(px, parsed_pick.is_etf, policy)
+        strategy_label = "多因子"
+        if short_name:
+            sl_px = max(sl_px,round(px*.95,dec))
+            strategy_label = f"[{short_name}@{gate['version_id'][:12]}] 短线"
         meta_tag = (
             f" · Meta-Alpha 5维共振看多({float(msig.get('expected_return_pct') or 0):+.1f}%)"
             if boost_mult > 1.0 and msig
@@ -1541,6 +1570,7 @@ def run_auto_quant_rebalance(
                 "symbol": sym,
                 "name": pick["name"],
                 "side": "buy",
+                **({"short_version":gate["version_id"],"short_strategy":short_name} if short_name else {}),
                 "qty": qty,
                 "ref_price": px,
                 "est_amount": est_amt, **estimate,
@@ -1549,7 +1579,7 @@ def run_auto_quant_rebalance(
                 "ret_5d_pct": pick.get("ret_5d_pct"),
                 "stop_loss_price": sl_px,
                 "take_profit_price": tp_px,
-                "reason": f"多因子排名 #{pick['rank']}（评分 {pick['score']} · 5日 {float(pick.get('ret_5d_pct') or 0):+.2f}%{meta_tag}） · {group} · 波动缩放 {vol_scale:.0%}",
+                "reason": f"{strategy_label}排名 #{pick['rank']}（评分 {pick['score']} · 5日 {float(pick.get('ret_5d_pct') or 0):+.2f}%{meta_tag}） · {group} · 波动缩放 {vol_scale:.0%}",
             }
         )
 
@@ -1589,7 +1619,7 @@ def run_auto_quant_rebalance(
             """INSERT INTO paper_rebalance_audit
                (account_id, created_at, dry_run, model_type, pool_id, gate_json, plan_json)
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (account_id, now_iso, int(dry_run), model_type, pool_id,
+            (account_id, now_iso, int(dry_run), short_name or model_type, pool_id,
              json.dumps(gate, ensure_ascii=False), json.dumps(audit_plan, ensure_ascii=False)),
         ).lastrowid
 
