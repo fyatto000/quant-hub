@@ -268,7 +268,7 @@
                 <div id="ta-chart-meta" class="muted">等待 AI 研判完成后自动提取关键位与推演路径</div>
               </div>
               <div style="display:flex;gap:6px;align-items:center;">
-                <button id="btn-lock-ta-chart" class="btn btn-amber btn-xs" type="button" title="将当前 AI 研判关键位与预测路径锁定到复盘库">锁定 AI 研判入库</button>
+                <button id="btn-lock-ta-chart" class="btn btn-amber btn-xs" type="button" title="按原报告重试锁定三个交易日的预测">锁定 AI 1/3/5 日</button>
                 <button id="btn-refresh-ta-chart" class="btn btn-secondary btn-xs" type="button">刷新研判图</button>
                 <button id="btn-hide-ta-chart" class="btn btn-secondary btn-xs" type="button">✕ 收起</button>
               </div>
@@ -299,7 +299,7 @@
           </div>
 
           <div class="quick-prompts">
-            <button class="chip-sm active" data-tpl="comprehensive" type="button">全面预测并锁定入库</button>
+            <button class="chip-sm active" data-tpl="comprehensive" type="button">全面预测 · 1/3/5 日入库</button>
             <button class="chip-sm" data-tpl="risk" type="button">价值排雷 + 趋势止损</button>
             <button class="chip-sm" data-tpl="macro" type="button">外围联动 + 公告快讯</button>
           </div>
@@ -314,6 +314,7 @@
             </div>
           </div>
 
+          <div id="agent-lock-status" class="muted" role="status"></div>
           <div id="tool-feed" class="tool-feed"></div>
 
           <div id="agent-output" class="agent-output markdown-body">
@@ -702,7 +703,7 @@
     <section id="tab-review" class="tab-panel">
       <details class="guide-banner">
         <summary>预测复盘 · 如何记录和结算预测？</summary>
-        <p>这里只统计已锁定的预测。你可以在工作台锁定 Kronos 结果，使用 AI 的「全面预测并锁定入库」，或选择「手动锁定预测」。到期交易日收盘后，点击「立即结算到期预测」更新胜率、方向收益与错题本。</p>
+        <p>这里只统计已锁定的预测。你可以在工作台锁定 Kronos 结果，使用 AI 的「全面预测 · 1/3/5 日入库」，或选择「手动锁定预测」。到期交易日收盘后，点击「立即结算到期预测」更新胜率、方向收益与错题本。</p>
       </details>
       <div class="review-header">
         <div class="kpi-row review-kpis review-kpis-5">
@@ -1736,7 +1737,7 @@
       </main>
     </div>
   </dialog>
-  <script src="/static/app.js?v=p24"></script>
+  <script src="/static/app.js?v=ta135"></script>
   <script src="/static/boards.js?v=board-watch1"></script>
   <script src="/static/evolution.js?v=p24"></script>
   <script src="/static/trade-reference.js?v=desk1"></script>

@@ -1133,13 +1133,79 @@ def refresh_statistical_rules(cal: dict | None = None) -> list[dict[str, Any]]:
     return created
 
 
-async def run_llm_reflexion(llm_model: str = "deepseek-flash") -> dict[str, Any]:
+def _validated_reflection(payload):
+    """Validate the complete model response before updating any AI suggestions."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("choices"), list) or not payload["choices"]:
+        raise ValueError("模型未返回候选结果")
+    choice = payload["choices"][0]
+    if not isinstance(choice, dict):
+        raise ValueError("模型响应结构异常")
+    if choice.get("finish_reason") == "length":
+        raise ValueError("模型输出超长，建议被截断")
+    message = choice.get("message")
+    text = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("模型返回了空白内容")
+    text = text.strip()
+    fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.I | re.S)
+    try:
+        data = json.loads(fence.group(1) if fence else text)
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError("模型返回的 JSON 格式不完整") from exc
+    items = data.get("rules") if isinstance(data, dict) else None
+    if not isinstance(items, list) or not 1 <= len(items) <= 4:
+        raise ValueError("模型未提供有效的建议列表")
+    result = {}
+    for item in items:
+        if not isinstance(item, dict) or any(not isinstance(item.get(k),str) or not item[k].strip()
+                                             for k in ("key","condition","rule","category")):
+            raise ValueError("研判建议缺少必要字段")
+        key = item["key"].strip().lower().removeprefix("llm_")
+        cat = item["category"].strip()
+        if (not re.fullmatch("[a-z][a-z0-9_]{0,39}",key) or key in result
+                or cat not in {"kronos_bias","paper_loss","regime_risk","entry_timing"}):
+            raise ValueError("研判建议标识重复或分类无效")
+        conf = item.get("confidence", .75)
+        if type(conf) not in (int,float) or not 0 <= conf <= 1:
+            raise ValueError("研判建议置信度无效")
+        result[key] = (cat, item["condition"].strip(), item["rule"].strip(), max(.5, min(.95, conf)))
+    return result
+
+
+async def _request_reflection(client, prompt, llm_model, api_key):
     from .autonomy import bounded
+    from .rd_agent_service import DEEPSEEK_API_URL
+    for attempt in range(2):
+        hint = ("上次没有得到有效结果。请缩短为 1 到 3 条建议，直接从左花括号开始，"
+                "严格遵循示例字段和类型，不要解释、代码块或额外文字。") if attempt else ""
+        resp = await client.post(
+            DEEPSEEK_API_URL,
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json=bounded({
+                "model": llm_model,
+                "messages": [
+                    {"role": "system", "content": "你是量化系统反思专家，必须返回非空 JSON 对象。"+hint},
+                    {"role": "user", "content": prompt},
+                ],
+                "response_format": {"type": "json_object"},
+                "max_tokens": 3072,
+                "temperature": 0 if attempt else .25,
+            }),
+        )
+        resp.raise_for_status()
+        try:
+            return _validated_reflection(resp.json())
+        except ValueError as exc:
+            if attempt:
+                reason = "模型服务未返回 JSON" if isinstance(exc, json.JSONDecodeError) else str(exc)
+                raise ValueError(f"{reason}。已重试 1 次，未写入新建议，请稍后再试。") from exc
+
+
+async def run_llm_reflexion(llm_model: str = "deepseek-flash") -> dict[str, Any]:
     """Use DeepSeek to synthesize recent prediction mistakes & paper-trading losses into structured IF-THEN rules."""
-    from .rd_agent_service import DEEPSEEK_API_URL, _extract_json_obj, _read_deepseek_key
+    from .rd_agent_service import _read_deepseek_key
     from .review_db import get_review_summary
 
-    refresh_statistical_rules()
     rev = get_review_summary(limit=30)
     mistakes = (rev.get("mistakes") or [])[:15]
     attr = analyze_paper_trade_attribution()
@@ -1170,41 +1236,18 @@ async def run_llm_reflexion(llm_model: str = "deepseek-flash") -> dict[str, Any]
         f"【Meta-Alpha 5维】累计胜率={gate.get('cumulative_hit_rate')}%，权重={json.dumps(gate.get('weights') or {}, ensure_ascii=False)}\n"
         f"【模拟盘真实亏损归因】\n" + ("\n".join(p_lines) if p_lines else "- 暂无") + "\n\n"
         f"【近期预测错题样本】\n" + ("\n".join(m_lines) if m_lines else "- 暂无") + "\n\n"
-        '请严格返回 JSON 对象：{"rules": [{"key": "英文蛇形短key", "category": "kronos_bias|paper_loss|regime_risk|entry_timing", '
+        'key 用英文小写和下划线，不超过 40 字符。category 从 kronos_bias、paper_loss、regime_risk、entry_timing 中选一项。'
+        '请严格返回 JSON 对象，例如 {"rules": [{"key": "risk_check", "category": "regime_risk", '
         '"condition": "触发条件(25字内)", "rule": "可执行具体纪律(60字内)", "confidence": 0.78}]}'
     )
 
     api_key = _read_deepseek_key()
     async with httpx.AsyncClient(timeout=60.0) as client:
-        resp = await client.post(
-            DEEPSEEK_API_URL,
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json=bounded({
-                "model": llm_model,
-                "messages": [
-                    {"role": "system", "content": "你是严谨的量化系统反思专家，只输出合法 JSON。"},
-                    {"role": "user", "content": prompt},
-                ],
-                "response_format": {"type": "json_object"},
-                "temperature": 0.25,
-            }),
-        )
-        resp.raise_for_status()
-        raw_text = resp.json()["choices"][0]["message"]["content"]
+        rules = await _request_reflection(client, prompt, llm_model, api_key)
 
-    parsed = _extract_json_obj(raw_text)
-    raw_rules = parsed.get("rules") if isinstance(parsed.get("rules"), list) else []
+    refresh_statistical_rules()
     saved: list[dict[str, Any]] = []
-    for i, item in enumerate(raw_rules[:4]):
-        if not isinstance(item, dict):
-            continue
-        cond = str(item.get("condition") or "").strip()
-        rtxt = str(item.get("rule") or "").strip()
-        if not cond or not rtxt:
-            continue
-        raw_k = re.sub(r"[^a-z0-9_]+", "_", str(item.get("key") or f"llm_rule_{i+1}").lower()).strip("_") or f"llm_rule_{i+1}"
-        cat = str(item.get("category") or "regime_risk").strip()
-        conf = max(0.5, min(0.95, float(item.get("confidence") or 0.75)))
+    for raw_k, (cat, cond, rtxt, conf) in rules.items():
         saved.append(
             _upsert_rule(
                 rule_key=f"llm_{raw_k[:40]}",

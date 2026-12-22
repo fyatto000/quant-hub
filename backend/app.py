@@ -186,7 +186,20 @@ class RecordPredictionRequest(BaseModel):
     overwrite: bool = False
 
 
+class AgentForecastBase(BaseModel):
+    base_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    base_close: float = Field(gt=0, allow_inf_nan=False)
+
+
+class AgentReportRequest(AgentForecastBase):
+    symbol: str = Field(min_length=4, max_length=24)
+    name: str = Field("", max_length=120)
+    report_text: str = Field(min_length=10, max_length=100000)
+    overwrite: bool = False
+
+
 class AgentStreamRequest(BaseModel):
+    forecast: AgentForecastBase | None = None
     symbol: str | None = None
     prompt: str = Field(..., min_length=1, max_length=4000)
     mode: Literal["quick", "deep"] = "quick"
@@ -399,6 +412,14 @@ async def agent_stream(req: AgentStreamRequest):
     )
     sym_hint = f"[当前聚焦标的: {req.symbol}] " if req.symbol else ""
     full_prompt = f"{prefix}{sym_hint}{req.prompt.strip()}"
+    if req.forecast:
+        from .agent_card import instruction
+        from .market_data import parse_symbol
+        try:
+            key = parse_symbol(req.symbol or "").canonical_key
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        full_prompt += instruction(key, req.forecast.base_date, req.forecast.base_close)
     time_limit = "5m" if req.mode == "quick" else "8m"
     return StreamingResponse(
         stream_trading_agent(full_prompt, time_limit=time_limit, model=req.model),
@@ -409,6 +430,18 @@ async def agent_stream(req: AgentStreamRequest):
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@app.post("/api/agent/lock")
+def lock_agent_report(req: AgentReportRequest, request: Request):
+    from .review_db import record_agent_report
+    _workbench_only(request)
+    try:
+        return record_agent_report(**req.model_dump())
+    except DuplicatePredictionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 class AgentExtractRequest(BaseModel):

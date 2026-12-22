@@ -1194,3 +1194,46 @@ test("short watch escapes source text, reports sample coverage and compares loca
   assert.match(compare(a,{...a,risk:{cash:80}}),/现金 100 \/ 80/);
   assert.throws(()=>compare(a,{}));
 });
+
+test("TradingAgents comprehensive locks an immutable report, independent of Kronos and the chart", async () => {
+  const {context,run,state}=loadPage();
+  const el=context.document.getElementById;
+  context.document.querySelector=()=>null;
+  Object.assign(context,{AbortController,TextDecoder,setInterval(){},clearInterval(){}});
+  for(const id of ["btn-stop-agent","agent-sources"]) el(id).classList={add(){},remove(){}};
+  run("loadReviewDashboard=()=>{};renderMarkdown=s=>s;numberCitations=s=>s;extractTaVisualization=()=>{}");
+  Object.assign(state,{name:"测试",canonicalKey:"XSHG:600519",histBars:[{date:"2026-12-22",close:100}]});
+  el("pred-len").value="1";
+  el("agent-prompt").value=run('buildTemplate("comprehensive")');
+  assert.match(el("agent-prompt").value,/1、3、5/);
+  const calls=[];
+  const report="AI研判\nQH135 {}";
+  context.fetch=async(url,opts)=>{
+    const body=JSON.parse(opts.body);
+    calls.push({url,body});
+    if(url.endsWith("/stream")){
+      state.canonicalKey="XSHE:000001";
+      state.histBars[0].close=70;
+      let sent=false;
+      return {ok:true,body:{getReader(){return {read:async()=>{
+        if(sent)return {done:true};
+        sent=true;
+        return {value:new TextEncoder().encode("data: "+JSON.stringify({type:"done",answer:report})+"\n\n")};
+      }}}}};
+    }
+    return {ok:true,json:async()=>({records:[1,3,5].map(id=>({id,horizon_days:id,expected_return_pct:id,target_date:"date"}))})};
+  };
+  await run("runTradingAgent()");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(calls.map(x=>x.url),["/api/agent/stream","/api/agent/lock"]);
+  assert.equal(calls[1].body.symbol,"XSHG:600519");
+  assert.equal(calls[1].body.base_close,100);
+  assert.equal(calls[1].body.report_text,report);
+  assert.equal(calls[1].body.overwrite,false);
+  assert.equal(state.taSnapshot.predLen,5);
+  assert.match(el("agent-lock-status").textContent,/已锁定.*1 日.*3 日.*5 日/);
+  el("agent-prompt").value="只做风险研判";
+  await run("runTradingAgent()");
+  assert.equal(calls.length,3);
+  assert.equal(calls[2].body.forecast,undefined);
+});

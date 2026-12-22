@@ -127,7 +127,7 @@ async def stream_trading_agent(
                 level = event.get("level")
                 if level in ("warn", "error"):
                     yield _sse({"type": "notice", "level": level, "text": event.get("text") or ""})
-            elif ev_type == "turn.completed":
+            elif ev_type == "turn.completed" and not parent:
                 saw_terminal = True
                 yield _sse(
                     {
@@ -268,7 +268,7 @@ def _lookup_locked_ta_prediction(canonical_key: str, last_date: str, pred_len: i
                 SELECT direction, expected_return_pct, support_price, resistance_price, stop_loss_price
                 FROM predictions
                 WHERE symbol = ? AND base_date = ? AND source_engine LIKE '%TradingAgents%'
-                ORDER BY CASE WHEN horizon_days = ? THEN 0 ELSE 1 END, id DESC
+                AND horizon_days = ? ORDER BY id DESC
                 LIMIT 1
                 """,
                 (canonical_key, last_date, int(pred_len)),
@@ -493,6 +493,17 @@ async def extract_ta_forecast(
             support_price=support_price,
             resistance_price=resistance_price,
         )
+
+    # The helper may illustrate the path, but the report owns its three endpoints.
+    if pred_len == 5 and "QH135" in report_text:
+        from .agent_card import parse_card
+        explicit = parse_card(report_text, parsed.canonical_key, last_date, last_close)
+        for h, pct in explicit.items():
+            bar = clean_bars[h-1]
+            price = round(last_close * (1 + pct / 100), decimals)
+            bar.update(close=price, high=max(bar["high"],price), low=min(bar["low"],price))
+        exp_ret = explicit[pred_len]
+        direction = "bullish" if exp_ret >= .4 else "bearish" if exp_ret <= -.4 else "neutral"
 
     return {
         "symbol": parsed.code,

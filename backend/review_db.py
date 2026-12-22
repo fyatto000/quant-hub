@@ -32,13 +32,15 @@ DEFAULT_WATCHLIST: list[tuple[str, str, str]] = [
 ]
 
 
-def _connect() -> sqlite3.Connection:
+@contextmanager
+def _connect():
+    """Own the connection here. Callers can also supply a borrowed transaction."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=15000")
-    return conn
+    with closing(sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)) as conn, conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=15000")
+        yield conn
 
 
 def init_db(connection: sqlite3.Connection | None = None) -> None:
@@ -171,6 +173,11 @@ def known_sentiment(conn: sqlite3.Connection, base_date: str, as_of: datetime) -
 
 def record_prediction(payload: dict[str, Any], *, batch_key: str | None = None) -> dict[str, Any]:
     init_db()
+    with _connect() as conn:
+        return _record_prediction(conn, payload, batch_key, datetime.now(CST).isoformat(timespec="seconds"))
+
+
+def _record_prediction(conn, payload, batch_key, now_iso):
     parsed = parse_symbol(payload["symbol"])
     base_date = payload.get("base_date")
     base_close = payload.get("base_close")
@@ -194,79 +201,45 @@ def record_prediction(payload: dict[str, Any], *, batch_key: str | None = None) 
     overwrite = bool(payload.get("overwrite", False))
     incoming_source = str(payload.get("source_engine") or "TradingAgents+Kronos")
     incoming_family = _engine_family(incoming_source)
-    now_iso = datetime.now(CST).isoformat(timespec="seconds")
     global_ctx = payload.get("global_context")
     global_json = json.dumps(global_ctx, ensure_ascii=False) if global_ctx is not None else None
 
-    with _connect() as conn:
-        sentiment = known_sentiment(conn, base_date, datetime.fromisoformat(now_iso))
-        pending_same = conn.execute(
-            """
-            SELECT id, base_date, target_date, horizon_days, source_engine
-            FROM predictions
-            WHERE status = 'pending'
-              AND symbol = ?
-              AND horizon_days = ?
-              AND (base_date = ? OR target_date = ?)
-            ORDER BY id DESC
-            """,
-            (parsed.canonical_key, horizon, base_date, target_date),
-        ).fetchall()
-        dup = next((r for r in pending_same if _engine_family(r["source_engine"]) == incoming_family), None)
-        if dup:
-            if not overwrite:
-                raise DuplicatePredictionError(
-                    f"{name} ({parsed.canonical_key}) 已有同来源「{_engine_label(incoming_family)}」的待结算 {horizon} 天预测"
-                    f"（记录 #{dup['id']}，基准日 {dup['base_date']} → 目标日 {dup['target_date']}），"
-                    f"同一来源相同预测天数不可重复入库；不同来源（如 Kronos 与 AI 研判）可直接共存。"
-                )
-            updated_rationale = f"{payload['rationale']} [覆盖更新于 {now_iso[11:16]}]"
-            conn.execute(
-                """
-                UPDATE predictions
-                SET created_at = ?, name = ?, base_date = ?, base_close = ?, target_date = ?,
-                    direction = ?, expected_return_pct = ?, up_probability = ?, support_price = ?,
-                    resistance_price = ?, stop_loss_price = ?, confidence = ?, source_engine = ?,
-                    rationale = ?, global_context_json = ?, batch_key = ?, sentiment_at_lock = ?
-                WHERE id = ?
-                """,
-                (
-                    now_iso,
-                    name,
-                    base_date,
-                    round(float(base_close), 3 if parsed.is_etf else 2),
-                    target_date,
-                    payload["direction"],
-                    payload.get("expected_return_pct"),
-                    payload.get("up_probability"),
-                    payload.get("support_price"),
-                    payload.get("resistance_price"),
-                    payload.get("stop_loss_price"),
-                    payload.get("confidence") or "medium",
-                    incoming_source,
-                    updated_rationale,
-                    global_json, batch_key, sentiment,
-                    dup["id"],
-                ),
+    sentiment = known_sentiment(conn, base_date, datetime.fromisoformat(now_iso))
+    pending_same = conn.execute(
+        """
+        SELECT id, base_date, target_date, horizon_days, source_engine
+        FROM predictions
+        WHERE status = 'pending'
+          AND symbol = ?
+          AND horizon_days = ?
+          AND (base_date = ? OR target_date = ?)
+        ORDER BY id DESC
+        """,
+        (parsed.canonical_key, horizon, base_date, target_date),
+    ).fetchall()
+    dup = next((r for r in pending_same if _engine_family(r["source_engine"]) == incoming_family), None)
+    if dup:
+        if not overwrite:
+            raise DuplicatePredictionError(
+                f"{name} ({parsed.canonical_key}) 已有同来源「{_engine_label(incoming_family)}」的待结算 {horizon} 天预测"
+                f"（记录 #{dup['id']}，基准日 {dup['base_date']} → 目标日 {dup['target_date']}），"
+                f"同一来源相同预测天数不可重复入库；不同来源（如 Kronos 与 AI 研判）可直接共存。"
             )
-            conn.commit()
-            row = conn.execute("SELECT * FROM predictions WHERE id = ?", (dup["id"],)).fetchone()
-            return {**(dict(row) if row else {}), "overwritten": True}
-        cur = conn.execute(
+        updated_rationale = f"{payload['rationale']} [覆盖更新于 {now_iso[11:16]}]"
+        conn.execute(
             """
-            INSERT INTO predictions (
-                created_at, symbol, name, base_date, base_close, horizon_days, target_date,
-                direction, expected_return_pct, up_probability, support_price, resistance_price,
-                stop_loss_price, confidence, source_engine, rationale, global_context_json, batch_key, sentiment_at_lock, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+            UPDATE predictions
+            SET created_at = ?, name = ?, base_date = ?, base_close = ?, target_date = ?,
+                direction = ?, expected_return_pct = ?, up_probability = ?, support_price = ?,
+                resistance_price = ?, stop_loss_price = ?, confidence = ?, source_engine = ?,
+                rationale = ?, global_context_json = ?, batch_key = ?, sentiment_at_lock = ?
+            WHERE id = ?
             """,
             (
                 now_iso,
-                parsed.canonical_key,
                 name,
                 base_date,
                 round(float(base_close), 3 if parsed.is_etf else 2),
-                horizon,
                 target_date,
                 payload["direction"],
                 payload.get("expected_return_pct"),
@@ -275,14 +248,78 @@ def record_prediction(payload: dict[str, Any], *, batch_key: str | None = None) 
                 payload.get("resistance_price"),
                 payload.get("stop_loss_price"),
                 payload.get("confidence") or "medium",
-                payload.get("source_engine") or "TradingAgents+Kronos",
-                payload["rationale"],
+                incoming_source,
+                updated_rationale,
                 global_json, batch_key, sentiment,
+                dup["id"],
             ),
         )
-        conn.commit()
-        row = conn.execute("SELECT * FROM predictions WHERE id = ?", (cur.lastrowid,)).fetchone()
+        row = conn.execute("SELECT * FROM predictions WHERE id = ?", (dup["id"],)).fetchone()
+        return {**(dict(row) if row else {}), "overwritten": True}
+    cur = conn.execute(
+        """
+        INSERT INTO predictions (
+            created_at, symbol, name, base_date, base_close, horizon_days, target_date,
+            direction, expected_return_pct, up_probability, support_price, resistance_price,
+            stop_loss_price, confidence, source_engine, rationale, global_context_json, batch_key, sentiment_at_lock, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+        """,
+        (
+            now_iso,
+            parsed.canonical_key,
+            name,
+            base_date,
+            round(float(base_close), 3 if parsed.is_etf else 2),
+            horizon,
+            target_date,
+            payload["direction"],
+            payload.get("expected_return_pct"),
+            payload.get("up_probability"),
+            payload.get("support_price"),
+            payload.get("resistance_price"),
+            payload.get("stop_loss_price"),
+            payload.get("confidence") or "medium",
+            payload.get("source_engine") or "TradingAgents+Kronos",
+            payload["rationale"],
+            global_json, batch_key, sentiment,
+        ),
+    )
+    row = conn.execute("SELECT * FROM predictions WHERE id = ?", (cur.lastrowid,)).fetchone()
     return dict(row) if row else {}
+
+
+def record_agent_report(*, symbol, name, base_date, base_close, report_text, overwrite=False):
+    """One transaction for all explicit horizons, including user-confirmed replacements."""
+    import hashlib
+    from .agent_card import parse_card
+    from .trading_calendar import latest_session
+
+    key = parse_symbol(symbol).canonical_key
+    values = parse_card(report_text, key, base_date, base_close)
+    now = datetime.now(CST)
+    if base_date != str(latest_session(now)):
+        raise ValueError("行情基准日已过期，请刷新后重新研判")
+    batch = "ta135-" + hashlib.sha256(report_text.encode()).hexdigest()
+    init_db()
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        previous = conn.execute(
+            "SELECT id,horizon_days,target_date,expected_return_pct FROM predictions "
+            "WHERE symbol=? AND base_date=? AND batch_key=? ORDER BY horizon_days",
+            (key, base_date, batch),
+        ).fetchall()
+        if [r["horizon_days"] for r in previous] == list(values):
+            return {"records": [dict(r) for r in previous], "reused": True}
+        result = []
+        for h, pct in values.items():
+            direction = "bullish" if pct >= .4 else "bearish" if pct <= -.4 else "neutral"
+            payload = dict(symbol=key, name=name or key, base_date=base_date, base_close=base_close,
+                           horizon_days=h, expected_return_pct=pct, direction=direction,
+                           rationale=f"TradingAgents 第 {h} 个交易日累计预期 {pct:+.3f}% · {report_text[:600]}",
+                           source_engine="TradingAgents-AI", overwrite=overwrite)
+            row = _record_prediction(conn, payload, batch, now.isoformat(timespec="seconds"))
+            result.append({k: row[k] for k in ("id","horizon_days","target_date","expected_return_pct")})
+        return {"records": result, "reused": False}
 
 
 def _evaluate_hit(direction: str, actual_return_pct: float) -> tuple[int, str | None]:
@@ -659,7 +696,7 @@ def get_review_summary(
 
 @contextmanager
 def _watch_db():
-    with closing(_connect()) as conn:
+    with _connect() as conn:
         init_db(conn)
         with conn:
             yield conn

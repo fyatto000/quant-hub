@@ -1721,69 +1721,48 @@ async function lockCurrentKronosForecast() {
   }
 }
 
-async function lockTaChartPrediction() {
-  const snap = state.taSnapshot || state.taCache.get(state.canonicalKey) || null;
-  const ex = state.taExtract || snap?.extracted;
-  if (!ex || !ex.predicted_bars?.length) {
-    await showNoticeModal("请先点击右侧「▶ 开始 AI 研判」并生成 AI 研判K线图后再锁定入库。", {
-      title: "尚无 AI 研判图数据",
-      type: "warn",
-    });
+async function saveTaReport(snap, manual = false) {
+  if (!snap?.forecast || !snap.reportText) {
+    if (manual) await showNoticeModal("请先使用「全面预测 · 1/3/5 日入库」生成完整研判。", {type:"warn"});
     return;
   }
-  const btn = $("btn-lock-ta-chart");
-  const hist = (snap?.histBars?.length ? snap.histBars : state.histBars) || [];
-  const lastHist = hist[hist.length - 1];
-  const sym = snap?.canonicalKey || state.canonicalKey;
-  const symName = snap?.name || state.name || sym;
-  const pred = ex.predicted_bars;
-  const horizonDays = pred.length;
-  const lastPredClose = Number(pred[pred.length - 1]?.close || 0);
-  const baseClose = Number(lastHist?.close || 0);
-  const expRet = baseClose > 0 && lastPredClose > 0 ? Number((((lastPredClose / baseClose) - 1) * 100).toFixed(2)) : null;
-
-  let direction = "neutral";
-  if (expRet !== null) {
-    if (expRet >= 0.4) direction = "bullish";
-    else if (expRet <= -0.4) direction = "bearish";
-  }
-
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = "⏳ 锁定中...";
-  }
+  if (snap.saving) return;
+  snap.saving = true;
+  const label = snap.name || snap.canonicalKey;
+  const status = $("agent-lock-status");
+  const update = text => {
+    if (state.taSnapshot === snap && status) status.textContent = label + " · " + text;
+  };
+  const send = overwrite => fetch("/api/agent/lock", {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({symbol:snap.canonicalKey, name:snap.name || snap.canonicalKey,
+      ...snap.forecast, report_text:snap.reportText, overwrite}),
+  });
+  update("正在锁定 1/3/5 日预测…");
   try {
-    const summaryNote = ex.next_day_bias || (ex.plain_summary || []).slice(0, 2).join("；") || "TradingAgents AI 研判推演关键位";
-    const { cancelled, payload } = await postPredictionWithOverwritePrompt({
-      symbol: sym,
-      name: symName,
-      base_date: lastHist?.date || undefined,
-      base_close: baseClose || undefined,
-      direction,
-      horizon_days: horizonDays,
-      target_date: pred[pred.length - 1]?.date || undefined,
-      expected_return_pct: expRet,
-      support_price: ex.support_price ?? undefined,
-      resistance_price: ex.resistance_price ?? undefined,
-      stop_loss_price: ex.stop_loss_price ?? undefined,
-      confidence: "medium",
-      source_engine: "TradingAgents-AI",
-      rationale: `TradingAgents AI 研判 (${horizonDays}日推演): 预期 ${expRet !== null ? fmtPct(expRet) : "--"} · ${summaryNote}`,
-    });
-    if (cancelled) {
-      if (btn) btn.textContent = "锁定 AI 研判入库";
-      return;
+    let res = await send(false);
+    if (res.status === 409) {
+      update("已有同周期 AI 预测，保留原记录。可在研判图手动确认覆盖。");
+      if (!manual || !await showConfirmModal(
+        `是否用本次 ${label} 研判同时更新 1、3、5 日预测？已有待结算记录会被覆盖。`,
+        {title:"确认更新 AI 预测", type:"warn", okText:"更新三个周期", cancelText:"保留原预测"})) return;
+      res = await send(true);
     }
-    if (btn) {
-      btn.textContent = payload.overwritten ? `✓ 已覆盖 #${payload.id}` : `✓ 已入库 #${payload.id}`;
-    }
-    await loadReviewDashboard();
+    const data = await res.json();
+    if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : "请检查原报告及基准行情");
+    if (data.records?.map(r=>r.horizon_days).join(",") !== "1,3,5") throw new Error("未收到完整入库回执");
+    update((data.reused ? "已在库" : "已锁定") + "　" + data.records.map(r=>
+      `${r.horizon_days} 日 ${fmtPct(r.expected_return_pct)} → ${r.target_date} #${r.id}`).join("　"));
+    loadReviewDashboard();
   } catch (err) {
-    await showNoticeModal(err.message, { title: "AI 研判锁定失败", type: "warn" });
-    if (btn) btn.textContent = "锁定 AI 研判入库";
+    update("入库未确认 · " + err.message);
   } finally {
-    if (btn) btn.disabled = false;
+    snap.saving = false;
   }
+}
+
+function lockTaChartPrediction() {
+  return saveTaReport(state.taSnapshot, true);
 }
 
 async function batchForecastWatchlist() {
@@ -2011,7 +1990,7 @@ function renderTaChart(extracted, snapshot = state.taSnapshot) {
 
   const dirLabel = extracted.direction === "bullish" ? "偏多" : extracted.direction === "bearish" ? "偏空" : "震荡";
   $("ta-chart-meta").textContent =
-    `方向：${dirLabel} (${fmtPct(extracted.expected_return_pct)}) · 支撑 ${fmtScaled(extracted.support_price, scale, decimals)} · 压力 ${fmtScaled(extracted.resistance_price, scale, decimals)} · 止损 ${fmtScaled(extracted.stop_loss_price, scale, decimals)}`;
+    `${snapshot?.forecast ? "第 5 日方向" : "方向"}：${dirLabel} (${fmtPct(extracted.expected_return_pct)}) · 支撑 ${fmtScaled(extracted.support_price, scale, decimals)} · 压力 ${fmtScaled(extracted.resistance_price, scale, decimals)} · 止损 ${fmtScaled(extracted.stop_loss_price, scale, decimals)}`;
 
   const banner = $("ta-next-day-banner");
   if (extracted.next_day_bias) {
@@ -2051,7 +2030,8 @@ async function extractTaVisualization(reportText, snapshot = null) {
   if ($("ta-chart-title") && snap.canonicalKey) {
     $("ta-chart-title").textContent = `TradingAgents AI 研判推演与关键位图 · ${snap.name || snap.canonicalKey} (${snap.canonicalKey})`;
   }
-  $("ta-chart-meta").textContent = "正在提炼 TradingAgents 研判关键位与 5 日推演路径...";
+  const chartDays = snap.predLen || Number($("pred-len")?.value || 5);
+  $("ta-chart-meta").textContent = `正在提炼 TradingAgents 研判关键位与 ${chartDays} 日推演路径...`;
 
   try {
     const res = await fetch("/api/agent/extract", {
@@ -2063,7 +2043,7 @@ async function extractTaVisualization(reportText, snapshot = null) {
         last_date: lastHist.date,
         last_close: lastHist.close,
         report_text: reportText,
-        pred_len: Number($("pred-len")?.value || 5),
+        pred_len: chartDays,
         llm_model: getHelperLlmModel(),
       }),
     });
@@ -2399,10 +2379,8 @@ function initSearch() {
 
 function buildTemplate(tpl) {
   const label = `${state.name}(${state.canonicalKey})`;
-  const predLen = Number($("pred-len")?.value || 5);
-  const horizonHint = predLen === 1 ? "下一个交易日（1日后）" : `未来${predLen}个交易日`;
   if (tpl === "comprehensive") {
-    return `请调用 prediction_review(action='summary')、global_markets、kronos_forecast(symbol='${state.canonicalKey}', pred_len=${predLen})、quote、technicals 与 news，全面分析 ${label} ${horizonHint}走势，再用 prediction_review(action='record', horizon_days=${predLen}) 将本次预测锁定入库，最后输出风控建议与标准预测复盘卡。`;
+    return `请查询最新行情、技术指标、新闻及外围市场，结合可用的 Kronos 预测与复盘记录，全面分析 ${label}，分别给出第 1、3、5 个交易日相对基准价的累计预期涨跌幅、理由和风险。由工作台核验后统一入库。`;
   }
   if (tpl === "risk") {
     return `请按 value-moat-filter 与 trend-risk-discipline，调用 profile、news、price_history 和 technicals 检查 ${label} 的基本面排雷与最新趋势，给出支撑位、阻力位、硬止损与盈亏比。`;
@@ -2421,7 +2399,17 @@ async function runTradingAgent() {
   state.agentAbort?.abort();
   const controller = new AbortController();
   state.agentAbort = controller;
+  const base = state.histBars?.at(-1);
+  const autoLock = state.activeTpl === "comprehensive" && prompt === buildTemplate("comprehensive");
+  $("agent-lock-status").textContent = autoLock ? "等待 1/3/5 日研判结果" : "自定义分析 · 不自动入库";
+  if (autoLock && (!base?.date || !(Number(base.close)>0) || !state.canonicalKey)) {
+    $("agent-lock-status").textContent = "缺少基准行情，请刷新后再研判";
+    state.agentAbort = null;
+    return;
+  }
   const runSnap = {
+    forecast: autoLock ? {base_date:base.date, base_close:Number(base.close)} : undefined,
+    predLen: autoLock ? 5 : Number($("pred-len")?.value || 5),
     canonicalKey: state.canonicalKey,
     name: state.name,
     histBars: [...(state.histBars || [])],
@@ -2450,7 +2438,7 @@ async function runTradingAgent() {
   const timerId = setInterval(updateStatusTimer, 1000);
 
   feedEl.innerHTML = "";
-  outEl.innerHTML = `<p class="muted">AI 正在读取行情、外围市场与 Kronos 数据，请稍候...</p>`;
+  outEl.innerHTML = `<p class="muted">AI 正在研判，请稍候…</p>`;
   srcEl.classList.add("hidden");
   srcEl.innerHTML = "";
   state.toolBadges.clear();
@@ -2469,6 +2457,7 @@ async function runTradingAgent() {
   };
 
   const handleEvent = (ev) => {
+    if (receivedTerminal || controller.signal.aborted) return;
     if (ev.type === "thinking") {
       if (!state.toolBadges.size && !rawText) {
         phaseText = "AI 正在思考推理";
@@ -2507,8 +2496,9 @@ async function runTradingAgent() {
       receivedTerminal = true;
       const sources = ev.sources || [];
       const bodyText = ev.answer || rawText;
+      const readable = autoLock ? bodyText.replace(/^\s*QH135\s*\{.*\}\s*$/gm,"").trim() : bodyText;
       const finalMd = bodyText
-        ? numberCitations(bodyText, sources)
+        ? numberCitations(readable || bodyText, sources)
         : "本次请求在超时或步数限制内未生成完整正文（上方已显示已完成工具），建议重试或切换「深度多Agent」。";
       outEl.innerHTML = renderMarkdown(finalMd);
       if (sources.length) {
@@ -2530,7 +2520,8 @@ async function runTradingAgent() {
         state.taSnapshot = runSnap;
         state.taCache.set(runSnap.canonicalKey, runSnap);
       }
-      loadReviewDashboard();
+      if (autoLock && bodyText) saveTaReport(runSnap);
+      else if (autoLock) $("agent-lock-status").textContent = "报告为空，未入库";
       if (bodyText) {
         extractTaVisualization(bodyText, runSnap);
       }
@@ -2545,7 +2536,7 @@ async function runTradingAgent() {
     const res = await fetch("/api/agent/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ symbol: state.canonicalKey, prompt, mode, model }),
+      body: JSON.stringify({ symbol: runSnap.canonicalKey, prompt, mode, model, forecast:runSnap.forecast }),
       signal: controller.signal,
     });
     if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
@@ -2596,6 +2587,7 @@ async function runTradingAgent() {
     }
   } finally {
     clearInterval(timerId);
+    if (autoLock && !runSnap.reportText) $("agent-lock-status").textContent = "未收到完整研判，未入库";
     btnRun.disabled = false;
     btnStop.classList.add("hidden");
     state.agentAbort = null;
@@ -3062,7 +3054,7 @@ function renderReviewPanel(data) {
             </tr>`;
           })
           .join("")
-      : `<tr><td colspan="9" class="muted">暂无预测记录，可在工作台点击「全面预测并锁定入库」。</td></tr>`;
+      : `<tr><td colspan="9" class="muted">暂无预测记录，可在工作台点击「全面预测 · 1/3/5 日入库」。</td></tr>`;
     renderReviewAnalytics(data);
     window.nebulaUI?.refresh();
     maybeRenderDashboard();
