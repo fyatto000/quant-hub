@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sqlite3
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -20,6 +23,30 @@ from .market_data import (
 )
 
 CST = timezone(timedelta(hours=8))
+_AK_GUARD_LOCK = threading.Lock()
+_AK_INFLIGHT: set[str] = set()
+_AK_COOLDOWN_UNTIL: dict[str, float] = {}
+_AK_TIMEOUT_COOLDOWN_SEC = 600.0
+
+
+def _submit_ak_guarded(pool: ThreadPoolExecutor, key: str, fn):
+    """Submit a heavy paginated akshare call only if not already in-flight or cooled down."""
+    now_mono = time.monotonic()
+    with _AK_GUARD_LOCK:
+        if key in _AK_INFLIGHT or now_mono < _AK_COOLDOWN_UNTIL.get(key, 0.0):
+            return None
+        _AK_INFLIGHT.add(key)
+
+    def _runner():
+        try:
+            return fn()
+        except Exception:
+            return None
+        finally:
+            with _AK_GUARD_LOCK:
+                _AK_INFLIGHT.discard(key)
+
+    return pool.submit(_runner)
 
 SECTOR_ETF_PROXIES: list[tuple[str, str]] = [
     ("XSHG:512480", "半导体芯片"),
@@ -695,6 +722,7 @@ def fetch_and_save_daily_sentiment(
     is_latest_day = target_date == _recent_trade_date_str()
     sources: list[str] = []
 
+    os.environ.setdefault("TQDM_DISABLE", "1")
     import akshare as ak
     pool = ThreadPoolExecutor(max_workers=9)
     f_zt = pool.submit(_fetch_em_pool_with_fallback, "getTopicZTPool", ymd, ak.stock_zt_pool_em, "fbt:asc")
@@ -702,13 +730,17 @@ def fetch_and_save_daily_sentiment(
     f_dt = pool.submit(_fetch_em_pool_with_fallback, "getTopicDTPool", ymd, ak.stock_zt_pool_dtgc_em, "fund:asc")
     f_em_st = pool.submit(_fetch_em_st_and_breadth_direct) if is_latest_day else None
     f_sina = pool.submit(_fetch_sina_limits_direct) if is_latest_day else None
-    f_sec = pool.submit(_safe_call, ak.stock_board_concept_name_em)
-    f_ind = pool.submit(_safe_call, ak.stock_board_industry_name_em)
-    f_spot = pool.submit(_safe_call, ak.stock_zh_a_spot_em)
+    f_sec = _submit_ak_guarded(pool, "concept_em", ak.stock_board_concept_name_em)
+    f_ind = _submit_ak_guarded(pool, "industry_em", ak.stock_board_industry_name_em)
+    f_spot = _submit_ak_guarded(pool, "spot_em", ak.stock_zh_a_spot_em)
     f_idx = pool.submit(_compute_index_turnover_metrics)
 
     wait_list = [f for f in (f_zt, f_zb, f_dt, f_em_st, f_sina, f_sec, f_ind, f_spot, f_idx) if f is not None]
     done, _ = wait_futures(wait_list, timeout=8.5)
+    with _AK_GUARD_LOCK:
+        for ak_key, ak_fut in (("concept_em", f_sec), ("industry_em", f_ind), ("spot_em", f_spot)):
+            if ak_fut is not None and ak_fut not in done:
+                _AK_COOLDOWN_UNTIL[ak_key] = time.monotonic() + _AK_TIMEOUT_COOLDOWN_SEC
 
     def _get_done(fut, default=None):
         if fut is not None and fut in done:

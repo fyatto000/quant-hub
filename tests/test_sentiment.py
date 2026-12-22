@@ -73,3 +73,41 @@ class LimitTests(unittest.TestCase):
                "limit_down_st": 4, "note": "非ST主口径"}
         result = sentiment._row_to_dict(sentiment._row_to_dict(raw))
         self.assertEqual((result["limit_up_count"], result["limit_down_count"]), (22, 10))
+
+    def test_guarded_ak_skips_inflight_and_cooled_down_tasks(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        import time
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow():
+            started.set()
+            release.wait(2.0)
+            return "ok"
+
+        with sentiment._AK_GUARD_LOCK:
+            sentiment._AK_INFLIGHT.discard("test_slow")
+            sentiment._AK_COOLDOWN_UNTIL.pop("test_slow", None)
+
+        pool = ThreadPoolExecutor(max_workers=2)
+        try:
+            f1 = sentiment._submit_ak_guarded(pool, "test_slow", slow)
+            self.assertIsNotNone(f1)
+            self.assertTrue(started.wait(1.0))
+            # While still in-flight, duplicate submission must be skipped
+            self.assertIsNone(sentiment._submit_ak_guarded(pool, "test_slow", slow))
+            release.set()
+            self.assertEqual(f1.result(timeout=2.0), "ok")
+            # Cooldown also skips submission
+            with sentiment._AK_GUARD_LOCK:
+                sentiment._AK_COOLDOWN_UNTIL["test_slow"] = time.monotonic() + 60.0
+            self.assertIsNone(sentiment._submit_ak_guarded(pool, "test_slow", slow))
+        finally:
+            release.set()
+            pool.shutdown(wait=True)
+            with sentiment._AK_GUARD_LOCK:
+                sentiment._AK_INFLIGHT.discard("test_slow")
+                sentiment._AK_COOLDOWN_UNTIL.pop("test_slow", None)
+
