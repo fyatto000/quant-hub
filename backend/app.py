@@ -1575,6 +1575,23 @@ def intraday_start(request: Request, req: IntradayOptions):
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+class PilotOptions(BaseModel):
+    account_id: int = Field(ge=1)
+    revision: str
+    enabled: bool
+
+
+@app.post("/api/paper/intraday/pilot")
+def intraday_pilot(request: Request, req: PilotOptions):
+    _workbench_only(request)
+    from . import pilot_lab
+    try:
+        pilot_lab.configure(req.account_id,req.revision,req.enabled)
+        return intraday.overview(guide=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @app.post("/api/paper/intraday/stop")
 def intraday_stop(request: Request):
     _workbench_only(request)

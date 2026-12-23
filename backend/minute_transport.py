@@ -8,7 +8,8 @@ import time
 
 import httpx
 
-from . import minute_feed as feed, research_session
+from . import minute_feed as feed, research_session, intraday_market as market
+from .data_providers import provider_registry
 
 _LOCK = threading.Lock()
 _pause_until = 0.
@@ -117,7 +118,23 @@ def normalize(points, at):
     return bar
 
 
+def domestic_enabled():
+    return any(provider_registry.enabled_ohlcv(k) for k in ("tencent","sina","tdx","akshare_em"))
+
+
+def live_quotes(keys):
+    if not keys or not research_session.present() or not provider_registry.enabled_ohlcv("tencent"):
+        return {}
+    try:
+        return market.quotes(keys)
+    except _ERRORS:
+        return {}
+
+
 def confirmations(keys, at):
+    if not keys or not domestic_enabled():
+        return {}, {"detail":"无候选或国内行情未启用", "providers":{}}
+
     if at.strftime("%H%M") < "0934" or "1300" <= at.strftime("%H%M") < "1304":
         return {}, {"detail": "等待连续 4 根已结束的分钟线", "providers": {}}
     day = at.strftime("%Y%m%d")
@@ -127,13 +144,14 @@ def confirmations(keys, at):
         if not research_session.present() or time.monotonic() >= deadline:
             return key, None, "", "超时"
         code = feed.ticker(key)
-        bar, reason = _primary(client, code, at)
+        if provider_registry.enabled_ohlcv("tencent"):
+            bar, reason = _primary(client, code, at)
+        else:
+            bar, reason = None, "已禁用"
         if bar:
             return key, bar, "腾讯", ""
-        if not code.startswith(("sh", "sz")):
-            return key, None, "", reason
         providers = [("同花顺", _ths)]
-        if feed.asset(key) == "stock":
+        if feed.asset(key) == "stock" and not code.startswith("bj"):
             providers.insert(0, ("财联社", _cls))
         issue = "未通过"
         for name, fetch in providers:
@@ -152,6 +170,12 @@ def confirmations(keys, at):
     with httpx.Client(timeout=2.5, trust_env=False, headers={"User-Agent": "Mozilla/5.0"}) as client, \
             ThreadPoolExecutor(max_workers=4) as workers:
         results = list(workers.map(one, keys))
+        failed = [k for k,b,_,why in results if not b and "501" not in why and "403" not in why and "429" not in why]
+        if (failed and at.second<15 and time.monotonic()+6<deadline and research_session.present()
+                and any(b for _,b,_,_ in results)):
+            time.sleep(.35)
+            retry = {r[0]:r for r in workers.map(one,failed[:4]) if r[1]}
+            results = [retry.get(r[0],r) for r in results]
     bars = {k: b for k, b, _, _ in results if b}
     sources = {k: src for k, b, src, _ in results if b}
     detail = [f"{src} {n}" for src, n in Counter(sources.values()).items()]

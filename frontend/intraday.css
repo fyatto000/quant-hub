@@ -149,3 +149,10 @@
 .replay-pool > summary:hover span {color:inherit}
 .replay-pool:last-of-type {margin-bottom:6px}
 @media(max-width:690px){.replay-pool > summary span {display:block;margin-left:18px}}
+
+#day-pilot-state { margin-left:10px;color:var(--brass);font-variant-numeric:tabular-nums }
+#day-pilot .pilot-heading { display:flex;flex-wrap:wrap;align-items:center;gap:10px;justify-content:space-between }
+#day-pilot .pilot-heading span { flex:1 1 340px;line-height:1.7 }
+#day-pilot-log, #day-pilot-research { font-variant-numeric:tabular-nums;overflow-wrap:anywhere }
+#day-pilot-research { color:#b9b09e }
+#day-pilot-log p { margin:4px 0 }

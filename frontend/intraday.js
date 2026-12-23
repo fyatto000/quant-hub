@@ -204,6 +204,45 @@
       hideAdvice("已收到服务数据，页面显示异常，请刷新页面");
     }
   }
+  function renderPilot(next) {
+    const panel=el("pilot"), b=next.pilot, c=next.config;
+    if (!panel) return;
+    panel.hidden=!b || c.account_id!==selected();
+    if (panel.hidden) return;
+    const running=b.enabled && c.enabled && next.active && c.mode==="auto";
+    const mode=!b.enabled ? "未开启新仓" : !running ? "随工作台暂停" :
+      next.phase!=="live" ? "休市待机" : b.stale?.length ? "持仓报价待核" : b.note;
+    el("pilot-state").textContent=mode+(b.nav!=null ?
+      " · 权益 ¥"+money(b.nav)+" · 今日 "+(b.today>0?"+":"")+money(b.today)+" 元 · "+b.trades+" 笔" : "");
+    const btn=el("pilot-toggle");
+    btn.disabled=!b.enabled && (!next.active || c.mode!=="auto" || c.pool_id==="ashare_core");
+    btn.textContent=b.enabled ? "暂停短线开仓" : "开启短线模拟";
+    el("pilot-risk").textContent="独立资金上限 5 万元，单笔预估风险不超过 1,000 元。回撤 3% 或连亏 3 笔暂停开仓。仅模拟，实际损失可超过预算。";
+    const lines=[];
+    if (b.proof) {
+      lines.push("现金 ¥"+money(b.cash)+" · 回撤 "+b.drawdown.toFixed(2)+"% · 待复核 "+b.pending+
+        " 笔 · "+b.proof.core.length+" 只 ETF · "+(b.proof.arms.map(a=>a==="early"?"提前退出":"同刻放量").join(" / ")||"等待策略通过"));
+      lines.push("09:34–10:00 筛选 · "+b.note+(b.last_scan?" · 最近扫描 "+b.last_scan.slice(5,16).replace("T"," "):""));
+      for (const [k,x] of Object.entries(b.positions)) lines.push(x.name+" "+k+" · "+x.qty+" 份 · 估值 ¥"+
+        money(x.qty*x.mark)+" · 浮盈亏 "+money(x.qty*x.mark-x.cost)+" 元"+(x.stop?" · 待卖 "+x.stop.why:""));
+      for (const x of [...b.orders].reverse()) lines.push(x.stamp.slice(5,16).replace("T"," ")+" · "+
+        (x.side==="buy"?"买入 ":"卖出 ")+x.name+" "+x.qty+" 份 @ "+x.price+" · ¥"+money(x.amount)+" · "+x.reason);
+    } else lines.push("需要含 ETF 的自动模拟模式。试验资金与主账户分开核算，股票方案仅研究。");
+    put("pilot-log",lines.map(x=>"<p>"+esc(x)+"</p>").join(""));
+    const audit=next.gap_audit;
+    const text=audit ? audit.day+" · 盘后补采 "+audit.restored+"/"+audit.slots+" 个时点 · 有效 "+
+      audit.bars+"/"+audit.records+" 条 · 无新增成交 "+audit.inactive+" 条 · 仅研究" : "";
+    const tests=(next.pilot_tests||[]).map(x=>(x.pool==="stock"?"股票":"ETF")+" "+x.label+" "+
+      x.net.toFixed(3)+"% · "+x.fills+" 笔"+(x.reasons.length?" · "+x.reasons.length+" 项待核":" · 仅观察"));
+    put("pilot-research",esc(text)+(tests.length?"<p>历史留出对照 · 不参与下单</p>"+tests.map(x=>"<p>"+esc(x)+"</p>").join(""):""));
+  }
+  if (el("pilot-toggle")) el("pilot-toggle").onclick=()=>act(async valid=>{
+    const c=data.config, enabled=!data.pilot.enabled;
+    if (enabled && !await showConfirmModal("使用独立虚拟资金，按实时盘口模拟 ETF 小仓买卖。主账户资金和交易权限不变。", {title:"开启独立短线模拟",okText:"确认开启"})) return;
+    if (!valid() || selected()!==c.account_id) return;
+    return api("/pilot",{account_id:c.account_id,revision:c.revision,enabled});
+  });
+
   function renderSnapshot(next) {
     window.quantHub?.syncExchangeCalendar?.(next);
     const c = next.config;
@@ -213,6 +252,7 @@
     }
     data = next;
     renderGuide(next);
+    renderPilot(next);
     try { window.shortDesk?.render(next); }
     catch (error) { console.error("短线观察显示失败",error); }
     controls();

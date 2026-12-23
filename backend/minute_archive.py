@@ -168,7 +168,7 @@ def account_rules(c,account):
     return {k:float(row[k]) for k in expert_book.RULES}
 
 
-def collect(cfg,at):
+def collect(cfg,at,*,snapshot=None):
     from . import intraday
     research_session.check_memory("minute_research",intraday=True)
     day = str(at.date())
@@ -184,6 +184,8 @@ def collect(cfg,at):
     core = spec["core"]
     rows,source = feed.broad(at,groups,core)
     regime,ranks = feed.rank(rows,groups)
+    # Copy before the tape annotates non-selected rows with display reasons.
+    core_rows = {k:list(rows[k]) for k in core if k in rows} if snapshot is not None else {}
     tracked = {p["key"] for b in frozen["open"] for p in b["experiments"]
                if "qty" in p and len(p["sales"])<2}
     with tape(day) as c:
@@ -204,11 +206,10 @@ def collect(cfg,at):
     focus = list(dict.fromkeys(focus))
     now = lambda: datetime.now(CST)
     from . import minute_transport
-    bars,quotes = {},{}
-    audit = dict(detail='腾讯盘口未启用或暂停，无法核验', providers={})
-    if provider_registry.available_ohlcv("tencent") and research_session.present():
-        bars,audit = minute_transport.confirmations(focus,at)
-        quotes = market.quotes(focus)
+    bars,audit = minute_transport.confirmations(focus,at)
+    quotes = minute_transport.live_quotes(focus)
+    if not quotes and focus:
+        audit["detail"] += " · 无可用盘口，仅留分钟观察"
     stamp = now()
     if at.strftime("%Y%m%d%H%M")!=stamp.strftime("%Y%m%d%H%M") or market.phase(stamp)!="live":
         raise ValueError("分钟窗口已过，丢弃过时观察")
@@ -245,6 +246,9 @@ def collect(cfg,at):
                  quotes=quotes,signals=signals,tracking=sorted(tracked),selected=selected)
     if not append(day,frame,rows):
         return dict(summary="该分钟已归档，跳过重复采集",orders=[])
+    if snapshot is not None:
+        # Forward the same in-memory observation only after sealing the P25 tape.
+        snapshot.update(frame=frame, core_rows=core_rows, regime=regime)
     leaders = [dict(symbol=k,name=x.get("name",k),reason=x["reason"],pct=x.get("pct"),
                     bar=x["bar"]["end"],entry=x["entry"],sector=x.get("sector",""))
                for k,x in signals.items() if x.get("bar") and x["base"]]

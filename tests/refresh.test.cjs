@@ -756,12 +756,18 @@ test("intraday renders every job against real page IDs, even before the first sc
   const snapshot={
     active:true,phase:"closed",next_model:null,updates:[],fills:[],
     config:{revision:"initial",enabled:true,account_id:1,mode:"auto",pool_id:"mixed_all",limit:6,cooldown:30},
+    pilot:{enabled:true,nav:50000,cash:50000,drawdown:0,today:0,pending:0,orders:[],positions:{},
+           proof:{core:["XSHG:510300"],arms:["early"]},trades:0,note:"等待"},
+    gap_audit:{day:"2026-12-23",restored:44,slots:44,records:1003,bars:963,inactive:40},
     desk:{cash:5000,next_scan:"09:30",positions:[],signals:[],wait:[]}
   };
   context.fetch=async()=>({ok:true,json:async()=>snapshot});
   load("trade-reference.js");
   load("intraday.js");
   await new Promise(resolve=>setImmediate(resolve));
+  assert.match(el("day-pilot-state").textContent,/休市待机/);
+  assert.match(el("day-pilot-research").innerHTML,/963\/1003/);
+  assert.equal(el("day-pilot").hidden,false);
   assert.match(el("day-status").textContent,/已启动/);
   assert.equal(el("day-desk").hidden,false);
   for (const job of ["forecast","risk","model","radar","auction","morning"]) {

@@ -71,7 +71,7 @@ def broad(at, groups, core):
             source = "TradingView 分钟线 · 可能延时"
         except (KeyError,ValueError,TypeError,OSError,RuntimeError,httpx.HTTPError):
             pass
-    if provider_registry.available_ohlcv("tencent"):
+    if provider_registry.enabled_ohlcv("tencent"):
         # Supplement unsupported venues, or rotate a bounded domestic directory when overseas data is unavailable.
         wanted = sorted(k for k in groups if not rows or k.startswith("BJSE:"))
         if not rows:

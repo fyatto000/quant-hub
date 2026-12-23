@@ -152,6 +152,12 @@ class DataProviderRegistry:
             ]
         return {"ohlcv": ohlcv_list, "fundamental": fund_list}
 
+    def enabled_ohlcv(self, provider_id):
+        """User preference only. Daily bars and live quotes have separate health."""
+        with self._lock:
+            p = self._ohlcv.get(provider_id)
+            return bool(p and p.enabled)
+
     def available_ohlcv(self, provider_id):
         with self._lock:
             p = self._ohlcv.get(provider_id)

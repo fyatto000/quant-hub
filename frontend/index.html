@@ -10,7 +10,7 @@
   <link rel="stylesheet" href="/static/liquid.css?v=idle4" />
   <link rel="stylesheet" href="/static/boards.css?v=board-chart2" />
   <link rel="stylesheet" href="/static/evolution.css?v=p23-layout" />
-  <link rel="stylesheet" href="/static/intraday.css?v=p26" />
+  <link rel="stylesheet" href="/static/intraday.css?v=p28-1" />
   <link rel="stylesheet" href="/static/focus.css?v=compact3" />
   <script src="/static/motion.js?v=stable2" defer></script>
   <script src="/static/atlas.js?v=board-chart2" defer></script>
@@ -928,6 +928,14 @@
         <p id="day-info" class="muted">工作台打开时运行</p>
         <p id="day-message" role="status" hidden></p>
         <div id="day-actions" aria-live="polite"></div>
+        <details class="focus-row" id="day-pilot" hidden>
+          <summary>独立短线模拟 <span id="day-pilot-state"></span></summary>
+          <div class="pilot-heading"><span id="day-pilot-risk"></span>
+            <button class="btn" type="button" id="day-pilot-toggle">开启试验</button>
+          </div>
+          <div id="day-pilot-log"></div>
+          <div id="day-pilot-research"></div>
+        </details>
         <p id="day-empty" class="muted">选择「只看建议」或「自动模拟买卖」启动助手。</p>
         <section id="day-desk" aria-label="盘中买卖参考" hidden>
           <header>
@@ -1847,7 +1855,7 @@
   <script src="/static/evolution.js?v=compact3"></script>
   <script src="/static/trade-reference.js?v=desk1"></script>
   <script src="/static/short.js?v=minute2"></script>
-  <script src="/static/intraday.js?v=minute2"></script>
+  <script src="/static/intraday.js?v=p28-1"></script>
   <script src="/static/nebula_ui.js?v=compact3"></script>
 </body>
 </html>

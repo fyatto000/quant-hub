@@ -441,7 +441,25 @@ def _work(cfg, job, at):
         return model(account, at, cfg["pool_id"])
     if job == "minute":
         from .minute_archive import collect
-        result = collect(cfg,at)
+        snapshot = {}
+        try:
+            result = collect(cfg,at,snapshot=snapshot)
+        except research_session.MemoryPressure:
+            # Only the preflight guard may retry, never replay a published tick.
+            research_session.release_after_research()
+            current = now()
+            with db() as c:
+                if (not _valid(c,cfg) or current.isoformat()[:16]!=at.isoformat()[:16]
+                        or current.second>=30 or snapshot):
+                    raise
+            result = collect(cfg,current,snapshot=snapshot)
+        if snapshot and cfg["mode"]=="auto":
+            try:
+                from . import pilot_lab
+                pilot_lab.observe(cfg,snapshot)
+            except Exception:
+                LOG.exception("P28 未通过，保留原分钟研究")
+                result.setdefault("notes",[]).append("独立短线观察未完成，未创建新信号")
         if "minute" in result and at.hour<10:
             try:
                 from .precision_forward import preview
@@ -621,6 +639,17 @@ def _overview(guide):
             precision = c.execute("SELECT json_extract(value,'$.summary') FROM app_meta "
                                   "WHERE key GLOB 'p27:precision:*' AND json_valid(value) ORDER BY key DESC LIMIT 1").fetchone()
             status["precision"] = json.loads(precision[0]) if precision and precision[0] else None
+        if guide:
+            from . import pilot_lab
+            status["pilot"] = pilot_lab.summary(c,cfg,at)
+            audit = c.execute("SELECT value FROM app_meta WHERE key GLOB 'p28:gaps:*' ORDER BY key DESC LIMIT 1").fetchone()
+            status["gap_audit"] = json.loads(audit[0]) if audit else None
+            report = c.execute("SELECT value FROM app_meta WHERE key GLOB 'p28:comparison:*' "
+                               "ORDER BY rowid DESC LIMIT 1").fetchone()
+            if report:
+                comparison = json.loads(report[0])
+                status["pilot_tests"] = [dict(pool=x["pool"],label=x["label"],fills=x["hold"]["fills"],
+                    net=x["hold"]["net"],reasons=x["reasons"]) for x in comparison["arms"].values()]
         if guide and active:
             acc = c.execute("SELECT * FROM paper_accounts WHERE id=? AND status='active'", (account,)).fetchone()
             if acc:
@@ -645,8 +674,10 @@ def _read_config():
 async def loop():
     # Each lane has at most one in-flight worker. Slow model work never queues
     # old ticks or prevents the independent 30-second holdings scan.
+    from . import pilot_lab, minute_recovery
     running = {}
     seen = {}
+    recovered = None
     while True:
         try:
             await asyncio.sleep(3)
@@ -655,15 +686,26 @@ async def loop():
                     del running[key]
                     if not task.cancelled() and task.exception():
                         LOG.warning("盘中任务 %s 未完成: %s", key, task.exception())
+                    elif key=="recovery" and not task.cancelled() and task.result():
+                        recovered = seen[key][:10]
             if not research_session.present():
                 continue
             at = now()
             due = schedule(at)
+            if (not due and at.strftime("%H:%M")>="15:10" and recovered!=str(at.date())
+                    and "recovery" not in running and seen.get("recovery")!=at.isoformat()[:16]):
+                seen["recovery"] = at.isoformat()[:16]
+                running["recovery"] = asyncio.create_task(asyncio.to_thread(minute_recovery.run,at))
             if not due:
                 continue
             cfg = await asyncio.to_thread(_read_config)
             if not cfg["enabled"]:
                 continue
+            pilot_slot = (cfg["revision"],int(at.timestamp())//15)
+            if ("minute" in due and cfg["mode"]=="auto" and "pilot" not in running
+                    and seen.get("pilot")!=pilot_slot):
+                seen["pilot"] = pilot_slot
+                running["pilot"] = asyncio.create_task(asyncio.to_thread(pilot_lab.monitor,cfg))
             for key,slot in due.items():
                 # Reserve the shared compute lane for the 15-minute model first.
                 # Do not consume the other job's slot until it really starts.
