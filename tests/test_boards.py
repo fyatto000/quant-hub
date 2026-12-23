@@ -257,6 +257,8 @@ class BoardTests(unittest.TestCase):
             hist_fb = b.board_daily_history("TDX:880904", days=60, force=True)
             self.assertEqual(hist_fb["canonical_key"], "TDX:880904")
             self.assertIn("Yahoo海外备源", hist_fb["data_source"])
+            self.assertIn("非正式指数", hist_fb["data_source"])
+            self.assertIn("名单", hist_fb["data_source"])
         with self.assertRaises(ValueError):
             b.board_daily_history("TDX:999999")
 

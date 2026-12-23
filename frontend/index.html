@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="/static/boards.css?v=board-chart2" />
   <link rel="stylesheet" href="/static/evolution.css?v=p23-layout" />
   <link rel="stylesheet" href="/static/intraday.css?v=p26" />
+  <link rel="stylesheet" href="/static/focus.css?v=p27" />
   <script src="/static/motion.js?v=stable2" defer></script>
   <script src="/static/atlas.js?v=board-chart2" defer></script>
   <script src="/static/vendor/echarts.min.js"></script>
@@ -864,35 +865,34 @@
 
     <!-- Tab 4: Phase 5 Paper Trading, Hard Risk Gateway & Monitor Center -->
     <section id="tab-paper" class="tab-panel">
-      <div class="card quant-controls-card">
-        <div class="quant-toolbar">
-          <div class="quant-group">
-            <label>模拟账户
-              <select id="paper-account-select"></select>
-            </label>
-            <button id="btn-paper-new" class="btn btn-secondary btn-xs" type="button">+ 新建账户</button>
-            <button id="btn-paper-mtm" class="btn btn-primary" type="button">刷新最新净值 &amp; 止损扫描</button>
-            <button id="btn-paper-reset" class="btn btn-secondary" type="button">↺ 重置账户</button>
-          </div>
-          <span id="paper-status" class="muted">A 股 T+1 · 单票及总仓位限制已启用</span>
-        </div>
-      </div>
-
       <section id="day-panel" class="card">
-        <div class="day-head">
-          <h3>盘中智能助手</h3><span class="day-tag">仅模拟</span>
-          <span id="day-status" role="status">正在读取状态…</span>
-          <button id="day-stop" class="btn" type="button">紧急停止</button>
-        </div>
+        <header class="focus-bar">
+          <div><h3>盘中买卖助手 <span class="day-tag">仅模拟</span></h3>
+            <span id="day-status" role="status">正在读取状态…</span>
+          </div>
+          <div class="focus-actions">
+            <select id="paper-account-select" aria-label="模拟账户"></select>
+            <div class="focus-switch" role="group" aria-label="模拟交易模式">
+              <button type="button" id="day-advice" disabled>只看建议</button>
+              <button type="button" id="day-auto" disabled>自动模拟买卖</button>
+            </div>
+            <button id="day-stop" class="btn" type="button">紧急停止</button>
+          </div>
+        </header>
+        <p id="day-info" class="muted">工作台打开时运行</p>
+        <p id="day-message" role="status" hidden></p>
+        <div id="day-actions" aria-live="polite"></div>
+        <p id="day-empty" class="muted">选择「只看建议」或「自动模拟买卖」启动助手。</p>
         <section id="day-desk" aria-label="盘中买卖参考" hidden>
           <header>
-            <div><h4>盘中买卖参考</h4><span id="day-scan"></span></div>
+            <div><h4>AI 辅助买卖建议</h4><span id="day-scan"></span></div>
             <label>单笔买入上限 ¥ <input id="day-budget" type="number" min="0" step="100" placeholder="按模拟方案" inputmode="decimal"></label>
           </header>
           <div id="day-tickets"></div>
           <div id="day-levels"></div>
-          <footer>仅按模拟账户测算，不读取券商持仓，不代下单。预算只下调每笔买入数量，多笔合计请核对可用资金。卖出以你实际可卖数量为限。</footer>
+          <footer>按模拟持仓与盘口测算，不连接券商。预算只调整参考数量，不改变自动模拟仓位。</footer>
         </section>
+        <details class="focus-row" id="day-settings"><summary>交易设置与账户管理</summary>
         <div class="day-controls">
           <label>运行模式<select id="day-mode">
             <option value="advice">只给建议</option>
@@ -908,8 +908,15 @@
           <label>单票冷却（分钟）<input id="day-cooldown" type="number" min="5" max="240" value="30"></label>
           <button type="button" id="day-start" class="btn btn-amber" disabled>启动盘中助手</button>
         </div>
-        <p id="day-info" class="muted">使用上方选中的模拟账户。工作台打开时运行，关闭页面后暂停。</p>
-        <p id="day-message" role="status" hidden></p>
+        <div class="focus-actions">
+            <button id="btn-paper-new" class="btn btn-secondary btn-xs" type="button">+ 新建账户</button>
+            <button id="btn-paper-mtm" class="btn btn-primary" type="button">刷新最新净值 &amp; 止损扫描</button>
+            <button id="btn-paper-reset" class="btn btn-secondary" type="button">↺ 重置账户</button>
+        </div>
+        <span id="paper-status" class="muted">T+1 与仓位限制已启用</span>
+        </details>
+        <details class="focus-row" id="day-more"><summary>更多 · 持仓分析、成交与策略验证</summary>
+        <details class="focus-row" id="day-signals"><summary>选股依据与持仓风控</summary>
         <section id="day-guide" hidden aria-label="模拟交易建议">
           <header><h4>模型与持仓明细</h4><span id="day-review"></span></header>
           <div id="day-decision"></div>
@@ -920,6 +927,19 @@
           <div id="day-entry" class="day-pair"></div>
           <div id="day-exit" hidden></div>
           <footer id="day-foot"></footer>
+        </section>
+        <div class="day-layout">
+          <article><h4>持仓风控 <small>30 秒</small></h4><div id="day-risk"></div></article>
+          <article><h4>持仓预测 <small>5 分钟</small></h4><div id="day-forecast"></div></article>
+          <article><h4>量化方案 <small>15 分钟</small></h4><div id="day-model"></div></article>
+          <article><h4>市场雷达 <small>5 分钟</small></h4><div id="day-radar"></div></article>
+        </div>
+        </details>
+        <details class="focus-row" id="day-research"><summary>短线观察与策略验证</summary>
+        <section class="short-board" aria-label="P27 分时筛选与盈亏归因">
+          <div class="day-head"><h4>P27 · 分时筛选与盈亏归因</h4><span class="day-tag">仅研究 · 不下单</span></div>
+          <div id="short-precision-live"></div>
+          <div id="short-precision-report"></div>
         </section>
         <section class="short-board" aria-label="历史初筛与独立前瞻">
           <div class="day-head"><h4>P26 · 历史初筛与独立前瞻</h4><span class="day-tag">仅研究 · 不下单</span></div>
@@ -940,12 +960,7 @@
           <div id="short-body"></div>
           <small>标注时间为北京时间。扩展池及延时信号不下单，板块强度为有效样本均值。独立评级与前瞻进度见自进化。对比文件仅在本机读取。</small>
         </section>
-        <div class="day-layout">
-          <article><h4>持仓风控 <small>30 秒</small></h4><div id="day-risk"></div></article>
-          <article><h4>持仓预测 <small>5 分钟</small></h4><div id="day-forecast"></div></article>
-          <article><h4>量化方案 <small>15 分钟</small></h4><div id="day-model"></div></article>
-          <article><h4>市场雷达 <small>5 分钟</small></h4><div id="day-radar"></div></article>
-        </div>
+        </details>
         <details id="day-archive"><summary>盘前观察与今日盘中模拟成交</summary>
           <div id="day-morning"></div><div id="day-auction"></div><div id="day-fills"></div>
         </details>
@@ -953,7 +968,8 @@
           <p>按北京时间，09:15 盘前快讯与外围行情，09:25 观察开盘跳空。09:30–11:30、13:00–14:57 检查持仓止损、止盈。14:30 复核尾盘，14:50 评估隔夜风险。非交易日、午间及收盘后不执行盘中委托。</p>
           <p>使用选定的股票或 ETF 池、PRISM MoE、最多 4 个买入标的和已有的有效预测，沿用模拟账户 T+1、费用、仓位和回撤限制。行业强度为自选、持仓及同业样本均值。量化候选取自本轮模型排名，某类没有入选时按成交额展示该类雷达观察项。观察项不会生成委托。成交额增量不代表净流入。</p>
           <p>计划最多保留 90 秒，新一轮同类扫描会替换前案。报价超过 45 秒、对手盘缺失或偏离参考价超过 0.5% 时拦截。每个账户同日同标的同方向最多成交一次，卖后当日不买回。每日笔数和冷却也适用于风险卖出。</p>
-          <p>启动后配置跨日保留，最后一个工作台断开后暂停，重开时恢复。紧急停止只停止盘中助手，不撤销已完成的模拟成交。P16 盘后任务单独配置。</p>
+          <p>启动后配置跨日保留，最后一个工作台断开后暂停，重开时恢复。紧急停止只停止盘中助手，不撤销已完成的模拟成交。盘后任务单独配置。</p>
+        </details>
         </details>
       </section>
 
@@ -976,9 +992,9 @@
         </div>
       </div>
 
-      <div class="card" style="margin-bottom:14px;">
+      <details class="focus-fold" id="paper-positions"><summary>持仓与已清仓盈亏</summary>
+      <div class="card">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
-          <h3 style="margin:0;">持仓与已清仓盈亏</h3>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
             <div id="paper-pos-tabs" class="paper-qty-pills" role="tablist" aria-label="持仓盈亏视图切换">
               <button class="chip-sm paper-view-tab active" data-view="holding" type="button">当前持仓 (<span id="p-cnt-holding">0</span>)</button>
@@ -1016,6 +1032,8 @@
         </div>
       </div>
 
+      </details>
+      <details class="focus-fold" id="paper-tools"><summary>手动模拟委托、净值与高级工具</summary>
       <div class="paper-grid">
         <!-- Left Column: Order Ticket + NAV + Positions -->
         <div style="display:flex;flex-direction:column;gap:14px;">
@@ -1219,25 +1237,33 @@
           </div>
         </div>
       </div>
+      </details>
     </section>
 
     <!-- Tab 5: Phase 6 Sentiment Cycle & Quant-Hub Meta-Alpha 5-D Daily Evolution -->
     <section id="tab-alpha" class="tab-panel">
       <div class="alpha-overview">
-        <!-- Part A: Market Sentiment Ladder & Capital Flow -->
-        <div class="card sentiment-overview">
-          <div class="pane-header">
-            <div>
-              <div class="title-row">
-                <h2>A股盘后情绪梯队 · 涨跌停统计与资金增量</h2>
-                <span id="sent-cycle-badge" class="cycle-badge">--</span>
-              </div>
-              <div id="sent-source" class="muted">综合涨停高度、炸板率、全市场涨跌比、两市量能比与领涨概念板块</div>
+        <div id="ev-hub-card" class="card" tabindex="-1">
+          <header class="focus-bar">
+            <div><span class="focus-kicker">盘后研究 · 北京时间</span>
+              <h2>全系统进化</h2>
             </div>
-            <button id="btn-sent-refresh" class="btn btn-primary btn-xs" type="button">采集今日盘后情绪</button>
-            <a class="hub-shortcut btn btn-secondary btn-xs" href="#ev-hub-card">进化中枢 ↓</a>
+            <div class="focus-actions">
+              <button type="button" id="alpha-report" class="btn btn-secondary">查看报告</button>
+              <button type="button" id="alpha-run" class="btn btn-amber">一键进化</button>
+            </div>
+          </header>
+          <div id="research-error" role="status"></div>
+          <div id="research-status" aria-label="自动研究与前瞻验证"></div>
+          <div class="focus-path" aria-label="自动执行的工作">
+            <span>行情与情绪</span><span>结算与归因</span><span>选股与预测入库</span><span>策略验证</span>
           </div>
-
+          <div id="alpha-feedback" role="status"></div>
+        </div>
+        <div class="card sentiment-overview">
+          <div class="focus-bar"><h3>收盘情绪 <span id="sent-cycle-badge" class="cycle-badge">--</span></h3>
+            <span id="sent-source" class="muted">等待收盘数据</span>
+          </div>
           <div class="kpi-row-5">
             <div class="kpi">
               <div class="kpi-label">涨停 / 跌停家数</div>
@@ -1261,6 +1287,8 @@
             </div>
           </div>
 
+          <details class="focus-row"><summary>情绪趋势与板块强弱</summary>
+            <button id="btn-sent-refresh" class="btn btn-secondary btn-xs" type="button">单独采集今日情绪</button>
           <div class="alpha-grid">
             <div>
               <h4 style="margin:0 0 8px;font-size:13px;">连板高度梯队 &amp; 概念板块强弱</h4>
@@ -1272,26 +1300,16 @@
               <div id="sentiment-trend-chart" class="alpha-chart-box"></div>
             </div>
           </div>
+          </details>
         </div>
-
-        <!-- Closed-Loop 5-Engine Evolution Hub -->
-        <div id="ev-hub-card" class="card" tabindex="-1">
-          <div class="pane-header">
-            <div>
-              <h2>全系统闭环进化中枢</h2>
-              <div class="hub-topics">外挂残差校准 · 模拟盘盈亏归因 · 因子近40日IC · 研判建议</div>
-              <div id="ev-hub-subtitle" class="muted" style="font-size:12px;margin-top:4px;">保留 Kronos 原始权重。各预测周期分别验证，未通过时使用原始预测。</div>
-            </div>
+        <details class="focus-fold" id="alpha-models"><summary>模型校准与因子状态</summary>
+          <div class="card">
+            <p id="ev-hub-subtitle" class="muted">按预测周期独立验证，未通过时保留原始预测。</p>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <a class="btn btn-secondary btn-xs" href="#research-profit">盈利诊断 ↓</a>
               <button id="btn-calibration-mode" class="btn btn-secondary btn-xs" type="button" disabled>校准状态加载中</button>
               <button id="btn-ev-hub-refresh" class="btn btn-secondary btn-xs" type="button">🔄 刷新全闭环诊断</button>
               <button id="btn-ev-hub-reflexion" class="btn btn-amber btn-xs" type="button">🧠 AI 提炼研判建议</button>
             </div>
-          </div>
-
-          <div id="research-error" role="status"></div>
-          <div id="research-status" aria-label="自动研究与前瞻验证"></div>
           <div class="kpi-row" style="margin-top:12px;">
             <div class="kpi">
               <div class="kpi-label">Kronos 外挂残差校准</div>
@@ -1315,35 +1333,10 @@
             </div>
           </div>
         </div>
+        </details>
       </div>
-
       <!-- Part B: Quant-Hub Meta-Alpha 5-D Daily Online Self-Evolving Algorithm -->
-      <div class="card quant-controls-card">
-        <div class="quant-toolbar">
-          <div class="quant-group">
-            <label>标的
-              <input id="meta-symbol" type="text" placeholder="自动联动工作台标的..." style="width:120px;" />
-            </label>
-            <span id="meta-symbol-badge" class="badge-pill badge-candidate" title="自动跟随工作台所选标的">--</span>
-            <label>周期
-              <select id="meta-horizon">
-                <option value="1" selected>1 天 (次日进化验证)</option>
-                <option value="3">3 天</option>
-                <option value="5">5 天</option>
-              </select>
-            </label>
-            <label class="muted" style="display:flex;align-items:center;gap:4px;">
-              <input id="meta-use-kronos" type="checkbox" checked /> 联动 Kronos GPU
-            </label>
-            <button id="btn-meta-predict" class="btn btn-amber" type="button">生成 5 维自进化预测</button>
-            <button id="btn-meta-predict-all" class="btn btn-secondary" type="button">一键全自选预测入库</button>
-            <button id="btn-meta-evolve" class="btn btn-primary" type="button">结算残差并每日进化</button>
-            <button id="btn-meta-export" class="btn btn-secondary" type="button">📦 导出 A800 训练集</button>
-          </div>
-          <span id="meta-status" class="muted">Meta-Alpha 在线多专家融合权重（Hedge + 偏差校准 + 传闻信用衰减）就绪</span>
-        </div>
-      </div>
-
+      <details class="focus-fold" id="alpha-validation"><summary>盈利归因与独立验证</summary>
       <div id="research-profit" aria-label="盈利能力诊断与分池验证"></div>
 
       <div class="evolution-diagnostics">
@@ -1367,6 +1360,34 @@
           <div id="ev-rules-list" style="font-size:12px;display:flex;flex-direction:column;gap:8px;max-height:260px;overflow-y:auto;">
             <div class="muted">加载中...</div>
           </div>
+        </div>
+      </div>
+
+      </details>
+      <details class="focus-fold" id="alpha-tools"><summary>单项预测、事件录入与历史记录</summary>
+      <div class="card quant-controls-card">
+        <div class="quant-toolbar">
+          <div class="quant-group">
+            <label>标的
+              <input id="meta-symbol" type="text" placeholder="自动联动工作台标的..." style="width:120px;" />
+            </label>
+            <span id="meta-symbol-badge" class="badge-pill badge-candidate" title="自动跟随工作台所选标的">--</span>
+            <label>周期
+              <select id="meta-horizon">
+                <option value="1" selected>1 天 (次日进化验证)</option>
+                <option value="3">3 天</option>
+                <option value="5">5 天</option>
+              </select>
+            </label>
+            <label class="muted" style="display:flex;align-items:center;gap:4px;">
+              <input id="meta-use-kronos" type="checkbox" checked /> 联动 Kronos GPU
+            </label>
+            <button id="btn-meta-predict" class="btn btn-amber" type="button">生成 5 维自进化预测</button>
+            <button id="btn-meta-predict-all" class="btn btn-secondary" type="button">一键全自选预测入库</button>
+            <button id="btn-meta-evolve" class="btn btn-primary" type="button">结算残差并每日进化</button>
+            <button id="btn-meta-export" class="btn btn-secondary" type="button">📦 导出 A800 训练集</button>
+          </div>
+          <span id="meta-status" class="muted">Meta-Alpha 在线多专家融合权重（Hedge + 偏差校准 + 传闻信用衰减）就绪</span>
         </div>
       </div>
 
@@ -1439,6 +1460,7 @@
           </div>
         </div>
       </div>
+      </details>
     </section>
   </main>
 
@@ -1757,12 +1779,12 @@
       </main>
     </div>
   </dialog>
-  <script src="/static/app.js?v=board-k1"></script>
+  <script src="/static/app.js?v=p27-focus"></script>
   <script src="/static/boards.js?v=board-k1"></script>
-  <script src="/static/evolution.js?v=p26"></script>
+  <script src="/static/evolution.js?v=p27-focus"></script>
   <script src="/static/trade-reference.js?v=desk1"></script>
-  <script src="/static/short.js?v=p26"></script>
-  <script src="/static/intraday.js?v=p24"></script>
+  <script src="/static/short.js?v=p27"></script>
+  <script src="/static/intraday.js?v=p27-focus"></script>
   <script src="/static/nebula_ui.js?v=board-chart2"></script>
 </body>
 </html>

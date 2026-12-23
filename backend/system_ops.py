@@ -643,6 +643,7 @@ def run_after_close_pipeline(
 async def scheduler_loop() -> None:
     """Background loop checking every 30s whether the daily after-close job should fire."""
     replay_checked = False
+    precision_checked = False
     while True:
         try:
             await asyncio.sleep(30)
@@ -661,6 +662,17 @@ async def scheduler_loop() -> None:
                 except Exception as exc:
                     replay_checked = True
                     print(f"[P26] 历史初筛待核查 {exc}")
+            if (replay_checked and not precision_checked and cfg["full_evolution"] and research_session.present()
+                    and (not is_session(now_cst.date()) or now_cst.hour < 9 or now_cst.hour >= 16)):
+                from .precision_lab import bootstrap as freeze_precision
+                try:
+                    await asyncio.to_thread(freeze_precision)
+                    precision_checked = True
+                except research_session.MemoryPressure:
+                    pass
+                except Exception as exc:
+                    precision_checked = True
+                    print(f"[P27] 分时研究待核查 {exc}")
             if (cfg["full_evolution"] or cfg.get("weekdays_only", True)) and not is_session(now_cst.date()):
                 continue
             if not await asyncio.to_thread(audit.due, cfg, now_cst):

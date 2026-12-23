@@ -1301,3 +1301,115 @@ test("board forecast freezes closed history and routes only its receipt to indep
   await pending;
   assert.equal(state.forecast,null);
 });
+
+test("P27 renders incomplete ETF coverage, missing offset statistics and isolated live observations",()=>{
+  const {context,run,load} = loadPage();
+  load("short.js");
+  const stage={net:.08,active:2,fills:3,stress:-.1,ex_best:-.2,dd:-.3};
+  const m={hold:stage,oos:stage,stats:{worst:null,p:.6,starts:[{n:9,active:0,dsr:null}]},
+    pending:0,reasons:["<bad>"],paired:[{},{}],attribution:{totals:{matched:1,after:0}}};
+  const h={count:5,target:20,arms:{volume:m},coverage:[{code:"513100",label:"<ETF>",verified:false}],
+    audit_delta:{hold:{previous:0,current:7}}};
+  const precision={history:{pools:{etf:h}},lanes:{etf:{arms:{}}},frozen_at:"2026-12-23T15:30:00+08:00",
+    day:"2026-12-23",action:"<report>",version:"snapshot"};
+  const updates=[{id:12,job:"minute",state:"observed",minute:{precision:[{name:"<name>",reason:"超预算"}]}}];
+  const next={day:precision.day,config:{revision:"a",enabled:true},updates,precision};
+  const el=id=>context.document.getElementById("short-"+id);
+  context.window.shortDesk.render(next);
+  const html=el("precision-report").innerHTML;
+  assert.match(html,/5\/20/);
+  assert.match(html,/样本不足/);
+  assert.match(html,/P26 → P27/);
+  assert.doesNotMatch(html,/<bad>|<report>|<ETF>|<button/);
+  assert.match(el("precision-live").innerHTML,/&lt;name&gt;/);
+  for (const [id,stamp,text] of [[13,"09:30:03","连续 4 根"],[14,"10:59:04","行情缺失"]]) {
+    context.window.shortDesk.render({...next,updates:[{id,stamp:"2026-12-22T"+stamp,job:"minute",state:"observed",
+      minute:{checked:4,verified:0}}]});
+    assert.ok(el("minute-live").innerHTML.includes(text));
+  }
+  const original=el("precision-report");
+  let writes=0;
+  Object.defineProperty(original,"innerHTML",{set(){writes++;}});
+  context.window.shortDesk.render(next);
+  assert.equal(writes,0);
+  context.window.shortDesk.render({...next,day:"2026-12-24",updates:[]});
+  assert.equal(el("precision-live").textContent,"");
+});
+
+test("compact mode keeps essential actions visible and advanced panels closed",()=>{
+  const page=readFileSync(path.join(__dirname,"../frontend/index.html"),"utf8");
+  for (const id of ["day-more","day-settings","paper-tools","paper-positions","alpha-models","alpha-validation","alpha-tools"]) {
+    assert.match(page,new RegExp('<details class="focus-(?:row|fold)" id="'+id+'">'));
+  }
+  assert.ok(page.indexOf('id="day-stop"')<page.indexOf('id="day-more"'));
+  assert.ok(page.indexOf('id="day-actions"')<page.indexOf('id="day-more"'));
+  assert.ok(page.indexOf('id="short-replay-report"')>page.indexOf('id="day-more"'));
+  assert.ok(page.indexOf('id="research-profit"')>page.indexOf('id="alpha-validation"'));
+});
+
+test("one click runs the dependency pipeline in background only once and honors saved permissions",async()=>{
+  const {context,load}=loadPage();
+  const el=id=>context.document.getElementById(id);
+  const posts=[];
+  let active=false,options={};
+  context.loadResearchStatus=context.refreshDashboardAll=context.renderSchedulerSummary=()=>{};
+  context.fetch=async(url,req)=>{
+    if (req?.method==="POST") posts.push([url,JSON.parse(req.body)]);
+    return {ok:true,json:async()=> req?.method==="POST" ?
+      {result:{finished_at:"2026-12-23T16:15:00",fail_count:0}} : {active,options}};
+  };
+  load("evolution.js");
+  const go=el("alpha-run").onclick;
+  await Promise.all([go(),go()]);
+  assert.deepEqual(posts,[["/api/system/scheduler/run-now",{full:true}]]);
+  assert.match(el("alpha-feedback").textContent,/本轮已完成/);
+  active=true;
+  await go();
+  assert.match(el("alpha-feedback").textContent,/后台已在执行/);
+  active=false;
+  options={ai_events:true,paper_execute:true,account_id:7};
+  context.confirm=()=>false;
+  await go();
+  assert.equal(posts.length,1);
+  assert.equal(el("alpha-run").disabled,false);
+});
+
+test("quick trading controls honor mode confirmation, saved limits and account changes",async()=>{
+  const {context,load}=loadPage();
+  const el=id=>context.document.getElementById(id);
+  context.setTimeout=context.clearTimeout=()=>{};
+  context.MutationObserver=class {observe(){}};
+  context.document.querySelector=()=>el("tab-paper");
+  el("tab-paper").classList.contains=()=>true;
+  const account=el("paper-account-select");
+  account.value="1";
+  account.selectedOptions=[{textContent:"测试账户"}];
+  el("day-info").classList.toggle=()=>{};
+  const snapshot={active:true,phase:"live",updates:[],fills:[],
+    config:{enabled:true,mode:"advice",account_id:1,pool_id:"mixed_all",limit:4,cooldown:60,revision:"r"}};
+  const calls=[];
+  context.fetch=async(url,opts)=>{
+    if (opts?.method==="POST") calls.push([url,JSON.parse(opts.body)]);
+    return {ok:true,json:async()=>snapshot};
+  };
+  load("trade-reference.js");
+  load("intraday.js");
+  const drain=()=>new Promise(resolve=>setImmediate(resolve));
+  await drain();
+  assert.equal(el("day-advice").disabled,true);
+  context.showConfirmModal=async()=>false;
+  await el("day-auto").onclick();
+  await drain();
+  assert.equal(calls.length,0);
+  context.showConfirmModal=async()=>{account.value="2";return true;};
+  await el("day-auto").onclick();
+  await drain();
+  assert.equal(calls.length,0);
+  account.value="1";
+  context.showConfirmModal=async()=>true;
+  el("day-limit").valueAsNumber=30;
+  await el("day-auto").onclick();
+  await drain();
+  assert.deepEqual(calls,[["/api/paper/intraday/start",{mode:"auto",revision:"r",account_id:1,
+    acknowledge_auto:true,limit:4,cooldown:60,pool_id:"mixed_all"}]]);
+});

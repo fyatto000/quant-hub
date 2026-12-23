@@ -42,13 +42,24 @@
   function controls() {
     const c = data?.config;
     el("start").disabled = busy || stopping || !c || !selected();
+    if (!c) el("advice").disabled=el("auto").disabled=true;
     el("start").textContent = c?.enabled ? "更新运行设置" : "启动盘中助手";
     el("stop").disabled = el("abort").disabled = stopping || (c?.enabled === false && !busy);
     if (!c) return;
     const mismatch = c.enabled && selected() && selected() !== c.account_id;
+    for (const mode of ["advice","auto"]) {
+      const button = el(mode);
+      const on = Boolean(c.enabled && !mismatch && c.mode === mode);
+      button.disabled = on || busy || stopping || !selected();
+      button.setAttribute?.("aria-pressed",String(on));
+    }
+    el("empty").hidden = Boolean(c.enabled && !mismatch);
+    el("empty").textContent = mismatch ? "助手正使用账户 #" + c.account_id + "。请切回该账户查看建议，或确认更换运行账户。" :
+      "选择「只看建议」或「自动模拟买卖」启动助手。";
+    if (!c.enabled || mismatch) put("actions","");
     el("info").textContent = (mismatch ? "正在监控其他账户，更新设置才会切换。 " : "") +
       (c.account_id ? "账户 #" + c.account_id + " · 今日盘中成交 " + data.fills.length + "/" + c.limit + " 笔 · 冷却 " + c.cooldown + " 分钟。 " : "") +
-      "仅在工作台打开时运行。连续交易时每 5 分钟检查持仓预测，满足条件可提前减仓。";
+      "仅工作台打开时运行。";
     el("info").classList.toggle("day-warn", Boolean(mismatch));
   }
   const money = n => Number(n).toLocaleString("zh-CN",{maximumFractionDigits:2});
@@ -71,7 +82,12 @@
     if (future.length) ageTimer = setTimeout(drawDesk, Math.min(...future)*1000 + 10);
   }
   el("budget").addEventListener("input",drawDesk);
-  account.addEventListener("change",drawDesk);
+  account.addEventListener("change",()=>{
+    el("guide").hidden=true;
+    el("desk").hidden=true;
+    put("actions","");
+    refresh();
+  });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       el("desk").hidden = true;
@@ -84,7 +100,7 @@
   function renderGuide(next) {
     drawDesk();
     const cfg = next.config;
-    el("guide").hidden = !cfg.enabled || !("next_model" in next);
+    el("guide").hidden = !cfg.enabled || cfg.account_id !== selected() || !("next_model" in next);
     if (el("guide").hidden) return;
     const find = job => next.updates.find(x => x.job === job);
     const model = find("model"), radar = find("radar"), risk = find("risk");
@@ -174,6 +190,7 @@
   }
   function hideAdvice(status) {
     el("status").textContent = status;
+    put("actions","");
     el("guide").hidden = true;
     clearTimeout(ageTimer);
     if (data) delete data.desk;
@@ -203,6 +220,7 @@
     el("status").textContent = status + " · " + (next.calendar_ready === false ? "当年交易日历未更新，暂停运行" : phases[next.phase]) + "（北京）";
     el("dock").hidden = !c.enabled;
     el("open").textContent = "#" + c.account_id + " · " + modes[c.mode] + (next.active ? "" : " · 暂停");
+    const alerts=[];
     for (const job of Object.keys(jobs)) {
       const run = next.updates.find(x => x.job === job);
       const prefix = ["morning","auction"].includes(job) ? "<strong>" + jobs[job] + "</strong> " : "";
@@ -213,7 +231,14 @@
       const pending = run.state === "pending" && c.mode === "confirm";
       const label = run.state === "pending" && !pending ? "等待执行" : labels[run.state];
       let html = prefix + "<time>" + clock(run.stamp) + " · " + label + "</time><strong>" + esc(run.summary) + "</strong>";
-      if (pending) html += '<button class="btn btn-amber" data-plan="' + run.id + '">核对并模拟执行 ' + run.orders.length + ' 笔</button>';
+      if (pending && c.account_id===selected() && next.active && next.phase==="live" && run.remaining>0) {
+        alerts.push('<button class="btn btn-amber" data-plan="' + Number(run.id) + '">核对并模拟执行 ' + run.orders.length + ' 笔</button>');
+      }
+      if (c.account_id===selected() && next.active && next.phase==="live" &&
+          (job==="risk" || job==="model") && (run.state==="error" || run.state==="blocked" ||
+            (job==="risk" && run.holdings?.some(p=>p.price==null) && run.state!=="running"))) {
+        alerts.push("<span>"+jobs[job]+" · "+esc(run.errors?.[0]||run.summary)+"</span>");
+      }
       for (const o of run.orders) html += "<p><b>" + esc(line(o)) + "</b><br>" + esc(o.symbol + " · " + o.reason) + "</p>";
       for (const s of [...run.errors,...run.fills,...run.notes]) html += "<p>" + esc(s) + "</p>";
       put(job, html);
@@ -222,6 +247,14 @@
         seen.add(run.id);
       }
     }
+    if (c.enabled && c.account_id===selected() && next.active && next.phase==="live") {
+      const scan=next.updates.find(x=>x.job==="minute");
+      if (scan?.minute?.checked>0 && scan.minute.verified===0 &&
+          !/^(09:3[0-3]|13:0[0-3])$/.test(scan.stamp.slice(11,16))) {
+        alerts.push("<span>分时行情待核验 · 暂无短线确认</span>");
+      }
+    }
+    put("actions",alerts.join(""));
     const net = f => Number.isFinite(f.net_amount) ?
       (f.side === "buy" ? " · 含费支出 ¥" : " · 净收 ¥") + money(Math.abs(f.net_amount)) : "";
     put("fills", next.fills.map(f => "<p>" + clock(f.created) + " · #" + f.order_id + " " + esc(line(f)) + net(f) + "</p>").join("") || "今日暂无盘中模拟成交");
@@ -275,23 +308,32 @@
       refresh();
     }
   }
-  el("start").onclick = () => act(async valid => {
-    const c = data.config;
-    const body = {account_id:selected(), pool_id:el("pool_id").value, mode:el("mode").value, limit:el("limit").valueAsNumber,
-      cooldown:el("cooldown").valueAsNumber, revision:c.revision, acknowledge_auto:false};
-    for (const key of ["limit","cooldown"]) {
-      if (!Number.isInteger(body[key]) || !el(key).reportValidity()) throw Error("请填写范围内的整数");
-    }
-    if (body.mode === "auto" || (c.enabled && c.account_id !== body.account_id)) {
-      const prompt = account.selectedOptions[0].textContent + " · " + modes[body.mode] + " · " + pools[body.pool_id] +
-        "。每日最多 " + body.limit + " 笔，单票冷却 " + body.cooldown + " 分钟。" +
-        (body.mode === "auto" ? "将自动买卖模拟持仓，无需逐笔确认，不连接券商。" : "") +
-        "设置跨日有效，重开工作台自动恢复。更新后旧计划失效。";
-      if (!await showConfirmModal(prompt, {title:"确认运行设置",okText:"确认启动"}) || !valid()) return;
-      body.acknowledge_auto = body.mode === "auto";
-    }
-    return api("/start", body);
-  });
+  function startMode(mode) {
+    return act(async valid => {
+      const c = data.config;
+      const body = {account_id:selected(), pool_id:mode ? c.pool_id : el("pool_id").value,
+        mode:mode || el("mode").value, limit:mode ? c.limit : el("limit").valueAsNumber,
+        cooldown:mode ? c.cooldown : el("cooldown").valueAsNumber, revision:c.revision, acknowledge_auto:false};
+      for (const key of ["limit","cooldown"]) {
+        if (!Number.isInteger(body[key]) || (!mode && !el(key).reportValidity())) throw Error("请填写范围内的整数");
+      }
+      if (body.mode === "auto" || (c.enabled && c.account_id !== body.account_id)) {
+        const prompt = account.selectedOptions[0].textContent + " · " + modes[body.mode] + " · " + pools[body.pool_id] +
+          "。每日最多 " + body.limit + " 笔，单票冷却 " + body.cooldown + " 分钟。" +
+          (body.mode === "auto" ? "将自动买卖模拟持仓，无需逐笔确认，不连接券商。" : "") +
+          "设置跨日有效，重开工作台自动恢复。更新后旧计划失效。";
+        if (!await showConfirmModal(prompt, {title:"确认运行设置",okText:"确认启动"}) || !valid()) return;
+        body.acknowledge_auto = body.mode === "auto";
+      }
+      if (!valid() || selected()!==body.account_id || data.config.revision!==body.revision) {
+        throw Error("账户或运行设置已改变，请重新核对");
+      }
+      return api("/start", body);
+    });
+  }
+  el("start").onclick=()=>startMode();
+  el("advice").onclick=()=>startMode("advice");
+  el("auto").onclick=()=>startMode("auto");
   el("stop").onclick = el("abort").onclick = () => act(() => api("/stop", {}), true);
   el("panel").addEventListener("click", event => {
     const id = event.target.closest("[data-plan]")?.dataset.plan;

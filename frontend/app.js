@@ -409,6 +409,11 @@ function fitChart(chart) {
 }
 
 let layoutTimer;
+function showOrderForm() {
+  $("paper-tools").open = true;
+  requestAnimationFrame(() => $("p-ord-symbol").scrollIntoView({block:"center"}));
+}
+
 function queueChartLayout() {
   clearTimeout(layoutTimer);
   if (document.hidden) return;
@@ -6118,7 +6123,7 @@ function connectResearchSession() {
   });
 }
 
-const researchTasks = {replay_research:"P26 历史初筛与独立前瞻",minute_research:"P25 分钟验证",short_research:"P24 短线独立验证",expert_research:"P23 专家组合验证",profit_research:"分池盈利验证",daily_diagnostics:"前瞻版本与每日诊断",adaptive_forward:"股票与 ETF 前瞻对照",weekly_validation:"每周滚动与融合验证",events:"政策与传闻",global:"全球市场",attribution:"归因与校准",reflection:"AI 错题反思",
+const researchTasks = {precision_research:"P27 分时筛选与盈亏归因",replay_research:"P26 历史初筛与独立前瞻",minute_research:"P25 分钟验证",short_research:"P24 短线独立验证",expert_research:"P23 专家组合验证",profit_research:"分池盈利验证",daily_diagnostics:"前瞻版本与每日诊断",adaptive_forward:"股票与 ETF 前瞻对照",weekly_validation:"每周滚动与融合验证",events:"政策与传闻",global:"全球市场",attribution:"归因与校准",reflection:"AI 错题反思",
   screen:"量化选股与回测",conditions:"多条件选股",kronos:"Kronos 多周期入库",meta_predict:"五维预测入库",
   analysis:"AI 综合研判",preview:"调仓预览",paper_execute:"模拟买卖",market_quality:"行情核验",sentiment:"收盘情绪",settle_review:"复盘结算",meta_evolve:"五维进化",
   daily_evolution:"每日研究",strategy_comparison:"策略对照",shadow_forward:"影子记账",
@@ -6192,6 +6197,8 @@ function profitPanel(d) {
     ${scan?.stamp ? "<p>上次盘中评估 "+esc(scan.stamp)+" · "+esc(scan.summary || scan.state)+"</p><small>"+esc(scan.notes.join(" · "))+"</small>" : ""}
     ${a.issue?"<p>"+esc(a.issue)+"</p>":loss?`<div class="rs-scroll"><table><caption>模拟账户 #${esc(a.account)} · 合计 ¥${money(a.total)} · 最大单项占亏损合计 ${pct(a.concentration)}</caption>
     <thead><tr><th>按盈亏升序 · 前五</th><th>状态</th><th>含费损益</th><th>账面价 / 止损线</th></tr></thead><tbody>${loss}</tbody></table></div>`:""}
+    <header><b>P27 · 分时筛选与盈亏归因</b><small>仅研究 · 不下单</small></header>
+    ${window.shortDesk?.precisionPanel?.(d.precision)||""}
     <header><b>P26 · 历史初筛与独立前瞻</b><small>仅研究 · 不下单</small></header>
     ${window.shortDesk?.replayPanel?.(d.replay)||""}
     <header><b>P25 · 分钟验证</b><small>仅研究 · 不下单</small></header>
@@ -6234,7 +6241,7 @@ function researchStatusHtml(d) {
   return `<div class="rs-head"><b>自动研究 · ${esc(states[d.state])}</b><span>${esc(next)}（北京时间）</span></div>
     <div class="rs-caption">${d.interface_only?"仅工作台打开时":"后端运行时"} · 最近完整执行 ${esc(d.last_success || "暂无")} · 影子账本 ${esc(shadow.day || "待建立")}
     ${shadow.rollback ? " · 已回滚 "+esc(shadow.rollback.reason) : shadow.day ? " · 暂停 "+Number(shadow.paused)+" 组" : ""}</div>
-    <div class="rs-pairs">${rows}</div>
+    <details class="focus-pairs"><summary>查看各周期对照</summary><div class="rs-pairs">${rows}</div></details>
     ${d.issues.length ? `<div class="rs-warn">${d.issues.map(esc).join("　·　")}</div>` : ""}
     <details class="lab-method"><summary>运行记录与统计口径 · ${d.recent.length} 次</summary>
       <ol>${logs || "<li>尚无定时执行记录</li>"}</ol>
@@ -6244,11 +6251,11 @@ function researchStatusHtml(d) {
 
 function updateResearchSection(el, html) {
   if (!el || el.dataset.rendered === html) return;
-  const open = [...el.querySelectorAll("details")].filter(x=>x.open).map(x=>x.className);
+  const open = new Set([...el.querySelectorAll("details")].flatMap((x,i)=>x.open?[i+"/"+x.className]:[]));
   const scroll = el.querySelector("ol")?.scrollTop;
   el.innerHTML = html;
   el.dataset.rendered = html;
-  el.querySelectorAll("details").forEach(x=>{x.open=open.includes(x.className);});
+  el.querySelectorAll("details").forEach((x,i)=>{x.open=open.has(i+"/"+x.className);});
   if (scroll && el.querySelector("ol")) el.querySelector("ol").scrollTop = scroll;
 }
 
@@ -6696,12 +6703,18 @@ function initEvents() {
       refreshActiveSymbolLive({ manual: true });
     }
   });
+  document.querySelectorAll(".focus-fold, .focus-row").forEach(detail => {
+    detail.addEventListener("toggle", () => {
+      if (detail.open) queueChartLayout();
+    });
+  });
   $("btn-quick-paper-buy")?.addEventListener("click", () => {
     const target = state.canonicalKey || state.symbol;
     if ($("p-ord-symbol")) $("p-ord-symbol").value = target;
     if ($("p-ord-side")) $("p-ord-side").value = "buy";
     if ($("p-ord-rationale")) $("p-ord-rationale").value = "工作台快捷建仓";
     switchTab("paper");
+    showOrderForm();
   });
 
   $("paper-account-select")?.addEventListener("change", (e) => {
@@ -6778,6 +6791,7 @@ function initEvents() {
     $("p-ord-side").value = "sell";
     $("p-ord-qty").value = sellBtn.dataset.qty || "100";
     $("p-ord-rationale").value = "持仓平仓";
+    showOrderForm();
   });
   $("btn-m-add")?.addEventListener("click", addMonitorRule);
   $("btn-m-scan")?.addEventListener("click", scanMonitorRules);

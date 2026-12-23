@@ -381,12 +381,31 @@ def _previous(c, account, day, job):
     return (json.loads(row[0]),datetime.fromisoformat(row[1])) if row else ({},None)
 
 
+def _opening_retry(cfg, job, at):
+    # Only observations with no valid opening print may retry within their existing claim.
+    if at.strftime("%H:%M") not in ("09:30", "13:00") or at.second >= 15:
+        return False
+    time.sleep(4)
+    current = now()
+    if (current.date()!=at.date() or current.strftime("%H:%M")!=at.strftime("%H:%M")
+            or current.second>=25 or schedule(current).get(job)!=schedule(at).get(job)):
+        return False
+    with db() as c:
+        return _valid(c,cfg)
+
+
 def _work(cfg, job, at):
     account = cfg["account_id"]
     if job == "forecast":
         return holding_forecasts.refresh(cfg, at)
     if job == "risk":
-        return risk(account)
+        result = risk(account)
+        positions = result.get("holdings")
+        if (positions and not result.get("orders") and all(p.get("price") is None for p in positions)
+                and _opening_retry(cfg,job,at)):
+            result = risk(account)
+            result["summary"] += " · 开盘复核 " + now().strftime("%H:%M:%S")
+        return result
     if job == "model":
         # Retry only a preflight refusal. No second plan, claim or order may
         # be created, and the original 180 s execution deadline still applies.
@@ -422,7 +441,14 @@ def _work(cfg, job, at):
         return model(account, at, cfg["pool_id"])
     if job == "minute":
         from .minute_archive import collect
-        return collect(cfg,at)
+        result = collect(cfg,at)
+        if "minute" in result and at.hour<10:
+            try:
+                from .precision_forward import preview
+                result["minute"]["precision"] = preview(at,cfg)
+            except Exception:
+                LOG.warning("P27 观察卡待核验，分钟归档已保留",exc_info=True)
+        return result
     if job == "short":
         from .short_scan import scan
         return scan(at,_positions(account))
@@ -432,8 +458,15 @@ def _work(cfg, job, at):
     with db() as c:
         symbols.extend(r[0] for r in c.execute("SELECT canonical_key FROM watchlist"))
         prior, stamp = _previous(c,account,str(at.date()),job)
-    return market.radar(symbols, now, prior if stamp and (at-stamp).total_seconds() < 420 else None,
-                        auction=job=="auction")
+    previous = prior if stamp and (at-stamp).total_seconds()<420 else None
+    try:
+        return market.radar(symbols, now, previous, auction=job=="auction")
+    except ValueError as exc:
+        if job!="radar" or "无可用的当期报价" not in str(exc) or not _opening_retry(cfg,job,at):
+            raise
+        result = market.radar(symbols, now, previous)
+        result["summary"] += " · 开盘复核 " + now().strftime("%H:%M:%S")
+        return result
 
 
 def _finish(cfg, run_id, job, at, result, failed=False):
@@ -583,6 +616,11 @@ def _overview(guide):
                            "WHERE key GLOB 'p26:replay:*' AND json_valid(value) ORDER BY key DESC LIMIT 1").fetchone()
         if replay and replay[0]:
             status["replay"] = json.loads(replay[0])
+        # The full six-offset tables are only needed on the visible paper tab.
+        if guide:
+            precision = c.execute("SELECT json_extract(value,'$.summary') FROM app_meta "
+                                  "WHERE key GLOB 'p27:precision:*' AND json_valid(value) ORDER BY key DESC LIMIT 1").fetchone()
+            status["precision"] = json.loads(precision[0]) if precision and precision[0] else None
         if guide and active:
             acc = c.execute("SELECT * FROM paper_accounts WHERE id=? AND status='active'", (account,)).fetchone()
             if acc:

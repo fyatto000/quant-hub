@@ -804,7 +804,8 @@ def board_daily_history(code: str, days: int = 180, force: bool = False) -> dict
         if bars:
             sample = getattr(bars, "members", [])
             basis = {"kind": "equal", "members": sample}
-            data_source = f"成分等权估算（Yahoo海外备源 · {len(sample)}只样本）"
+            data_source = (f"成分等权估算（Yahoo海外备源 · 样本 {len(sample)} 只"
+                           f" / 名单 {len(members)} 只 · 非正式指数）")
 
     if not bars:
         raise ValueError(f"暂无法获取板块 {board['name']}({clean_code}) 历史日K线")

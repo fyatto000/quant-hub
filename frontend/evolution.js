@@ -116,7 +116,7 @@
     }
     const profit=r.steps.profit_research?.summary;
     if (profit?.lanes) html+='<details class="evo-research"><summary>分池研究 · '+esc(profit.action)+'</summary>'+
-      profitPanel({paired:profit,replay:r.steps.replay_research?.summary,minute:r.steps.minute_research?.summary,short:r.steps.short_research?.summary,experts:r.steps.expert_research?.summary,daily:r.steps.daily_evolution?.summary})+'</details>';
+      profitPanel({paired:profit,precision:r.steps.precision_research?.summary,replay:r.steps.replay_research?.summary,minute:r.steps.minute_research?.summary,short:r.steps.short_research?.summary,experts:r.steps.expert_research?.summary,daily:r.steps.daily_evolution?.summary})+'</details>';
     const d=r.steps.daily_diagnostics?.summary;
     if (d?.versions) {
       const versions=d.versions.map(v=>'<p>'+esc(v.id)+' · '+(v.paused ? esc(v.paused) :
@@ -171,7 +171,7 @@
     by("evo-note").textContent=message || info.join(" · ") || (today?
       (data.scheduled?"定时 "+data.time+" · ":"")+"交易日 15:10 后可执行，请保持工作台打开":"请选择其他日期");
     const box=by("evo-list");
-    const html=daily(r)+diagnostics(r)+(!today && !r.selected ? [] : plan).map((key,i)=>{
+    const items=(!today && !r.selected ? [] : plan).map((key,i)=>{
       const s=steps[key], running=active && r.current===key;
       const status=running?"执行中":s?.reused && s.ok?"沿用":s?.ok?"完成":s?.blocked_by?"等待":s?.exhausted?"需核对":s?"失败":"待执行";
       const detail=key==="weekly_validation" && s?.ok && !r.p20 && s.summary?.winner==="无胜出策略" ?
@@ -190,10 +190,19 @@
         <small>${String(i+1).padStart(2,"0")}</small>
         <div><b>${esc(label(key))}</b>${detail?`<p>${esc(detail)}</p>`:""}${issues}${fixes}</div>
         <small>${time}</small><strong>${status}</strong></div>`;
-    }).join("");
-    if (html!==box.innerHTML) {
+    });
+    const problems=items.filter((_,i)=>steps[plan[i]] && !steps[plan[i]].ok && !steps[plan[i]].blocked_by);
+    const summary=complete ? "已完成当日流程，可在下方查看每一步结果。" :
+      active || busy ? "可以关闭报告并继续使用工作台，后台会按顺序执行。" : "";
+    const html=problems.join("")+(summary?`<p class="focus-hint">${summary}</p>`:"")+
+      (items.length?`<details class="evo-research"><summary>全部步骤 · ${items.length} 项</summary>${items.join("")}</details>`:"")+
+      (r.finished_at?`<details class="evo-research"><summary>研究结果与验证明细</summary>${daily(r)}${diagnostics(r)}</details>`:"");
+    if (box.dataset.lastReport!==html) {
+      const expanded=Array.from(box.children,x=>x.tagName==="DETAILS" && x.open);
       const scroll=box.scrollTop;
       box.innerHTML=html;
+      box.dataset.lastReport=html;
+      Array.from(box.children).forEach((x,i)=>{if(expanded[i] && x.tagName==="DETAILS") x.open=true;});
       box.scrollTop=scroll;
     }
     by("evo-mode").textContent=optional(data.options||{}) || "本地研究 · 盘后调仓仅预览";
@@ -224,28 +233,44 @@
     }
   }
 
-  async function start() {
+  async function start(background=false) {
     if (busy) return;
     busy=true;
     run.disabled=true;
     message="";
     date.value="";
-    if (!dialog.open) dialog.showModal();
+    const main=by("alpha-run"), feedback=by("alpha-feedback");
+    main.disabled=true;
+    main.textContent="正在核对…";
+    feedback.textContent="";
+    if (!background && !dialog.open) dialog.showModal();
     try {
-      const data=await update();
-      if (!data || data.active || !dialog.open) return;
+      const data=background ? await request("/api/system/evolution-report") : await update();
+      if (!data || (!background && !dialog.open)) return;
+      if (data.active) {
+        feedback.textContent="后台已在执行，可打开报告查看进度。";
+        return;
+      }
       const notice=optional(data.options);
       if (notice && !confirm("本次使用已保存的"+notice+"。确认继续？")) return;
+      main.textContent="执行中…";
+      feedback.textContent="正在后台执行，请保持工作台打开。";
       const response=await request("/api/system/scheduler/run-now",{
         method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({full:true})});
       if (response.result?.paused) message="工作台连接中断，重新打开后可接续。";
+      const result=response.result;
+      feedback.textContent=message || (result?.fail_count ? `有 ${result.fail_count} 项需核对，请查看报告。` :
+        result?.finished_at ? "本轮已完成，结果已保存。" : "请查看报告确认执行进度。");
       renderSchedulerSummary(response.scheduler);
       loadResearchStatus();
       refreshDashboardAll();
     } catch(err) {
       message=err.message;
+      feedback.textContent=message;
     } finally {
       busy=false;
+      main.disabled=false;
+      main.textContent="一键进化";
       date.disabled=false;
       if (dialog.open) await update();
     }
@@ -258,6 +283,8 @@
     update();
   }
   by("evo-full").onchange=toggle;
+  by("alpha-run").onclick=()=>start(true);
+  by("alpha-report").onclick=show;
   by("evo-start").onclick=()=>busy?show():start();
   by("evo-history").onclick=show;
   by("evo-close").onclick=()=>dialog.close();
@@ -267,7 +294,7 @@
     by("evo-options").scrollIntoView({block:"center"});
   };
   date.onchange=()=>{message=""; update();};
-  run.onclick=start;
+  run.onclick=()=>start();
   dialog.addEventListener("close",()=>{version++;clearTimeout(timer);});
   const ops=by("ops-dialog");
   let checking=false, retryOps;

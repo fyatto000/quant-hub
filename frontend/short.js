@@ -61,6 +61,59 @@
     }).join("");
     return `<div class="minute-results">${heading}${tables||"<small>待验证 · 每池至少 120 个已结算交易日，再观察至少 12 期独立前瞻。缺失盘口不补造。</small>"}</div>`;
   }
+  const precisionNames={base:"动量对照",strength:"强度确认",volume:"同刻放量",retest:"突破回踩",combined:"放量与回踩",early:"确认后提前退出"};
+  function precisionPanel(run) {
+    if (!run?.history?.pools) return "<p>等待盘后冻结 P27 方案。P22 至 P26 继续独立验证。</p>";
+    const ret=x=>Number.isFinite(x)?`<b class="${x>0?"up":x<0?"down":"flat"}">${x>0?"+":""}${x.toFixed(4)}%</b>`:"—";
+    const score=x=>Number.isFinite(x)?(100*x).toFixed(1)+"%":"样本不足";
+    const amount=x=>Number.isFinite(x)?"¥"+x.toFixed(2):"—";
+    const counts=x=>Object.entries(x||{}).map(([key,n])=>esc(key)+" "+esc(n)).join(" · ");
+    const pools=Object.entries(run.history.pools).map(([pool,h])=>{
+      const lane=run.lanes[pool], label=pool==="stock"?"股票":"ETF";
+      const table=Object.entries(precisionNames).map(([id,name])=>{
+        const a=h.arms[id],f=lane.arms[id];
+        if (!a) return "";
+        const m=a.attribution.totals;
+        const starts=a.stats.starts.map((x,i)=>`起点 ${i+1}　非零 ${esc(x.active)}/${esc(x.n)}　DSR ${score(x.dsr)}`).join("<br>");
+        return `<tr><td>${name}</td><td>${ret(a.oos.net)}</td><td>${ret(a.hold.net)}</td>
+          <td>${ret(a.hold.stress)}</td><td>${esc(a.hold.fills)} 笔 / ${esc(a.hold.active)} 日</td>
+          <td>${score(a.stats.worst)}</td><td>${esc(a.status)}</td>
+          <td><details><summary>查看依据</summary>
+          ${esc(a.reasons.join(" · ")||"历史对照")}<br>
+          区块检验 p ${Number(a.stats.p).toFixed(3)} · 正超额起点 ${esc(a.stats.positive)}/6<br>${starts}
+          <br>待结算 ${esc(a.pending)} · 末段回撤 ${ret(a.hold.dd)} · 去最佳 ${ret(a.hold.ex_best)}
+          <br>末段同日等额配对 ${esc(a.paired[1].pairs)} 笔 · 平均差 ${ret(a.paired[1].edge)}
+          <br>末段可归因 ${esc(m.matched||0)} 笔 · 价格待核 ${esc(m.unverified||0)} · 缺可卖价 ${esc(m.unavailable||0)}
+          <br>当日 ${amount(m.intraday)} · 隔夜至首次可卖 ${amount(m.overnight)} · 此后 ${amount(m.after)}
+          <br>${counts(a.attribution.exits)}
+          ${f?`<br>冻结后已结算 ${esc(f.fills)} 笔 · ${ret(f.net)} · ${esc(f.reasons.join(" · ")||"仅供研究")}`:""}
+          </details></td></tr>`;
+      }).join("");
+      const missing=(h.coverage||[]).filter(x=>!x.verified).map(x=>esc(x.code)+" "+esc(x.label));
+      return `<details class="replay-pool"><summary><b>${label}</b><span>历史 ${esc(h.count)}/${esc(h.target)} 只</span>
+        <span>冻结后结算 ${esc(lane.days)} 日 · 独立前瞻 ${esc(lane.rounds)} 期 · 缺口 ${esc(lane.gaps)} 期${lane.delayed?" · 退出待核":""}</span></summary>
+        <p>历史筛选记录　${counts(h.audit)||"等待数据"}</p>
+        ${Object.keys(h.audit_delta||{}).length?`<p>日线核验快照与 P26 有差异，成交及原始净收益一致。待核笔数（P26 → P27） ${Object.entries(h.audit_delta).map(([part,x])=>(part==="hold"?"末段":"样本外")+" "+esc(x.previous)+" → "+esc(x.current)).join(" · ")}</p>`:""}
+        ${missing.length?`<details><summary>缺少 ${missing.length} 只 ETF 的历史分钟数据</summary>${missing.join(" · ")}</details>`:""}
+        ${table?`<div class="rs-scroll"><table><thead><tr><th>假设</th><th>样本外</th><th>末段</th><th>双倍成本</th><th>末段成交 / 有仓</th><th>最低 DSR</th><th>初筛</th><th>归因和前瞻</th></tr></thead>
+        <tbody>${table}</tbody></table></div>`:"<p>历史数据不足</p>"}</details>`;
+    }).join("");
+    return `<div class="minute-results"><div class="short-strip"><b>${esc(run.action)}</b>
+      <span>${esc(run.version)} · ${esc(run.trials)} 次试验校正 · 核验快照 ${esc(run.history.audit_id)}</span>
+      <span>冻结于 ${esc(run.frozen_at.slice(0,16).replace("T"," "))} 北京</span>
+      <span>待结算 ${esc(run.pending)} 组</span></div>
+      ${run.today?.observed?`<p>盘后核验 · 归档 ${esc(run.today.observed)} 帧 · 至少一只分时有效 ${esc(run.today.quality?.verified||0)} 帧 · 开盘积累 ${esc(run.today.quality?.warming||0)} 帧 · 没有核验对象 ${esc(run.today.quality?.empty||0)} 帧 · 全部缺失 ${esc(run.today.quality?.missing||0)} 帧</p>`:""}${pools}
+      <small>历史以同池广度近似板块，按下一分钟均价估算。末段已用于诊断，归因金额为分组损益之和。正式前瞻仅用冻结后的盘口，股票按当时板块、ETF 按同池强度核验。历史结果不授予交易资格。</small></div>`;
+  }
+  let precisionSnapshot="";
+  function renderPrecision(next) {
+    const report=el("precision-report");
+    if (!report || !("precision" in next)) return;
+    const sig=next.config.revision+"/"+next.precision?.version+"/"+next.precision?.day;
+    if (precisionSnapshot===sig) return;
+    report.innerHTML=precisionPanel(next.precision);
+    precisionSnapshot=sig;
+  }
   const replayNames={base:"动量对照",early:"原提前退出",breakout:"放量突破",confirm:"持续走弱退出",combined:"突破与退出"};
   function replayPanel(run) {
     if (!run?.history) return "<p>等待工作台在盘外时段冻结研究方案。已有验证继续独立运行。</p>";
@@ -109,14 +162,23 @@
       report.innerHTML=minutePanel(next.minute);
       minuteSnapshot=signature;
       minuteScan="";
+      if (el("precision-live")) el("precision-live").textContent="";
       live.textContent=next.config.enabled?"连续交易时段每分钟复核，早盘 10 点前记录入场，全天跟踪退出。":"盘中助手未启动。";
     }
     const scan=next.updates.find(x=>x.job==="minute");
     if (!scan || scan.state==="running" || scan.id===minuteScan) return;
     minuteScan=scan.id;
     const m=scan.minute||{};
+    const clock=scan.stamp?.slice(11,16)||"";
+    const warming=(clock>="09:30" && clock<"09:34") || (clock>="13:00" && clock<"13:04");
+    const quality=m.checked>0 && m.verified===0 ? (warming?"等待连续 4 根已结束的分钟线":"分时行情缺失或未通过核验，本轮暂停生成分时信号"):"";
+    const watch=el("precision-live");
+    if (watch) watch.innerHTML=m.precision?.length?`<small>${esc(scan.stamp?.slice(11,19))} 北京 · 观察候选 · 未确认成交</small>
+      <div class="short-cards">${m.precision.map(x=>`<article><strong>${esc(x.name)}</strong>
+      <small>${esc(x.symbol)} · ${esc(x.tag)} · 广度 ${pct(100*x.breadth)}</small>
+      <span>${esc(x.reason)}</span></article>`).join("")}</div>`:"";
     live.innerHTML=`<div class="short-strip"><b>${esc(scan.stamp?.slice(11,19))} 北京 · ${esc(scan.summary)}</b>
-      <span>${esc(m.source)}</span></div><div class="short-cards">${(m.cards||[]).map(x=>
+      <span>${esc(m.source)}</span>${quality?`<span>${quality}</span>`:""}</div><div class="short-cards">${(m.cards||[]).map(x=>
       `<article><strong>${esc(x.name)} ${value(x.pct)}</strong><small>${esc(x.symbol)} · ${esc(x.bar)}</small>
       <span>${esc(x.sector)} · ${esc(x.reason)}</span></article>`).join("")}</div>`;
   }
@@ -124,6 +186,7 @@
   function render(next) {
     renderMinute(next);
     renderReplay(next);
+    renderPrecision(next);
     const id=next.day+"/"+next.config.revision;
     if (id!==identity) {
       identity=id;
@@ -157,7 +220,7 @@
     const diff=(u,v)=>[...u].filter(x=>!v.has(x)).slice(0,6).join("，")||"无";
     return "本机 / 对照机　"+(changes.join(" · ")||"主要配置与损益相同")+"\n仅本机　"+diff(local,remote)+"\n仅对照机　"+diff(remote,local);
   }
-  window.shortDesk={panel,render,cards,compare,minutePanel,replayPanel};
+  window.shortDesk={panel,render,cards,compare,minutePanel,replayPanel,precisionPanel};
   if (!el("body")) return;
   el("snapshot").onclick=async()=>{
     el("snapshot").disabled=true;
