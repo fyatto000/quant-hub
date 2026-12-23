@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from backend import minute_lab as lab, minute_feed as feed, minute_book as book
+from backend import minute_transport, minute_lab as lab, minute_feed as feed, minute_book as book
 from backend import minute_archive as arc, minute_validation as val, intraday
 
 DAY = "2026-12-22"
@@ -198,7 +198,7 @@ class MinuteTests(unittest.TestCase):
         for t in times:
             rows = {f"XSHE:{i:06d}":["公司","09:34",10.,10.2,10.,10.2,1,10.1,2.] for i in range(1,110)}
             with patch.object(arc,"datetime") as clock, patch.object(feed,"broad",return_value=(rows,"test")), \
-                 patch.object(feed,"confirmations",return_value={KEY:info()["bar"]}), \
+                 patch.object(minute_transport,"confirmations",return_value=({KEY:info()["bar"]},{"detail":"测试源","providers":{KEY:"测试源"}})), \
                  patch.object(arc.market,"quotes",return_value={KEY:quote(t)}):
                 clock.now.return_value=t
                 result = arc.collect(cfg,t)
