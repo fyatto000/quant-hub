@@ -17,7 +17,7 @@
     watch.disabled = saving || (!saved && !directory.some(b=>b.code===chosen) && !primary.includes(chosen));
     watch.textContent = saved ? "★ 已在自选" : "☆ 加入自选";
     watch.setAttribute("aria-pressed", String(saved));
-    watch.title = saved ? "从自选板块移除" : "仅关注板块行情，不参与批量预测和交易";
+    watch.title = saved ? "从自选板块移除" : "可在工作台单独预测与复盘，不参与批量预测和交易";
   }
   watch.onclick = async () => {
     if (watch.disabled) return;

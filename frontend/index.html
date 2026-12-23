@@ -206,6 +206,7 @@
             </div>
           </div>
 
+          <p id="board-notice" class="muted" hidden></p>
           <div class="kpi-row" id="kronos-kpis">
             <div class="kpi">
               <div class="kpi-label">最新价 / 今日涨跌</div>
@@ -752,6 +753,16 @@
         分引擎胜率对比加载中...
       </div>
 
+      <section class="card" style="margin-top:12px; min-width:0">
+        <h3>板块独立复盘 · Kronos</h3>
+        <p class="muted">最近 50 条 · 北京时间 · 同一板块、基准日和周期保留首次预测。估算按原样本结算，点击来源查看成分。独立于证券统计与交易。</p>
+        <div class="table-scroll" style="max-height:320px;overflow:auto">
+          <table class="data-table">
+            <thead><tr><th>板块</th><th>锁定时间</th><th>基准日与点位</th><th>目标日</th><th>来源</th><th>上涨概率</th><th>预期涨跌</th><th>实际涨跌</th></tr></thead>
+            <tbody id="board-reviews"></tbody>
+          </table>
+        </div>
+      </section>
       <section id="review-quality" class="portfolio-budget"></section>
       <div id="review-drilldown-box" class="card drilldown-panel hidden" style="margin-top:10px;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
@@ -1713,7 +1724,7 @@
       <h2 id="board-heading">板块行情</h2>
       <span class="muted" id="bv-source">通达信板块目录</span>
       <button type="button" class="btn btn-secondary" id="bv-watch" aria-pressed="false" disabled>☆ 加入自选</button>
-      <button type="button" class="btn btn-amber" id="bv-open-kline">📈 工作台K线</button>
+      <button type="button" class="btn btn-amber" id="bv-open-kline">工作台 K 线与预测</button>
       <button type="button" class="btn btn-secondary" id="bv-refresh">刷新行情</button>
       <button type="button" class="btn" id="bv-close" aria-label="关闭板块行情">✕</button>
     </header>
@@ -1746,8 +1757,8 @@
       </main>
     </div>
   </dialog>
-  <script src="/static/app.js?v=p26"></script>
-  <script src="/static/boards.js?v=board-watch1"></script>
+  <script src="/static/app.js?v=board-k1"></script>
+  <script src="/static/boards.js?v=board-k1"></script>
   <script src="/static/evolution.js?v=p26"></script>
   <script src="/static/trade-reference.js?v=desk1"></script>
   <script src="/static/short.js?v=p26"></script>

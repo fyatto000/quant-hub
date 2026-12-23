@@ -512,8 +512,11 @@ async def agent_chat(req: AgentChatRequest):
 @app.post("/api/kronos/forecast")
 def kronos_forecast(req: ForecastRequest):
     try:
+        symbol = req.symbol.strip()
+        if re.fullmatch(r"88[01]\d{3}", symbol):
+            symbol = "TDX:" + symbol
         return kronos_service.forecast(
-            symbol=req.symbol,
+            symbol=symbol,
             pred_len=req.pred_len,
             lookback=req.lookback,
             sample_count=req.sample_count,
@@ -525,6 +528,25 @@ def kronos_forecast(req: ForecastRequest):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Kronos inference error: {exc}") from exc
+
+
+class BoardLockRequest(BaseModel):
+    ticket: str = Field(..., min_length=32, max_length=32)
+
+
+@app.post("/api/boards/predictions")
+def lock_board_prediction(req: BoardLockRequest):
+    from . import board_review
+    try:
+        return board_review.lock(req.ticket)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/boards/predictions")
+def board_predictions():
+    from . import board_review
+    return board_review.report()
 
 
 class BatchWatchlistForecastRequest(BaseModel):

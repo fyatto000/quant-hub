@@ -656,6 +656,15 @@ def _fetch_em_board_kline(bk_code: str, days: int) -> list[dict] | None:
     return None
 
 
+class _EqualBars(list):
+    """Keep the frozen basket and unrounded one-session returns off the chart rows."""
+
+    def __init__(self, members, returns):
+        super().__init__()
+        self.members = members
+        self.returns = returns
+
+
 def _synthesize_board_kline_yahoo(members: list[str], days: int) -> list[dict] | None:
     """Overseas fallback: build an equal-weighted board OHLCV index (base 1000) from top constituents via Yahoo Finance."""
     import pandas as pd
@@ -688,6 +697,7 @@ def _synthesize_board_kline_yahoo(members: list[str], days: int) -> list[dict] |
 
     o_ret_cols, h_ret_cols, l_ret_cols, c_ret_cols, vol_cols, amt_cols = [], [], [], [], [], []
     single = len(yf_tickers) == 1
+    used = []
     for tk in yf_tickers:
         try:
             sub = raw if single and not isinstance(raw.columns, pd.MultiIndex) else raw[tk]
@@ -700,11 +710,12 @@ def _synthesize_board_kline_yahoo(members: list[str], days: int) -> list[dict] |
             o_ret = (sub["Open"] / prev_c - 1.0).where(valid & (sub["Open"] > 0)).clip(-0.22, 0.22)
             h_ret = (sub["High"] / prev_c - 1.0).where(valid & (sub["High"] > 0)).clip(-0.22, 0.22)
             l_ret = (sub["Low"] / prev_c - 1.0).where(valid & (sub["Low"] > 0)).clip(-0.22, 0.22)
+            vol = sub["Volume"].fillna(0.0)
+            used.append(("sh" if tk.endswith(".SS") else "sz") + tk[:6])
             c_ret_cols.append(c_ret)
             o_ret_cols.append(o_ret)
             h_ret_cols.append(h_ret)
             l_ret_cols.append(l_ret)
-            vol = sub["Volume"].fillna(0.0)
             vol_cols.append(vol)
             amt_cols.append(vol * sub["Close"])
         except Exception:
@@ -724,7 +735,9 @@ def _synthesize_board_kline_yahoo(members: list[str], days: int) -> list[dict] |
         return None
     c_mean = c_mean.iloc[-days:]
     idx_close = 1000.0
-    bars = []
+    # Do not settle a frozen basket on a day with missing constituent returns.
+    complete = c_df.dropna().mean(axis=1)
+    bars = _EqualBars(used, {str(dt.date()): float(value) for dt, value in complete.items()})
     for dt, cr in c_mean.items():
         if not math.isfinite(float(cr)):
             continue
@@ -778,6 +791,7 @@ def board_daily_history(code: str, days: int = 180, force: bool = False) -> dict
     if bk_code:
         bars = _fetch_em_board_kline(bk_code, days)
         if bars:
+            basis = {"kind": "index", "code": bk_code}
             data_source = f"东方财富板块指数 ({bk_code})"
 
     if not bars and members:
@@ -788,7 +802,9 @@ def board_daily_history(code: str, days: int = 180, force: bool = False) -> dict
             members.sort(key=lambda s: float((q_map.get(s) or {}).get("amount") or 0.0), reverse=True)
         bars = _synthesize_board_kline_yahoo(members, days)
         if bars:
-            data_source = f"成分等权估算（Yahoo海外备源 · 最多{min(14, len(members))}只样本）"
+            sample = getattr(bars, "members", [])
+            basis = {"kind": "equal", "members": sample}
+            data_source = f"成分等权估算（Yahoo海外备源 · {len(sample)}只样本）"
 
     if not bars:
         raise ValueError(f"暂无法获取板块 {board['name']}({clean_code}) 历史日K线")
@@ -805,6 +821,7 @@ def board_daily_history(code: str, days: int = 180, force: bool = False) -> dict
         "is_board": True,
         "data_source": data_source,
         "price_basis": "board_index",
+        "board_basis": basis,
         "fallback_bar": False,
         "count": len(bars),
         "latest": latest,

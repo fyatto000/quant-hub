@@ -988,7 +988,7 @@ test("board favorites work before quotes load and stay out of securities and pre
   state.canonicalKey=board.canonical_key;
   run("updateWatchButton()");
   assert.equal(el("btn-quick-paper-buy").hidden,true);
-  assert.equal(el("btn-kronos").hidden,true);
+  assert.equal(el("btn-kronos").hidden,false);
   assert.equal(el("btn-board-detail").hidden,false);
   assert.match(el("btn-toggle-watch").textContent,/已在自选/);
   await run("toggleCurrentWatchlist()");
@@ -1266,4 +1266,38 @@ test("P26 historical screen keeps ETF coverage and live counts distinct and esca
   assert.match(html,/覆盖 5 \/ 20 只/);
   assert.match(html,/淘汰/);
   assert.doesNotMatch(html,/<img>|data-plan|<button/);
+});
+
+test("board forecast freezes closed history and routes only its receipt to independent review", async () => {
+  const {context,run,state} = loadPage();
+  const el = id=>context.document.getElementById(id);
+  context.renderChart = context.updateCloseKpi = ()=>{};
+  for (const id of ["btn-lock-kronos","pred-table-wrap"]) el(id).classList = {add(){},remove(){}};
+  state.canonicalKey = boardSample.canonical_key;
+  state.histBars = boardSample.bars;
+  state.boardBasis = {kind:"equal",members:["sh600000"]};
+  el("pred-len").value = "1";
+  el("sample-count").value = "3";
+  const reply = {...boardSample,board_basis:state.boardBasis,board_ticket:"opaque",
+    last_date:"2026-12-17", last_close:100, up_probability:.6, expected_return_pct:2,
+    predicted_bars:[{...boardSample.bars[1],p10_close:99,p90_close:104}]};
+  const posts = [];
+  context.fetch = async (url,opts) => {
+    if (opts) posts.push([url,JSON.parse(opts.body)]);
+    const data = url.endsWith("forecast") ? reply : opts ? {id:5} :
+      {items:[{id:5,name:"<CPO>",created:"2026-12-17",basis:state.boardBasis,expected:2,probability:.6}]};
+    return {ok:true,json:async()=>data};
+  };
+  await run("runKronosForecast()");
+  assert.equal(state.forecast.boardHistory.length,1);
+  assert.match(el("btn-lock-kronos").textContent,/板块复盘库/);
+  await run("lockCurrentKronosForecast()");
+  assert.deepEqual(posts[1],["/api/boards/predictions",{ticket:"opaque"}]);
+  assert.match(el("board-reviews").innerHTML,/&lt;CPO&gt;/);
+  assert.match(el("btn-lock-kronos").textContent,/#5/);
+  const pending = run("runKronosForecast()");
+  state.loadSeq++;
+  state.canonicalKey = "XSHE:000001";
+  await pending;
+  assert.equal(state.forecast,null);
 });

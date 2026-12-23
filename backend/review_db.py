@@ -457,7 +457,15 @@ def settle_due_predictions(horizon_days: int | None = None, *, refresh_rules: bo
         except Exception:
             pass
 
+    try:
+        from . import board_review
+        board_stats = board_review.settle(horizon_days)
+    except Exception:
+        # A board outage must not invalidate completed securities reviews.
+        board_stats = {"error": "板块结算暂不可用，请稍后重试"}
+
     return {
+        "boards": board_stats,
         "horizon_filter": horizon_days,
         "settled_count": len(settled_items),
         "settled_today_count": settled_today_count,

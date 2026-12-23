@@ -649,7 +649,8 @@ function flushPanel(tab) {
 function renderChart({ preserveZoom = false } = {}) {
   if (inactivePanel("workbench")) return;
   const chart = ensureChart();
-  const hist = state.histBars || [];
+  // Freeze the exact chart basis. A partial live bar may overlap forecast day one.
+  const hist = state.forecast?.boardHistory || state.histBars || [];
   if (!hist.length) return;
 
   const pred = state.forecast?.predicted_bars || [];
@@ -1078,7 +1079,10 @@ function updateWatchButton() {
   const detail = $("btn-board-detail");
   if (detail) detail.hidden = !board;
   window.boardView?.syncWatch?.();
-  for (const id of ["btn-quick-paper-buy", "btn-kronos", "btn-run-agent"]) {
+  const kronos = $("btn-kronos");
+  if (kronos) kronos.hidden = false;
+  if ($("board-notice")) $("board-notice").hidden = !board;
+  for (const id of ["btn-quick-paper-buy", "btn-run-agent"]) {
     const control = $(id);
     if (control) control.hidden = board;
   }
@@ -1330,6 +1334,10 @@ function applyLoadedSymbolData(data, { fromCache = false, silentLive = false } =
   state.name = data.name;
   state.isIndex = Boolean(data.is_index);
   state.histBars = data.bars || [];
+  state.boardBasis = data.board_basis;
+  if (data.is_board && !state.forecast?.is_board && $("board-notice")) {
+    $("board-notice").textContent = "仅用已收盘日线预测 · 板块独立复盘，不参与交易";
+  }
   state.displayIndex = data.display_index || null;
   if (!silentLive) {
     state.showIndexScale = Boolean(state.displayIndex);
@@ -1556,8 +1564,17 @@ async function loadSymbol(symbol, opts = {}) {
 }
 
 async function runKronosForecast() {
-  if (state.canonicalKey?.startsWith("TDX:")) return;
+  if (state.symbolLoading || state.boardLoadError) return;
+  const key = state.canonicalKey, seq = state.loadSeq;
   const btn = $("btn-kronos");
+  if (btn.disabled) return;
+  if (key?.startsWith("TDX:")) {
+    $("btn-lock-kronos").classList.add("hidden");
+    $("pred-table-wrap").classList.add("hidden");
+    state.forecast = null;
+    $("kpi-up-prob").textContent = $("kpi-exp-ret").textContent = $("kpi-band").textContent = "--";
+    renderChart();
+  }
   const predLen = Number($("pred-len").value);
   const sampleCount = Number($("sample-count").value);
   btn.disabled = true;
@@ -1578,6 +1595,17 @@ async function runKronosForecast() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Kronos 预测失败");
 
+    if (seq !== state.loadSeq || key !== state.canonicalKey) return;
+    if (key?.startsWith("TDX:")) {
+      if (!data.is_board || data.canonical_key !== key || !data.board_ticket) throw Error("板块预测标识异常");
+      data.boardHistory = state.histBars.filter(b => b.date <= data.last_date);
+      const base = data.boardHistory.at(-1);
+      if (base?.date !== data.last_date || base.close !== data.last_close ||
+          JSON.stringify(state.boardBasis) !== JSON.stringify(data.board_basis)) {
+        throw Error("板块基准已更新，请刷新行情后重新预测");
+      }
+      $("board-notice").textContent = `${data.data_source} · 以 ${data.last_date} 收盘为基准 · 仅供研究，30 分钟内可独立入库`;
+    }
     state.forecast = data;
     updateCloseKpi();
     const upEl = $("kpi-up-prob");
@@ -1625,11 +1653,12 @@ async function runKronosForecast() {
     const lockBtn = $("btn-lock-kronos");
     lockBtn.classList.remove("hidden");
     lockBtn.disabled = false;
-    lockBtn.textContent = "锁定到复盘库";
+    lockBtn.textContent = data.is_board ? "锁定到板块复盘库" : "锁定到复盘库";
     $("pred-table-wrap").classList.remove("hidden");
     renderChart();
     window.nebulaUI?.refresh();
   } catch (err) {
+    if (seq !== state.loadSeq || key !== state.canonicalKey) return;
     $("active-meta").textContent = `Kronos 预测失败: ${err.message}`;
   } finally {
     btn.disabled = false;
@@ -1676,6 +1705,19 @@ async function lockCurrentKronosForecast() {
   lockBtn.textContent = "正在锁定...";
 
   try {
+    if (f.is_board) {
+      const res = await fetch("/api/boards/predictions", {
+        method: "POST", headers: {"Content-Type":"application/json"},
+        body: JSON.stringify({ticket:f.board_ticket}),
+      });
+      const saved = await res.json();
+      if (!res.ok) throw Error(saved.detail || "板块入库失败");
+      if (state.forecast === f) {
+        lockBtn.textContent = saved.reused ? `已保留原板块预测 #${saved.id}` : `✓ 板块已入库 #${saved.id}`;
+      }
+      await loadBoardReviews();
+      return;
+    }
     let direction = "neutral";
     if (f.up_probability >= 0.55 && f.expected_return_pct >= 0) direction = "bullish";
     else if (f.up_probability <= 0.45 && f.expected_return_pct <= 0) direction = "bearish";
@@ -1715,8 +1757,9 @@ async function lockCurrentKronosForecast() {
     lockBtn.textContent = payload.overwritten ? `✓ 已覆盖 #${payload.id}` : `✓ 已入库 #${payload.id}`;
     await loadReviewDashboard();
   } catch (err) {
+    if (state.forecast !== f) return;
     lockBtn.disabled = false;
-    lockBtn.textContent = "锁定到复盘库";
+    lockBtn.textContent = f.is_board ? "锁定到板块复盘库" : "锁定到复盘库";
     await showNoticeModal(err.message, { title: "锁定未通过", type: "warn" });
   }
 }
@@ -2930,7 +2973,37 @@ function validationHtml(data) {
       <tbody>${rows}</tbody></table></div>近期表现取自处理后的因子，单因子评级使用完整历史验证。近期稳定不代表通过组合验证。</details></section>`;
 }
 
+let boardReviewSeq = 0;
+async function loadBoardReviews() {
+  const panel = $("board-reviews");
+  if (!panel) return;
+  const seq = ++boardReviewSeq;
+  try {
+    const res = await fetch("/api/boards/predictions");
+    if (!res.ok) throw Error();
+    const {items} = await res.json();
+    if (seq !== boardReviewSeq) return;
+    const rows = items.map(r => {
+      const source = r.basis.kind === "equal"
+        ? `<details><summary>${escapeHtml(r.source)}</summary>${escapeHtml(r.basis.members.join(" · "))}</details>`
+        : escapeHtml(r.source);
+      const actual = r.actual == null ? escapeHtml(r.reason || "待到期") : fmtPct(r.actual);
+      return `<tr>
+        <td>#${Number(r.id)} · ${escapeHtml(r.name)}<br>${escapeHtml(r.symbol)}</td>
+        <td>${escapeHtml(r.created.slice(0,19).replace("T"," "))}</td>
+        <td>${escapeHtml(r.base_date)} · ${Number(r.base_close).toFixed(2)}</td>
+        <td>${escapeHtml(r.target_date)} · ${Number(r.horizon)} 日</td>
+        <td>${source}</td><td>${(100*r.probability).toFixed(1)}%</td>
+        <td>${fmtPct(r.expected)}</td><td>${actual}</td></tr>`;
+    }).join("");
+    panel.innerHTML = rows || '<tr><td colspan="8">在工作台选中板块，运行 Kronos 后点击「锁定到板块复盘库」。</td></tr>';
+  } catch {
+    if (seq === boardReviewSeq) panel.innerHTML = '<tr><td colspan="8">板块复盘暂不可用，请刷新看板重试。</td></tr>';
+  }
+}
+
 async function loadReviewDashboard() {
+  void loadBoardReviews();
   try {
     const engine = $("review-engine-filter")?.value || "all";
     const status = $("review-status-filter")?.value || "all";
@@ -3086,6 +3159,8 @@ async function settlePredictions() {
     } else if (data.skipped_count > 0) {
       msg += `，未到收盘或待补数据跳过 ${data.skipped_count} 条。`;
     }
+    if (data.boards) msg += "\n" + (data.boards.error ||
+      `板块独立结算 ${data.boards.settled} 条，待核验 ${data.boards.waiting} 条。`);
     await showNoticeModal(msg, {
       title: "复盘结算结果",
       type: data.settled_count > 0 ? "ok" : "info",

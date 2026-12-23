@@ -86,14 +86,20 @@ class KronosService:
         lookback = max(30, min(lookback, 400))
         sample_count = max(3, min(sample_count, 20))
 
-        parsed, name, df = fetch_daily_ohlcv(symbol, lookback_days=max(lookback, 120))
+        board = None
+        if symbol.strip().upper().startswith("TDX:"):
+            from . import board_review
+            parsed, name, df, board = board_review.inputs(symbol.strip().upper(), lookback)
+        else:
+            parsed, name, df = fetch_daily_ohlcv(symbol, lookback_days=max(lookback, 120))
         hist_slice = df.iloc[-lookback:].reset_index(drop=True)
 
         x_df = hist_slice[["open", "high", "low", "close", "volume", "amount"]].copy()
         x_timestamp = pd.Series(pd.to_datetime(hist_slice["date"]))
         last_date = pd.Timestamp(hist_slice["date"].iloc[-1])
-        from .market_quality import require_uncontested
-        require_uncontested(parsed.canonical_key, str(last_date.date()))
+        if board is None:
+            from .market_quality import require_uncontested
+            require_uncontested(parsed.canonical_key, str(last_date.date()))
         future_dates = future_sessions(last_date, pred_len, verified=True)
         y_timestamp = pd.Series(future_dates)
 
@@ -176,20 +182,21 @@ class KronosService:
 
         raw_exp_ret = round((med_final / last_close - 1.0) * 100.0, 2)
         calibration: dict[str, Any] | None = None
-        try:
-            from .evolution_hub import calibrate_kronos_prediction
+        if board is None:
+            try:
+                from .evolution_hub import calibrate_kronos_prediction
 
-            calibration = calibrate_kronos_prediction(
-                symbol=parsed.canonical_key,
-                horizon_days=pred_len,
-                base_date=last_date.strftime("%Y-%m-%d"),
-                raw_expected_return_pct=raw_exp_ret,
-                raw_up_probability=round(up_prob, 4),
-            )
-        except Exception:
-            calibration = None
+                calibration = calibrate_kronos_prediction(
+                    symbol=parsed.canonical_key,
+                    horizon_days=pred_len,
+                    base_date=last_date.strftime("%Y-%m-%d"),
+                    raw_expected_return_pct=raw_exp_ret,
+                    raw_up_probability=round(up_prob, 4),
+                )
+            except Exception:
+                calibration = None
 
-        return {
+        result = {
             "symbol": parsed.code,
             "canonical_key": parsed.canonical_key,
             "name": name,
@@ -220,6 +227,9 @@ class KronosService:
             "seed": seed,
             "recent_bars": recent_bars,
         }
+        if board is not None:
+            board_review.stage(result, board)
+        return result
 
     def forecast_multi_horizon(
         self,
