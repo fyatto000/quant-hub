@@ -130,7 +130,7 @@ def evaluate(spec, inputs, trials, check, frozen=None):
     for k,digest in inputs.items():
         check()
         data[k] = hist.load(k,digest)
-    flags = pin_audit(data,frozen)
+    price_flags = pin_audit(data,frozen)
     names = {p:[k for k in data if hist.asset(k)==p] for p in book.KINDS}
     samples = {p:{name:[] for name in rules.ARMS} for p in book.KINDS}
     dates = {p:[] for p in book.KINDS}
@@ -192,5 +192,5 @@ def evaluate(spec, inputs, trials, check, frozen=None):
         if p=="etf":
             pools[p]["coverage"] = [dict(code=k[-6:], label=rules.ETF_TAGS.get(k[-6:],"类别待核"),
                                          verified=k in data) for k in spec["core"] if hist.asset(k)==p]
-    return dict(price_flags=flags, pools=pools, bars=sum(d["audit"]["bars"] for d in data.values()),
+    return dict(price_flags=price_flags, pools=pools, bars=sum(d["audit"]["bars"] for d in data.values()),
                 start=hist.days[1], end=hist.days[-1])

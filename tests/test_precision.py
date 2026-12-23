@@ -157,6 +157,65 @@ class PrecisionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"执行结果"):
             history.compare_controls(report,control(dict(m,fills=15)))
 
+    def test_signals_do_not_overwrite_frozen_price_flags(self):
+        keys = [f"XSHE:{i:06d}" for i in range(1,25)]
+        values = history.np.full((126,30),10.)
+        mask = history.np.zeros_like(values, dtype=bool)
+        mask[1,4] = True
+        data = dict(price=values, high=values, vwap=values, vol=values*6000, pct=values,
+                    valid=mask, flags=mask[:,4], audit=dict(bars=1))
+        expected = history.pin_audit(dict.fromkeys(keys,data),None)
+        with patch.object(history.hist,"load",return_value=data), \
+                patch.object(history.hist,"signals",return_value=[(1,KEY,True)]), \
+                patch.object(history.hist,"run_one",return_value={}), \
+                patch.object(history,"summarize",side_effect=lambda *a:{}), \
+                patch.object(rules,"features",wraps=rules.features) as features:
+            report = history.evaluate(dict(core=keys,rules=ACCOUNT),dict.fromkeys(keys,"sha"),85,lambda:None)
+            features.assert_called_once()
+            self.assertEqual(report["price_flags"],expected)
+            history.pin_audit(dict.fromkeys(keys,data),report["price_flags"])
+
+    def test_recover_only_identical_bootstrap_report(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        def connect():
+            return sqlite3.connect(Path(tmp)/"archive.sqlite")
+        c = connect()
+        self.addCleanup(c.close)
+        c.execute("CREATE TABLE app_meta(key TEXT PRIMARY KEY,value TEXT)")
+        source = dict(inputs={KEY:"sha"},version="v",history={})
+        seal = shadow._digest(source)
+        c.execute("INSERT INTO app_meta VALUES(?,?)",
+                  (lab.replay_lab.PREFIX+"0000-freeze",shadow._dump(dict(source,seal=seal))))
+        features = rules.features(50,[],[])
+        report = dict(bars=126,pools={})
+        old = dict(source=seal,price_flags=features,trials=96,
+                   summary=dict(history=dict(report,audit_id=shadow._digest(features)[:12])))
+        pinned = {KEY:"00"*16}
+        legacy = lab.version(source,legacy_freeze=True)
+        version = lab.version(source)
+        self.assertNotEqual(legacy,version)
+        record = dict(old,version=legacy,day="",prior=None,attempts=0,observed=0,fills=0,
+                      open=[],resolved=dict(stock=[],etf=[]))
+        def save(record):
+            c.execute("INSERT INTO app_meta VALUES(?,?)",
+                      (lab.PREFIX+(record["day"] or "0000-freeze"),
+                       shadow._dump(dict(record,seal=shadow._digest(record)))))
+            c.commit()
+        save(record)
+        self.assertEqual(lab.previous(c,version,legacy)[0]["source"],seal)
+        with patch.object(lab.system_ops,"_connect",connect), \
+                patch.object(history,"evaluate",return_value=dict(report,price_flags=pinned)) as replay:
+            self.assertEqual(lab.recover_audit(old,source,{}),pinned)
+            replay.assert_called_once_with({},source["inputs"],96,lab.guard,None)
+            replay.return_value = dict(report,bars=125,price_flags=pinned)
+            with self.assertRaisesRegex(ValueError,"原始冻结报告"):
+                lab.recover_audit(old,source,{})
+            with self.assertRaisesRegex(ValueError,"原始分钟归档"):
+                lab.recover_audit(old,dict(source,inputs={}),{})
+        save(dict(record,day=DAY,prior=shadow._digest(record)))
+        with self.assertRaisesRegex(ValueError,"归档"):
+            lab.previous(c,version,legacy)
+
     def test_p27_independent_append_only_and_seal(self):
         tmp=self.enterContext(tempfile.TemporaryDirectory())
         path=Path(tmp)/"review.sqlite"
