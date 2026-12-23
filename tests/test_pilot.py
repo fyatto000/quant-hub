@@ -70,8 +70,9 @@ class LedgerTests(unittest.TestCase):
 
     def test_position_scaling_and_partial_take_profit(self):
         b=state()
-        b["pending"][K]["shock"]=.20
-        step(b,T+timedelta(seconds=10))
+        # Leave room for the bid/ask spread in the 35 bp all-in cost ceiling.
+        b["pending"][K].update(shock=.20,ref=9.8)
+        step(b,T+timedelta(seconds=10),quote(T+timedelta(seconds=10),9.8))
         qty=b["positions"][K]["qty"]
         self.assertLessEqual(qty*10,5000)
         for i,price in enumerate([10.6,10.4]):
@@ -167,7 +168,7 @@ class LedgerTests(unittest.TestCase):
         pilot.monitor(cfg)
         with intraday.db() as c:
             self.assertEqual(pilot.read(c,cfg)["trades"],1)
-            self.assertEqual(c.execute("select count(*) from app_meta where key like 'p28:receipt:%'").fetchone()[0],1)
+            self.assertEqual(c.execute("select count(*) from app_meta where key like 'p29:receipt:%'").fetchone()[0],1)
             self.assertEqual(c.execute("select value from app_meta where key like 'p27:%'").fetchone()[0],"old")
             self.assertEqual(json.loads(c.execute("select value from app_meta where key='p17'").fetchone()[0]),cfg)
             c.execute("UPDATE app_meta SET value=? WHERE key='p17'",(json.dumps(dict(cfg,enabled=False)),))

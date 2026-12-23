@@ -458,7 +458,7 @@ def _work(cfg, job, at):
                 from . import pilot_lab
                 pilot_lab.observe(cfg,snapshot)
             except Exception:
-                LOG.exception("P28 未通过，保留原分钟研究")
+                LOG.exception("P29 未通过，保留原分钟研究")
                 result.setdefault("notes",[]).append("独立短线观察未完成，未创建新信号")
         if "minute" in result and at.hour<10:
             try:
