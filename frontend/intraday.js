@@ -251,7 +251,7 @@
       const scan=next.updates.find(x=>x.job==="minute");
       if (scan?.minute?.checked>0 && scan.minute.verified===0 &&
           !/^(09:3[0-3]|13:0[0-3])$/.test(scan.stamp.slice(11,16))) {
-        alerts.push("<span>分时行情待核验 · 暂无短线确认</span>");
+        alerts.push("<span>分时行情待核验 · "+esc(scan.minute.confirmation || "暂无短线确认")+"</span>");
       }
     }
     put("actions",alerts.join(""));

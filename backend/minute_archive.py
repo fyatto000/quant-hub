@@ -23,12 +23,14 @@ PREFIX = "p25:minute:"
 def sources():
     from . import minute_lab, minute_validation, validation_gate, performance, forward_versions, short_route, shadow_execution, short_scan
     modules = [feed,book,minute_lab,minute_validation,validation_gate,performance,forward_versions,short_route,shadow_execution,short_scan,market]
-    files = [Path(__file__)]+[Path(m.__file__) for m in modules]
+    from . import minute_transport
+    files = [Path(__file__), Path(minute_transport.__file__)] + [Path(m.__file__) for m in modules]
     return {p.name:hashlib.sha256(p.read_text(encoding="utf8").encode()).hexdigest() for p in files}
 
 
 def version(protocol):
-    return shadow._digest([protocol,sources()])
+    from .minute_compat import strategy_sources
+    return shadow._digest([protocol,strategy_sources(sources())])
 
 
 def latest(c):
@@ -201,9 +203,11 @@ def collect(cfg,at):
         focus.extend(names[:4]+(rest[start:]+rest[:start])[:2])
     focus = list(dict.fromkeys(focus))
     now = lambda: datetime.now(CST)
+    from . import minute_transport
     bars,quotes = {},{}
+    audit = dict(detail='腾讯盘口未启用或暂停，无法核验', providers={})
     if provider_registry.available_ohlcv("tencent") and research_session.present():
-        bars = feed.confirmations(focus,at)
+        bars,audit = minute_transport.confirmations(focus,at)
         quotes = market.quotes(focus)
     stamp = now()
     if at.strftime("%Y%m%d%H%M")!=stamp.strftime("%Y%m%d%H%M") or market.phase(stamp)!="live":
@@ -237,6 +241,7 @@ def collect(cfg,at):
             r[9] = signals[k]["reason"] if k in signals else "未进入本轮分时复核"
     frame = dict(stamp=stamp.isoformat(timespec="seconds"),version=frozen["version"],
                  membership=digest,source=source,pool=cfg["pool_id"],coverage=len(rows),
+                 transport=shadow._digest(sources()),confirmation=audit,
                  quotes=quotes,signals=signals,tracking=sorted(tracked),selected=selected)
     if not append(day,frame,rows):
         return dict(summary="该分钟已归档，跳过重复采集",orders=[])
@@ -245,6 +250,6 @@ def collect(cfg,at):
                for k,x in signals.items() if x.get("bar") and x["base"]]
     leaders.sort(key=lambda x:not x["entry"])
     summary = dict(covered=len(rows),verified=len(bars),checked=len(focus),source=source,
-                   regime=regime,accepted=sum(x["entry"] for x in leaders),cards=leaders[:6])
+                   confirmation=audit['detail'],regime=regime,accepted=sum(x["entry"] for x in leaders),cards=leaders[:6])
     return dict(summary=f"分钟覆盖 {len(rows)} · 分时核验 {len(bars)}/{len(focus)} · {regime}",
                 minute=summary,orders=[])

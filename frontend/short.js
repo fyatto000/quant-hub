@@ -178,7 +178,7 @@
       <small>${esc(x.symbol)} · ${esc(x.tag)} · 广度 ${pct(100*x.breadth)}</small>
       <span>${esc(x.reason)}</span></article>`).join("")}</div>`:"";
     live.innerHTML=`<div class="short-strip"><b>${esc(scan.stamp?.slice(11,19))} 北京 · ${esc(scan.summary)}</b>
-      <span>${esc(m.source)}</span>${quality?`<span>${quality}</span>`:""}</div><div class="short-cards">${(m.cards||[]).map(x=>
+      <span>${esc(m.source)}</span>${m.confirmation?`<span>分时核验 · ${esc(m.confirmation)}</span>`:""}${quality?`<span>${quality}</span>`:""}</div><div class="short-cards">${(m.cards||[]).map(x=>
       `<article><strong>${esc(x.name)} ${value(x.pct)}</strong><small>${esc(x.symbol)} · ${esc(x.bar)}</small>
       <span>${esc(x.sector)} · ${esc(x.reason)}</span></article>`).join("")}</div>`;
   }
