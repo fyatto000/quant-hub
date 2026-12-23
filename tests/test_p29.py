@@ -122,7 +122,7 @@ class MixedTests(unittest.TestCase):
         self.assertTrue(b["watch"])
         c = sqlite3.connect(":memory:")
         c.execute("CREATE TABLE app_meta(key TEXT PRIMARY KEY,value TEXT)")
-        c.execute("INSERT INTO app_meta VALUES('p29:watch:1:2026-12-24',?)",(json.dumps(b["watch"]),))
+        c.execute("INSERT INTO app_meta VALUES('p30:watch:1:2026-12-24',?)",(json.dumps(b["watch"]),))
         tomorrow = t+timedelta(days=1)
         lab.follow_up(c,CFG,tomorrow,str(t.date()),{S:stock_quote(tomorrow,20.2)})
         x = json.loads(c.execute("SELECT value FROM app_meta").fetchone()[0])

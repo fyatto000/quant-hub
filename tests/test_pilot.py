@@ -149,6 +149,7 @@ class LedgerTests(unittest.TestCase):
         self.enterContext(patch.object(intraday.research_session,"present",return_value=True))
         self.enterContext(patch.object(pilot.archive,"account_rules",return_value=RULES))
         self.enterContext(patch.object(pilot,"evidence",return_value=state()["proof"]))
+        self.enterContext(patch.object(pilot.pilot_volume,"history",return_value={}))
         clock=self.enterContext(patch.object(intraday,"now",return_value=T))
         self.enterContext(patch.object(mt,"live_quotes",side_effect=lambda keys:{k:quote(clock.return_value) for k in keys}))
         self.enterContext(patch.object(mt,"confirmations",return_value=({},{})))
@@ -168,7 +169,7 @@ class LedgerTests(unittest.TestCase):
         pilot.monitor(cfg)
         with intraday.db() as c:
             self.assertEqual(pilot.read(c,cfg)["trades"],1)
-            self.assertEqual(c.execute("select count(*) from app_meta where key like 'p29:receipt:%'").fetchone()[0],1)
+            self.assertEqual(c.execute("select count(*) from app_meta where key like 'p30:receipt:%'").fetchone()[0],1)
             self.assertEqual(c.execute("select value from app_meta where key like 'p27:%'").fetchone()[0],"old")
             self.assertEqual(json.loads(c.execute("select value from app_meta where key='p17'").fetchone()[0]),cfg)
             c.execute("UPDATE app_meta SET value=? WHERE key='p17'",(json.dumps(dict(cfg,enabled=False)),))

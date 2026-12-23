@@ -1,4 +1,4 @@
-"""P29 independent virtual cash ledger. No paper_orders or broker interface."""
+"""P30 independent virtual cash ledger. No paper_orders or broker interface."""
 from datetime import datetime
 import re
 from . import replay_rules, short_scan, shadow_execution
@@ -32,11 +32,39 @@ def permitted(pool, kind):
 
 def window(at):
     time = at.strftime("%H:%M")
-    for start,end in (("09:34","10:00"),("10:00","10:45"),("10:45","11:20"),
+    for start,end in (("09:34","10:00"),("10:00","10:45"),("10:45","11:29"),
                       ("13:05","14:00"),("14:00","14:40"),("14:40","14:55")):
         if start<=time<end:
             return start
     return ""
+
+
+def entry_allowed(b,key,order,at):
+    """Apply the same admission rule at signal and subsequent executable quote."""
+    slot = window(at)
+    if not slot or order.get("window")!=slot:
+        return False
+    kind = asset(key)
+    if b.get("generation")!=30:
+        # Frozen P29 offline replay.
+        return slot=="09:34"
+    proof = b["proof"]
+    if (order.get("evidence")!=proof["seal"] or not permitted(order.get("pool"),kind)
+            or held_sessions(proof["day"],str(at.date()))!=1
+            or b["pause"] or b["daily_pause"] or not b["enabled"]):
+        return False
+    ratio = order.get("volume_ratio")
+    if ratio is not None and (not market.positive(ratio) or ratio<1.2):
+        return False
+    if kind=="stock":
+        return (slot=="09:34" and at.strftime("%H:%M")>="09:35"
+                and key in proof.get("stocks",[]) and order["arm"]=="reclaim"
+                and "reclaim" in proof.get("stock_arms",[]) and market.positive(order.get("atr")))
+    if kind!="etf" or key not in proof["core"] or order["arm"] not in proof["arms"]:
+        return False
+    if slot=="09:34" and order["arm"]=="early":
+        return True
+    return order["arm"]=="volume" and order.get("volume_days",0)>=5 and ratio is not None
 
 
 def sell_size(key, available, depth, half):
@@ -62,7 +90,7 @@ def roll(b, day):
     if b["day"] > day:
         raise ValueError("独立账户日期倒序")
     if b["day"] != day:
-        b.update(day=day, watch={}, opening=b["nav"], touched=[], buys=0, pending={}, daily_pause=False)
+        b.update(day=day, watch={}, samples={}, opening=b["nav"], touched=[], buys=0, pending={}, daily_pause=False)
 
 
 def mark(b):
@@ -125,7 +153,7 @@ def record(b, at, key, p, side, qty, amounts, reason, pnl=None):
         symbol=key, name=p["name"], arm=p["arm"], side=side, qty=qty, price=fill, gross=gross,
         fee=fee, tax=tax, amount=net, pnl=pnl, reason=reason, signal=p["signal"],
         shock=p["shock"], evidence=p["evidence"],kind=asset(key), sector=p["sector"],
-        entry=p["bought"], volume_ratio=p.get("volume_ratio"), peak_pct=round(100*(p["peak"]/p["price"]-1),3),
+        entry=p["bought"], window=p.get("window"), policy=p.get("policy"), volume_ratio=p.get("volume_ratio"), peak_pct=round(100*(p["peak"]/p["price"]-1),3),
         trough_pct=round(100*(p["trough"]/p["price"]-1),3), overnight=p.get("overnight")))
     del b["orders"][:-20]
     b["note"] = reason
@@ -137,12 +165,15 @@ def buy(b, key, o, q, at):
     stock_ok = (kind=="stock" and key in b["proof"].get("stocks",[])
                 and o["arm"] in b["proof"].get("stock_arms",[]) and o.get("sector")
                 and short_scan.acceptable(q.get("name","")) and o.get("evidence")==b["proof"]["seal"])
+    if (b.get("generation")==30 and not entry_allowed(b,key,o,at)):
+        return
     if (key in b["positions"] or len(b["positions"])>=SLOTS or not (etf or stock_ok)
             or (etf and (key not in b["proof"]["core"] or o["arm"] not in b["proof"]["arms"]))
             or o["arm"] not in (ETF if etf else STOCK)
             or ("evidence" in o and o["evidence"]!=b["proof"]["seal"])
             or not minute_book.after(q,o["signal"],at,"ask",shadow_execution._board(key)[0])
             or (o.get("vwap") and q["price"]<=o["vwap"])
+            or (b.get("generation")==30 and not etf and q["price"]<o["ref"])
             or not market.positive(q.get("previous")) or q["ask"]>=q["previous"]*(1.05 if etf else 1.09)
             or max(abs(q[k]/o["ref"]-1) for k in ("ask","price")) > market.DRIFT):
         return
@@ -156,7 +187,7 @@ def buy(b, key, o, q, at):
              price=amounts[0], cost=amounts[-1], mark=q["price"], peak=q["price"],
              last=q["quoted_at"], stop=None, realized=0., reduced=False,
              kind=kind, sector=o.get("sector","ETF"), trough=q["price"], shock=shock,
-             atr=o.get("atr"), volume_ratio=o.get("volume_ratio"), evidence=o.get("evidence"))
+             window=o.get("window"), policy=o.get("policy"), atr=o.get("atr"), volume_ratio=o.get("volume_ratio"), evidence=o.get("evidence"))
     b["positions"][key] = p
     b["buys"] += 1
     record(b,at,key,p,"buy",qty,amounts,NAMES[p["arm"]]+" · 板块强势确认")
@@ -233,7 +264,7 @@ def advance(b, at, quotes, bars, revision, limit, allow):
             break
         delay = (at-datetime.fromisoformat(o["signal"])).total_seconds()
         if (o["revision"]!=revision or not 0 <= delay <= 90 or key in b["positions"]
-                or ("window" in o and (o["window"]!=window(at) or o["window"]!="09:34"))):
+                or (("window" in o or b.get("generation")==30) and not entry_allowed(b,key,o,at))):
             del b["pending"][key]
             continue
         q = quotes.get(key)

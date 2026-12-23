@@ -4,6 +4,7 @@ import csv
 import json
 from functools import lru_cache
 from .config import DATA_DIR
+from . import pilot_evolution as evolution, pilot_volume
 
 from . import intraday_market as market, minute_archive as archive, minute_transport as feed
 from . import pilot_book as book, precision_rules, precision_lab, minute_feed, shadow_lab
@@ -11,7 +12,7 @@ from .trading_calendar import held_sessions, verified_session
 
 
 def key(cfg):
-    return "p29:pilot:"+str(cfg["account_id"])
+    return "p30:pilot:"+str(cfg["account_id"])
 
 
 def read(c, cfg):
@@ -19,10 +20,12 @@ def read(c, cfg):
     if row:
         return json.loads(row[0])
     # Copy the existing account exactly once on first save. Never replay old intents.
-    legacy = c.execute("SELECT value FROM app_meta WHERE key=?",("p28:pilot:"+str(cfg["account_id"]),)).fetchone()
+    legacy = c.execute("SELECT value FROM app_meta WHERE key=?",("p29:pilot:"+str(cfg["account_id"]),)).fetchone()
+    if not legacy:
+        legacy = c.execute("SELECT value FROM app_meta WHERE key=?",("p28:pilot:"+str(cfg["account_id"]),)).fetchone()
     if legacy:
         b = json.loads(legacy[0])
-        b.update(enabled=False, pending={}, note="升级后需确认混合模拟范围")
+        b.update(enabled=False, pending={}, watch={},note="升级后需确认全天模拟范围")
         return b
 
 
@@ -30,7 +33,7 @@ def save(c, cfg, b, previous):
     # Serialize ledger and permanent execution receipts in the same SQLite transaction.
     for order in b["orders"]:
         if order["number"]>previous:
-            receipt = f'p29:receipt:{cfg["account_id"]}:{order["number"]:09d}'
+            receipt = f'p30:receipt:{cfg["account_id"]}:{order["number"]:09d}'
             c.execute("INSERT INTO app_meta(key,value) VALUES(?,?)",(receipt,shadow_lab._dump(order)))
     c.execute("INSERT OR REPLACE INTO app_meta(key,value) VALUES(?,?)",(key(cfg),shadow_lab._dump(b)))
 
@@ -91,7 +94,10 @@ def configure(account, revision, enabled):
             b = b or book.new(intraday.now(),rules)
             if b["rules"]!=rules or b["pause"]:
                 raise ValueError(b["pause"] or "费用或风控设置变化，需复核")
-            b.update(proof=proof, enabled=True, pending={}, note="等待新交易时段")
+            day = str(intraday.now().date())
+            book.roll(b,day)
+            b.update(generation=30,proof=proof, enabled=True, pending={}, note="等待新交易时段")
+            b["profiles"] = evolution.profiles(c,cfg,b,day)
         elif b:
             b.update(enabled=False, pending={}, note="已暂停开仓，保留持仓风控")
         if b:
@@ -153,7 +159,7 @@ def participation(b,k,bar):
 def choose(b, frame, at):
     stamp = datetime.fromisoformat(frame["stamp"])
     proof = b["proof"]
-    if (not b["enabled"] or b["pause"] or b["daily_pause"] or b["stale"]
+    if (not b["enabled"] or (not frame.get("research") and (b["pause"] or b["daily_pause"] or b["stale"]))
             or not book.window(at) or book.window(at)!=book.window(stamp)
             or proof["minute"]!=frame["version"] or held_sessions(proof["day"],str(at.date()))!=1
             or not 0 <= (at-stamp).total_seconds() <= 45):
@@ -166,7 +172,7 @@ def choose(b, frame, at):
         q, bar = frame["quotes"].get(k), x.get("bar")
         if (not kind or means[kind] is None or k not in groups[kind]
                 or not book.permitted(frame.get("pool","mixed_all"),kind)
-                or k in b["positions"] or k in b["touched"]
+                or (not frame.get("research") and (k in b["positions"] or k in b["touched"]))
                 or x.get("kind")!=kind or not x.get("entry") or not x.get("base")
                 or not bar or bar["end"]!=(stamp-timedelta(minutes=1)).strftime("%H:%M")
                 or not market.fresh(q,at) or not market.positive(q.get("previous"))
@@ -185,7 +191,7 @@ def choose(b, frame, at):
             if arm=="leader" and (x["regime"]!="上行" or bar["close"]<bar["high"]):
                 continue
         else:
-            flags = participation(b,k,bar)
+            flags = x.get("participation") or participation(b,k,bar)
             arm = next((a for a in ("volume","early") if a in proof["arms"] and flags[a]),None)
         if arm:
             picks.append((x["score"],k,arm))
@@ -222,10 +228,14 @@ def queue(b,cfg,at,picks,signals,quotes):
     watch = b.setdefault("watch",{})
     for _,k,arm in picks:
         x,q = signals[k],quotes[k]
-        if window!="09:34" or arm not in proof["arms"]+proof.get("stock_arms",[]):
+        extended = b.get("generation")==30 and book.asset(k)=="etf" and arm=="volume"
+        if not window or (window!="09:34" and not extended) or arm not in proof["arms"]+proof.get("stock_arms",[]):
             watch.setdefault(window+"/"+arm,dict(key=k,at=at.isoformat(),price=q["price"],seal=proof["seal"]))
             continue
-        if (k in b["pending"] or len(b["positions"])+len(b["pending"])>=book.SLOTS
+        if (not b["enabled"] or b["pause"] or b["daily_pause"] or b["stale"]
+                or k in b["positions"] or k in b["touched"] or k in b["pending"]
+                or (b.get("generation")==30 and any(p.get("stop") for p in b["positions"].values()))
+                or len(b["positions"])+len(b["pending"])>=book.SLOTS
                 or b["buys"]+len(b["pending"])>=min(cfg["limit"],6)):
             continue
         if (not all(market.positive(q.get(f)) for f in ("limit_down","limit_up","ask","ask_qty","bid"))
@@ -245,6 +255,11 @@ def queue(b,cfg,at,picks,signals,quotes):
                      excess_bps=100*(x.get("pct",100*(q["price"]/q["previous"]-1))-x.get("sector_pct",0.)),
                      shock=max(book.STRESS,1-q["limit_down"]/q["ask"]),evidence=proof["seal"],
                      ref=q["price"],capacity=int(.05*x["bar"]["volume"]),revision=cfg["revision"])
+        if b.get("generation")==30:
+            order.update(pool=cfg["pool_id"],volume_days=flags.get("days",0),
+                         policy=b["profiles"][book.asset(k)]["policy"])
+            if not book.entry_allowed(b,k,order,at):
+                continue
         order["estimate"] = book.size(b,order,q)
         if not order["estimate"]:
             b["note"] = "预算、交易单位或费用不满足"
@@ -258,7 +273,7 @@ def follow_up(c,cfg,at,prior,quotes):
     """Record next-session observations only. No assumed fills, catch-up or promotion."""
     if held_sessions(prior,str(at.date()))!=1:
         return
-    ref = f'p29:watch:{cfg["account_id"]}:{prior}'
+    ref = f'p30:watch:{cfg["account_id"]}:{prior}'
     row = c.execute("SELECT value FROM app_meta WHERE key=?",(ref,)).fetchone()
     if not row:
         return
@@ -282,7 +297,7 @@ def observe(cfg, snapshot):
     with intraday.db() as c:
         b = read(c,cfg)
         if (not b or not live(c,cfg,at) or not b["enabled"]
-                or not book.window(at) or b["pause"]):
+                or not book.window(at)):
             return
         if b.get("proof_checked")!=str(at.date()) or held_sessions(b["proof"]["day"],str(at.date()))!=1:
             proof = evidence(c,cfg)
@@ -298,27 +313,32 @@ def observe(cfg, snapshot):
         day = str(at.date())
         book.roll(b,day)
         b.update(last_scan=frame["stamp"],proof=proof,proof_checked=day)
-        if at.hour<10:
-            volumes = b.setdefault("volumes",{})
-            today = volumes.setdefault(day,{})
-            for k,x in signals.items():
-                bar = x.get("bar")
-                if (bar and k in proof["core"]+proof.get("stocks",[])
-                        and bar["end"]==(at-timedelta(minutes=1)).strftime("%H:%M")):
-                    today[k+"/"+bar["end"]] = bar["volume"]
-            for d in sorted(volumes)[:-precision_rules.WINDOW-1]:
-                del volumes[d]
-        picks = choose(b,dict(frame,signals=signals,quotes=quotes,pool=cfg["pool_id"]),at)
-        b["note"] = ("等待最新独立验证" if held_sessions(proof["day"],day)!=1 else
-                     "等待有效盘口" if not quotes else "等待板块与价格确认")
+        if held_sessions(proof["day"],day)!=1 or proof["minute"]!=frame["version"]:
+            b.update(pending={},note="等待最新独立验证")
+            save(c,cfg,b,b["trades"])
+            return
+        if any(b.get("profiles",{}).get(kind,{}).get("day")!=day for kind in evolution.CHALLENGER):
+            b["profiles"] = evolution.profiles(c,cfg,b,day)
+        flags = pilot_volume.capture(c,cfg,b,signals,at)
+        for k,f in flags.items():
+            signals[k] = dict(signals[k],participation=f)
+        b["samples"] = {kind:sum(book.asset(k)==kind and f["days"]>=5 for k,f in flags.items())
+                        for kind in evolution.CHALLENGER}
+        research_frame = dict(frame,signals=signals,quotes=quotes,pool=cfg["pool_id"],research=True)
+        picks = choose(b,research_frame,at)
+        b["note"] = "等待有效盘口" if not quotes else "等待板块与价格确认"
         if b["rules"]!=archive.account_rules(c,cfg["account_id"]):
             b["pending"].clear()
             b["note"] = "风控设置变化，暂停开仓"
         else:
             follow_up(c,cfg,at,proof["day"],quotes)
+            picks = evolution.update(c,cfg,b,at,picks,signals,quotes)
             queue(b,cfg,at,picks,signals,quotes)
+            if at.hour>=10 and not b["pending"] and b["note"]=="等待板块与价格确认":
+                b["note"] = ("股票扩展时段仅观察" if cfg["pool_id"]=="ashare_core" else
+                             "等待 ETF 同刻量样本" if not b["samples"]["etf"] else "等待 ETF 放量与盘口确认")
             if b.get("watch") and picks:
-                ref = f'p29:watch:{cfg["account_id"]}:{day}'
+                ref = f'p30:watch:{cfg["account_id"]}:{day}'
                 c.execute("INSERT OR REPLACE INTO app_meta(key,value) VALUES(?,?)",(ref,shadow_lab._dump(b["watch"])))
         save(c,cfg,b,b["trades"])
 
@@ -349,7 +369,7 @@ def monitor(cfg):
             b["bar_slot"] = now.isoformat()[:16]
         else:
             bars = {}
-        allow = (book.window(now)=="09:34" and held_sessions(b["proof"]["day"],str(now.date()))==1
+        allow = (bool(book.window(now)) and held_sessions(b["proof"]["day"],str(now.date()))==1
                  and all(book.permitted(cfg["pool_id"],book.asset(k)) for k in b["pending"])
                  and b["rules"]==archive.account_rules(c,cfg["account_id"]))
         count = b["trades"]
@@ -357,9 +377,20 @@ def monitor(cfg):
         save(c,cfg,b,count)
 
 
-@lru_cache(maxsize=2)
-def rolling(updated):
-    return json.loads((DATA_DIR/"p29"/"rolling.json").read_text(encoding="utf8"))
+@lru_cache(maxsize=4)
+def rolling(updated,version="p29"):
+    return json.loads((DATA_DIR/version/"rolling.json").read_text(encoding="utf8"))
+
+
+def comparison(rules):
+    try:
+        data = rolling((DATA_DIR/"p30"/"rolling.json").stat().st_mtime_ns,"p30")
+        if data["research_only"] and data["rules"]==rules:
+            return {kind:dict(net=float(report["summary"]["net"]),dd=float(report["summary"]["worst_dd"]),
+                              paused=int(report["summary"]["pauses"]))
+                    for kind,report in data["results"].items()}
+    except (OSError,KeyError,TypeError,ValueError,AttributeError):
+        return None
 
 
 def diagnostics(rules):
@@ -383,7 +414,10 @@ def summary(c,cfg,at):
     if not b:
         return dict(enabled=False,account=cfg["account_id"],initial=book.START)
     book.roll(b,str(at.date()))
-    return dict(enabled=b["enabled"], rolling=diagnostics(b["rules"]), account=cfg["account_id"], initial=b["initial"], nav=b["nav"],
+    return dict(enabled=b["enabled"], generation=b.get("generation"),profiles=b.get("profiles",{}),
+        samples=b.get("samples",{}),paused=bool(b["pause"] or b["daily_pause"]),
+        rolling=diagnostics(b["rules"]),comparison=comparison(b["rules"]),
+        account=cfg["account_id"], initial=b["initial"],nav=b["nav"],
         cash=b["cash"], today=round(b["nav"]-b["opening"],2), drawdown=round(100*(1-b["nav"]/b["peak"]),2),
         positions=b["positions"], orders=b["orders"][-8:], pending=len(b["pending"]), trades=b["trades"],
         note=b["pause"] or ("当日亏损暂停" if b["daily_pause"] else b["note"]), stale=b["stale"],

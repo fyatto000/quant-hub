@@ -84,17 +84,22 @@ def proxy(k,d,j,i,stamp,spread=True):
                 ask=px+half,bid=px-half,bid_qty=cap,ask_qty=cap,limit_down=prev*(1-band),limit_up=prev*(1+band))
 
 
-def period(data,proof,rules,start,mode):
+def period(data,proof,rules,start,mode,*,extended=False):
     # Each period starts flat. Do not revive a paused account within it.
     b = book.new(datetime.fromisoformat(DAYS[start]),rules)
     b.update(enabled=True,proof=proof)
+    if extended:
+        b.update(generation=30,profiles={kind:dict(policy="base") for kind in ("stock","etf")})
     orders,dd,extra = [],0.,0.
     for j in range(start,start+100):
         book.roll(b,DAYS[j])
+        if extended:
+            b["proof"] = dict(proof,day=DAYS[j-1])
         for i in range(1,237):
             if not trading[i]:
                 continue
-            check = (4<=i<29 and j<start+94 and not b["pause"] and not b["daily_pause"])
+            window = (4<=i<119 or 125<=i<235) if extended else 4<=i<29
+            check = (window and j<start+94 and not b["pause"] and not b["daily_pause"])
             held = set(b["positions"])|set(b["pending"])
             if not check and not held:
                 continue
@@ -123,18 +128,20 @@ def period(data,proof,rules,start,mode):
                     continue
                 if mode=="aligned" and not d["aligned"][j,i]:
                     continue
-                if mode=="volume" and not d["volume"][j,i]:
+                if (extended or mode=="volume") and not d["volume"][j,i]:
                     continue
                 q = proxy(k,d,j,i,at.isoformat(),mode!="zero_spread")
                 quotes[k] = q
                 arm = ("volume" if d["volume"][j,i] else "early") if kind=="etf" else "reclaim"
                 ratio = d["ratio"][j,i]
-                flags = dict(ratio=float(ratio) if mode=="volume" and np.isfinite(ratio) else None,
+                # A finite median requires at least five positive prior observations.
+                flags = dict(ratio=float(ratio) if (extended or mode=="volume") and np.isfinite(ratio) else None,
+                             days=5 if np.isfinite(ratio) else 0,
                              volume=bool(d["volume"][j,i]))
                 items[k] = dict(participation=flags,name=k[-6:],sector="ETF" if kind=="etf" else k,atr=None if kind=="etf" else float(d["atr"][j]),
                                 pct=100*d["score"][j,i],bar=dict(volume=d["vol"][j,i],vwap=d["vwap"][j,i]))
                 picks.append((-d["score"][j,i],k,arm))
-            pilot_lab.queue(b,dict(limit=6,revision="offline"),at,sorted(picks),items,quotes)
+            pilot_lab.queue(b,dict(limit=6,revision="offline",pool_id="mixed_all"),at,sorted(picks),items,quotes)
     sells = [o for o in orders if o["side"]=="sell"]
     return dict(start=DAYS[start],end=DAYS[start+99],orders=len(orders),sales=len(sells),
                 realized=b.get("realized",{}),open=len(b["positions"]),net=round(b["nav"]-b["initial"],2),dd=round(dd,3),
@@ -142,7 +149,7 @@ def period(data,proof,rules,start,mode):
                 worst_sale=min((o["pnl"] for o in sells),default=None))
 
 
-def run():
+def run(*,extended=False):
     spec = pilot_data.protocol()
     data = {k:load(k) for k in spec["core"] if (pilot_data.BARS/(k[-6:]+".parquet")).exists()}
     proof = dict(stocks=[k for k in data if book.asset(k)=="stock"],core=[k for k in data if book.asset(k)=="etf"],
@@ -151,17 +158,22 @@ def run():
         signals(data,keys)
     report = dict(research_only=True,days=500,start=DAYS[-500],end=DAYS[-1],inputs={k:d["audit"] for k,d in data.items()},
                   missing=sorted(set(spec["core"])-data.keys()),rules=spec["rules"],results={})
-    for mode in ("etf","stock","mixed","aligned","volume","zero_spread"):
-        tests = [period(data,proof,spec["rules"],len(DAYS)-500+100*i,mode) for i in range(5)]
+    modes = ("etf","stock","mixed") if extended else ("etf","stock","mixed","aligned","volume","zero_spread")
+    for mode in modes:
+        tests = [period(data,proof,spec["rules"],len(DAYS)-500+100*i,mode,extended=extended) for i in range(5)]
         summary = {k:round(sum(x[k] for x in tests),2) for k in ("net","double_cost","sales","open")}
         summary.update({kind:round(sum(x["realized"].get(kind,0.) for x in tests),2) for kind in ("stock","etf")})
         summary.update(worst_dd=min(x["dd"] for x in tests),pauses=sum(bool(x["pause"]) for x in tests))
         report["results"][mode] = dict(summary=summary,periods=tests)
         print(mode,summary,flush=True)
-    target = pilot_data.ROOT/"rolling.json"
+    target = pilot_data.ROOT.parent/"p30"/"rolling.json" if extended else pilot_data.ROOT/"rolling.json"
+    target.parent.mkdir(parents=True,exist_ok=True)
     target.with_suffix(".tmp").write_text(json.dumps(report,ensure_ascii=False,indent=2,allow_nan=False),encoding="utf8")
     target.with_suffix(".tmp").replace(target)
 
 
 if __name__=="__main__":
-    run()
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--p30",action="store_true",help="Isolated full-session comparison")
+    run(extended=parser.parse_args().p30)

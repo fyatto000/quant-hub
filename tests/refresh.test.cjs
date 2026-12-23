@@ -758,7 +758,7 @@ test("intraday renders every job against real page IDs, even before the first sc
     config:{revision:"initial",enabled:true,account_id:1,mode:"auto",pool_id:"mixed_all",limit:6,cooldown:30},
     pilot:{enabled:true,rolling:{start:"2024",end:"2026",net:-450,dd:-1.02,pauses:2},nav:50000,cash:50000,drawdown:0,today:0,pending:0,orders:[],positions:{
              "XSHE:000001":{name:"股票测试",qty:200,kind:"stock",cost:2020,mark:10}},
-           proof:{core:["XSHG:510300"],arms:["early"],stocks:["XSHE:000001"],stock_arms:["reclaim"]},trades:0,note:"等待"},
+           comparison:{mixed:{net:100,dd:-1},etf:{net:200},stock:{net:-50}},profiles:{etf:{policy:"base",days:5,target:20}},proof:{core:["XSHG:510300"],arms:["early","volume"],stocks:["XSHE:000001"],stock_arms:["reclaim"]},trades:0,note:"等待"},
     gap_audit:{day:"2026-12-23",restored:44,slots:44,records:1003,bars:963,inactive:40},
     desk:{cash:5000,next_scan:"09:30",positions:[],signals:[],wait:[]}
   };
@@ -772,7 +772,10 @@ test("intraday renders every job against real page IDs, even before the first sc
   assert.match(el("day-pilot-state").textContent,/股票 \+ ETF/);
   assert.match(el("day-pilot-log").innerHTML,/200 股/);
   assert.match(el("day-pilot-log").innerHTML,/股票回踩/);
+  assert.match(el("day-pilot-log").innerHTML,/13:05–14:55/);
+  assert.match(el("day-pilot-log").innerHTML,/5\/20 日/);
   assert.match(el("day-pilot-research").innerHTML,/P29 历史估算/);
+  assert.match(el("day-pilot-research").innerHTML,/P30 历史估算/);
   assert.match(el("day-status").textContent,/已启动/);
   assert.equal(el("day-desk").hidden,false);
   for (const job of ["forecast","risk","model","radar","auction","morning"]) {

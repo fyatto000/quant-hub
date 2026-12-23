@@ -458,7 +458,7 @@ def _work(cfg, job, at):
                 from . import pilot_lab
                 pilot_lab.observe(cfg,snapshot)
             except Exception:
-                LOG.exception("P29 未通过，保留原分钟研究")
+                LOG.exception("P30 未通过，保留原分钟研究")
                 result.setdefault("notes",[]).append("独立短线观察未完成，未创建新信号")
         if "minute" in result and at.hour<10:
             try:
@@ -674,7 +674,7 @@ def _read_config():
 async def loop():
     # Each lane has at most one in-flight worker. Slow model work never queues
     # old ticks or prevents the independent 30-second holdings scan.
-    from . import pilot_lab, minute_recovery
+    from . import pilot_lab, minute_recovery, pilot_volume
     running = {}
     seen = {}
     recovered = None
@@ -696,6 +696,10 @@ async def loop():
                     and "recovery" not in running and seen.get("recovery")!=at.isoformat()[:16]):
                 seen["recovery"] = at.isoformat()[:16]
                 running["recovery"] = asyncio.create_task(asyncio.to_thread(minute_recovery.run,at))
+            if (not due and at.strftime("%H:%M")>="15:10" and "pilot_volume" not in running
+                    and seen.get("pilot_volume")!=at.date()):
+                seen["pilot_volume"] = at.date()
+                running["pilot_volume"] = asyncio.create_task(asyncio.to_thread(pilot_volume.after_close,at))
             if not due:
                 continue
             cfg = await asyncio.to_thread(_read_config)
