@@ -352,6 +352,7 @@ async function loadHealth() {
       [...modelSel.options].some((o) => o.value === data.default_llm)
     ) {
       modelSel.value = data.default_llm;
+      syncAgentSummary();
     }
     window.nebulaUI?.refresh();
   } catch (err) {
@@ -409,6 +410,29 @@ function fitChart(chart) {
 }
 
 let layoutTimer;
+function syncAgentSummary() {
+  const model = $("agent-model").selectedOptions?.[0]?.textContent || "";
+  const deep = document.querySelector('input[name="agent-mode"]:checked')?.value === "deep";
+  $("agent-options-summary").textContent = [model, deep ? "深度" : "快速", state.promptEdited ? "自定义问题" : ""].filter(Boolean).join(" · ");
+}
+
+// Keep the fetched result set intact, including the records used for drilldowns.
+function syncCompactRows(key, count, expanded) {
+  const button = $(key + "-more");
+  const body = $(key === "review" ? "review-table-body" : "quant-picks-body");
+  const limit = 5;
+  const open = count > limit && expanded;
+  body.dataset.compact = open ? "no" : "yes";
+  button.hidden = count <= limit;
+  button.dataset.total = count;
+  button.setAttribute("aria-expanded", String(open));
+  button.textContent = open ? "收起至前 " + limit + " 条" : "查看其余 " + Math.max(0, count-limit) + " 条";
+  if (key === "review") {
+    $("review-table-title").textContent = "预测台账 · " + (open ? count : Math.min(limit, count))
+      + " / " + (state.reviewData?.total_records ?? count) + " 条";
+  }
+}
+
 function showOrderForm() {
   $("paper-tools").open = true;
   requestAnimationFrame(() => $("p-ord-symbol").scrollIntoView({block:"center"}));
@@ -1509,6 +1533,7 @@ async function loadSymbol(symbol, opts = {}) {
   $("btn-lock-kronos").classList.add("hidden");
   $("chat-messages").innerHTML =
     `<div class="muted" style="font-size: 12px;">研判完成后，可点击上方快捷问题或直接在下方追问任意专业术语、次日涨跌概率或具体价位。</div>`;
+  $("kronos-kpis").dataset.forecast = "off";
   $("kpi-up-prob").textContent = "--";
   if ($("kpi-up-prob-cal")) $("kpi-up-prob-cal").textContent = "";
   $("kpi-exp-ret").textContent = "--";
@@ -1577,6 +1602,7 @@ async function runKronosForecast() {
     $("btn-lock-kronos").classList.add("hidden");
     $("pred-table-wrap").classList.add("hidden");
     state.forecast = null;
+    $("kronos-kpis").dataset.forecast = "off";
     $("kpi-up-prob").textContent = $("kpi-exp-ret").textContent = $("kpi-band").textContent = "--";
     renderChart();
   }
@@ -1613,6 +1639,7 @@ async function runKronosForecast() {
     }
     state.forecast = data;
     updateCloseKpi();
+    $("kronos-kpis").dataset.forecast = "on";
     const upEl = $("kpi-up-prob");
     const upPct = (data.up_probability * 100).toFixed(1);
     upEl.textContent = `${upPct}%`;
@@ -3046,7 +3073,7 @@ function renderReviewPanel(data) {
     }
 
     $("rev-settled").textContent = data.settled_count ?? 0;
-    $("rev-winrate").textContent = data.win_rate_pct === null ? "--" : `${data.win_rate_pct}%`;
+    $("rev-winrate").textContent = data.win_rate_pct == null ? "--" : `${data.win_rate_pct}%`;
     if ($("rev-winrate-sub")) {
       $("rev-winrate-sub").textContent = aStat.settled ? `命中 ${aStat.hits} / ${aStat.settled}` : "暂无已结算";
     }
@@ -3099,10 +3126,7 @@ function renderReviewPanel(data) {
 
     const tbody = $("review-table-body");
     const rows = data.records || [];
-    const tTitle = $("review-table-title");
-    if (tTitle) {
-      tTitle.textContent = `预测台账（展示 ${rows.length} / 共 ${data.total_records ?? rows.length} 条）`;
-    }
+    syncCompactRows("review", rows.length, $("review-more").getAttribute("aria-expanded") === "true");
     tbody.innerHTML = rows.length
       ? rows
           .map((r) => {
@@ -3133,7 +3157,7 @@ function renderReviewPanel(data) {
           })
           .join("")
       : `<tr><td colspan="9" class="muted">暂无预测记录，可在工作台点击「全面预测 · 1/3/5 日入库」。</td></tr>`;
-    renderReviewAnalytics(data);
+    if ($("review-analytics").open) renderReviewAnalytics(data);
     window.nebulaUI?.refresh();
     maybeRenderDashboard();
 }
@@ -3227,7 +3251,7 @@ function renderQuantEquityChart(backtest) {
       curve[key] = curve[key].concat(held[key].map(x=>Number((base*x).toFixed(4))));
     }
   }
-  if (!curve.dates?.length) return;
+  if (!curve.dates?.length) return emptyChart(chart, "暂无有效回测净值");
   const holdMarker = curve.holdout_date ? curve.dates.find((d) => d >= curve.holdout_date) || null : null;
 
   chart.setOption(
@@ -3820,8 +3844,10 @@ async function runQuantScreen() {
     const gateEl = $("quant-gate-banner");
     if (gateEl) {
       const g = bt.validation_gate;
+      $("quant-validation").innerHTML = "";
+      gateEl.textContent = "暂无验证结论 · 仅供研究";
       if (g) {
-        const reasonTxt = !bt.validation_windows && (g.reasons || []).length ? ` · 提示：${escapeHtml(g.reasons[0])}` : "";
+        const reasonTxt = (g.reasons || []).length ? ` · 提示：${escapeHtml(g.reasons[0])}` : "";
         const moe = data.regime_moe;
         const parity = bt.policy_parity;
         const fusionBits = [];
@@ -3846,12 +3872,15 @@ async function runQuantScreen() {
         const fusionHtml = fusionBits.length
           ? `<div class="muted" style="margin-top:2px;">${fusionBits.join(" · ")}</div>`
           : "";
-        gateEl.innerHTML = `<div><span class="gate-badge grade-${escapeHtml(g.grade)}">质检 ${escapeHtml(g.grade)} 级 · ${g.passed ? "通过防过拟合验证 ✓" : "待加强稳健性"}</span> <span style="margin-left:6px;">Vault1 样本内 IC <b>${bt.is_rank_ic ?? "--"}</b> → Vault2 样本外 IC <b>${bt.oos_rank_ic ?? "--"}</b> → Vault3 留出终审 IC <b>${bt.holdout_rank_ic ?? "--"}</b> (超额 <b>${fmtPct(bt.holdout_excess_ann_return_pct)}</b>)</span>${reasonTxt}</div>
+        gateEl.innerHTML = `<div><span class="gate-badge grade-${escapeHtml(g.grade)}">质检 ${escapeHtml(g.grade)} 级 · ${g.passed ? "通过防过拟合验证 ✓" : "未通过验证"}</span> 留出超额 <b>${fmtPct(bt.holdout_excess_ann_return_pct)}</b>${reasonTxt}</div>`;
+        $("quant-validation").innerHTML = `<div><span>样本内 IC <b>${bt.is_rank_ic ?? "--"}</b> → 样本外 IC <b>${bt.oos_rank_ic ?? "--"}</b> → 留出终审 IC <b>${bt.holdout_rank_ic ?? "--"}</b> (超额 <b>${fmtPct(bt.holdout_excess_ann_return_pct)}</b>)</span></div>
         <div class="muted">排列检验 p=<b>${bt.perm_p_value ?? "--"}</b> · 缩水夏普 DSR=<b>${bt.dsr_prob !== undefined ? `${(bt.dsr_prob * 100).toFixed(1)}%` : "--"}</b> (已按 ${bt.n_trials ?? 1} 次试错校正)</div>${fusionHtml}${validationHtml(data)}`;
       }
     }
 
-    renderQuantEquityChart(bt);
+    state.quantBacktest = bt;
+    if ($("quant-performance").open) renderQuantEquityChart(bt);
+    syncCompactRows("quant", (data.top_picks || []).length, false);
 
     const tbody = $("quant-picks-body");
     tbody.innerHTML = (data.top_picks || []).length
@@ -6529,7 +6558,7 @@ function switchTab(tabId) {
     if (!state.quantLoaded && !$("btn-quant-screen")?.disabled) {
       runQuantScreen();
     }
-    if (!state.condLoaded && !$("btn-cond-run")?.disabled) {
+    if ($("quant-custom").open && !state.condLoaded && !$("btn-cond-run")?.disabled) {
       runConditionScreen();
     }
   }
@@ -6554,7 +6583,7 @@ function switchTab(tabId) {
     });
     loadPaperAccounts();
     loadMonitorOverview();
-    if (!state.radarLoaded) {
+    if ($("paper-radar").open && !state.radarLoaded) {
       runTechnicalRadar();
     }
   }
@@ -6703,6 +6732,26 @@ function initEvents() {
       refreshActiveSymbolLive({ manual: true });
     }
   });
+  for (const key of ["quant","review"]) {
+    const button = $(key + "-more");
+    button.addEventListener("click", () => {
+      const expand = button.getAttribute("aria-expanded") !== "true";
+      syncCompactRows(key, Number(button.dataset.total), expand);
+      if (!expand) button.scrollIntoView({block:"nearest"});
+    });
+  }
+  $("paper-radar").addEventListener("toggle", event => {
+    if (event.target.open && !state.radarLoaded && !$("btn-radar-scan").disabled) runTechnicalRadar();
+  });
+  $("quant-custom").addEventListener("toggle", event => {
+    if (event.target.open && !state.condLoaded && !$("btn-cond-run").disabled) runConditionScreen();
+  });
+  $("quant-performance").addEventListener("toggle", event => {
+    if (event.target.open && state.quantBacktest) renderQuantEquityChart(state.quantBacktest);
+  });
+  $("review-analytics").addEventListener("toggle", event => {
+    if (event.target.open && state.reviewData) renderReviewAnalytics(state.reviewData);
+  });
   document.querySelectorAll(".focus-fold, .focus-row").forEach(detail => {
     detail.addEventListener("toggle", () => {
       if (detail.open) queueChartLayout();
@@ -6810,6 +6859,7 @@ function initEvents() {
         $("m-type").value = "vol_surge";
         if ($("m-threshold")) $("m-threshold").value = String(MONITOR_RULE_DEFAULTS.vol_surge);
       }
+      $("paper-notify").open = true;
       $("m-symbol")?.focus();
       return;
     }
@@ -6943,6 +6993,7 @@ function initEvents() {
       btn.classList.add("active");
       state.activeTpl = btn.dataset.tpl;
       state.promptEdited = false;
+      syncAgentSummary();
       $("agent-prompt").value = buildTemplate(btn.dataset.tpl);
       if ($("agent-status")) {
         $("agent-status").textContent = `已切换模板「${btn.textContent.trim()}」，点击「▶ 开始 AI 研判」执行`;
@@ -6950,8 +7001,11 @@ function initEvents() {
     });
   });
 
+  syncAgentSummary();
+  $("agent-options").addEventListener("change", syncAgentSummary);
   $("agent-prompt").addEventListener("input", () => {
     state.promptEdited = true;
+    syncAgentSummary();
   });
 
   $("btn-run-agent").addEventListener("click", runTradingAgent);
@@ -7649,6 +7703,18 @@ const DASH_ICONS = {
   "w-meta": "factors", "w-paper": "paper", "w-picks": "quant", "w-review": "review"
 };
 
+let dashExpanded = false;
+function dashboardCards(enabled, expanded) {
+  if (expanded || enabled.length <= 4) return enabled;
+  const primary = new Set(["w-chart-focus","w-watchlist","w-sentiment","w-paper"]);
+  const chosen = new Set(enabled.filter(id => primary.has(id)));
+  for (const id of enabled) {
+    if (chosen.size >= 4) break;
+    chosen.add(id);
+  }
+  return enabled.filter(id => chosen.has(id));
+}
+
 let dashFrame = 0;
 const renderedWidgets = new WeakMap();
 function renderDashboard() {
@@ -7658,13 +7724,23 @@ function renderDashboard() {
   syncBentoCustomizerUI();
   const prefs = loadBentoPrefs();
   const hiddenSet = new Set(prefs.hidden);
-  const visibleIds = prefs.order.filter((id) => !hiddenSet.has(id));
+  const enabled = prefs.order.filter(id => !hiddenSet.has(id));
+  const visibleIds = dashboardCards(enabled, dashExpanded);
+  const button = $("dash-more");
+  const extra = enabled.length - dashboardCards(enabled, false).length;
+  const alerts = state.monitorData?.alerts?.length || 0;
+  $("dash-alerts").hidden = !alerts || !enabled.includes("w-review") || visibleIds.includes("w-review");
+  $("dash-alerts").textContent = "预警记录 · " + alerts;
+  button.hidden = extra === 0;
+  button.textContent = dashExpanded ? "收起卡片" : "更多卡片 · " + extra;
+  button.setAttribute("aria-expanded", String(dashExpanded));
+  grid.classList.toggle("compact-grid", !dashExpanded && visibleIds.length <= 4);
 
   if (!visibleIds.length) {
     disposeDashboardCharts();
     grid.innerHTML = `<div class="panel" style="grid-column:1/-1;text-align:center;padding:28px;">
       <div class="node-title">所有看板模块已隐藏</div>
-      <div class="muted" style="margin:6px 0 12px;">请点击上方「⚙️ 定制看板」重新勾选想要展示的模块，或恢复默认布局。</div>
+      <div class="muted" style="margin:6px 0 12px;">请点击上方「定制看板」重新勾选想要展示的模块，或恢复默认布局。</div>
       <button id="btn-dash-empty-reset" class="btn btn-amber btn-xs" data-dash-act="reset-layout" type="button">↺ 恢复默认布局</button>
     </div>`;
     return;
@@ -7729,7 +7805,7 @@ async function refreshDashboardAll() {
     refreshingDashboard = false;
     if (btn) {
       btn.disabled = false;
-      btn.textContent = "刷新全部卡片";
+      btn.textContent = "刷新";
     }
   }
 }
@@ -7741,11 +7817,22 @@ function initDashboardEvents() {
       $("meta-symbol-badge").textContent = val ? `自定义分析：${val}` : "--";
     }
   });
+  $("dash-alerts").addEventListener("click", () => {
+    dashExpanded = true;
+    renderDashboard();
+    $("bento-grid").querySelector('[data-wid="w-review"]')?.scrollIntoView({block:"nearest"});
+  });
+  $("dash-more").addEventListener("click", () => {
+    dashExpanded = !dashExpanded;
+    renderDashboard();
+  });
   $("btn-dash-customize")?.addEventListener("click", () => {
-    $("dash-customizer")?.classList.toggle("hidden");
+    const closed = $("dash-customizer").classList.toggle("hidden");
+    $("btn-dash-customize").setAttribute("aria-expanded", String(!closed));
   });
   $("btn-dash-refresh")?.addEventListener("click", refreshDashboardAll);
   $("btn-dash-reset")?.addEventListener("click", () => {
+    dashExpanded = false;
     saveBentoPrefs({ order: [...BENTO_DEFAULT_ORDER], hidden: [] });
     renderDashboard();
   });
@@ -7754,7 +7841,7 @@ function initDashboardEvents() {
       const prefs = loadBentoPrefs();
       const wid = cb.dataset.wid;
       const hidden = new Set(prefs.hidden);
-      if (cb.checked) hidden.delete(wid);
+      if (cb.checked) { hidden.delete(wid); dashExpanded = true; }
       else hidden.add(wid);
       prefs.hidden = [...hidden];
       saveBentoPrefs(prefs);
@@ -7847,6 +7934,7 @@ function initDashboardEvents() {
       await scanMonitorRules();
       renderDashboard();
     } else if (act === "reset-layout") {
+      dashExpanded = false;
       saveBentoPrefs({ order: [...BENTO_DEFAULT_ORDER], hidden: [] });
       renderDashboard();
     }

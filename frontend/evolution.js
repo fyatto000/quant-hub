@@ -291,6 +291,7 @@
   by("evo-settings").onclick=()=>{
     dialog.close();
     by("btn-open-settings").click();
+    by("settings-auto").open=true;
     by("evo-options").scrollIntoView({block:"center"});
   };
   date.onchange=()=>{message=""; update();};

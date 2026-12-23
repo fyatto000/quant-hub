@@ -1413,3 +1413,69 @@ test("quick trading controls honor mode confirmation, saved limits and account c
   assert.deepEqual(calls,[["/api/paper/intraday/start",{mode:"auto",revision:"r",account_id:1,
     acknowledge_auto:true,limit:4,cooldown:60,pool_id:"mixed_all"}]]);
 });
+
+test("compact dashboard respects hidden widgets, ordering and the empty selection",()=>{
+  const {run}=loadPage();
+  const all=Array.from(run("BENTO_DEFAULT_ORDER"));
+  const selected=ids=>Array.from(run("dashboardCards("+JSON.stringify(ids)+",false)"));
+  assert.deepEqual(selected(all),["w-chart-focus","w-watchlist","w-sentiment","w-paper"]);
+  const custom=["w-paper","w-chart-nav","w-meta","w-watchlist","w-review","w-sentiment"];
+  assert.deepEqual(selected(custom),["w-paper","w-chart-nav","w-watchlist","w-sentiment"]);
+  assert.deepEqual(Array.from(run("dashboardCards("+JSON.stringify(custom)+",true)")),custom);
+  assert.deepEqual(selected([]),[]);
+  assert.deepEqual(selected(["w-picks","w-chart-nav"]),["w-picks","w-chart-nav"]);
+});
+
+test("compact lists preserve the full records and update the count on collapse and filtering",()=>{
+  const {run,context,state}=loadPage();
+  const el=id=>context.document.getElementById(id);
+  const records=Array.from({length:100},(_,id)=>({id}));
+  state.reviewData={records,total_records:275};
+  for (const key of ["quant","review"]) {
+    const button=el(key+"-more");
+    const body=el(key==="quant"?"quant-picks-body":"review-table-body");
+    button.setAttribute=(name,val)=>{button[name]=val;};
+    run('syncCompactRows("'+key+'",100,false)');
+    assert.equal(body.dataset.compact,"yes");
+    assert.equal(button.hidden,false);
+    assert.match(button.textContent,/95/);
+    run('syncCompactRows("'+key+'",100,true)');
+    assert.equal(body.dataset.compact,"no");
+    assert.equal(button["aria-expanded"],"true");
+    run('syncCompactRows("'+key+'",3,true)');
+    assert.equal(button.hidden,true);
+    assert.equal(button["aria-expanded"],"false");
+  }
+  assert.equal(state.reviewData.records,records);
+  assert.match(el("review-table-title").textContent,/3 \/ 275/);
+});
+
+test("secondary tools start closed and critical controls remain directly accessible",()=>{
+  const page=readFileSync(path.join(__dirname,"../frontend/index.html"),"utf8");
+  const seen=new Set(), stack=[];
+  const folds=new Map();
+  for(const [,tag,attrs] of page.matchAll(/<(\/?[\w-]+)\b([^>]*)>/g)) {
+    const id=attrs.match(/\bid="([^"]+)"/)?.[1];
+    if(id) {
+      assert.ok(!seen.has(id),"duplicate "+id);
+      seen.add(id);
+      folds.set(id,[...stack]);
+    }
+    if(tag==="details") stack.push(id);
+    if(tag==="/details") stack.pop();
+  }
+  for(const id of ["btn-quant-screen","btn-run-agent","btn-stop-agent","btn-kronos","btn-settle",
+    "day-stop","day-actions","paper-status","quant-gate-banner","alpha-run","review-table-body"]) {
+    assert.deepEqual(folds.get(id),[],id);
+  }
+  for(const [id,folder] of Object.entries({
+    "agent-model":"agent-options","agent-prompt":"agent-options","review-trend-chart":"review-analytics",
+    "review-quality":"review-analytics","board-reviews":"review-boards","mistakes-list":"review-errors",
+    "quant-equity-chart":"quant-performance","btn-cond-run":"quant-custom","btn-fund-sync":"quant-data",
+    "rd-log":"quant-rd","btn-radar-scan":"paper-radar","m-symbol":"paper-notify",
+    "meta-accuracy-chart":"alpha-weights","evo-options":"settings-auto","sys-health-json":"settings-health"
+  })){
+    assert.equal(folds.get(id)?.at(-1),folder,id);
+    assert.match(page,new RegExp('<details class="[^"]+" id="'+folder+'">'));
+  }
+});

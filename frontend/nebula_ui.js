@@ -265,6 +265,7 @@
     // 1. Core -> Hubs
     let activeHubEl = null;
     document.querySelectorAll(".nebula-hub-node").forEach((hub) => {
+      if (hub.hidden) return;
       const isAct = hub.classList.contains("active");
       if (isAct) activeHubEl = hub;
       const pt = getStagePoint(hub, dstSide);
@@ -467,6 +468,9 @@
     });
   }
 
+  const mainHubs = new Set(["watchlist", "sentiment", "quant", "paper", "alpha"]);
+  let showAllHubs = false;
+
   function renderHubColumn() {
     const q = getQ();
     if (!q) return;
@@ -504,6 +508,7 @@
     hubs.forEach((h,i)=>{
       const button=col.children[i];
       const active=h.id===uiState.activeHub;
+      button.hidden = !showAllHubs && !active && !mainHubs.has(h.id);
       button.classList.toggle('active',active);
       button.setAttribute('aria-pressed',active);
       const count = button.querySelector('.hub-count');
@@ -789,7 +794,7 @@
           <div class="node-sub">持仓 ${posList.length} 只 · 总权益 ¥${Number(sum.total_equity || 1000000).toLocaleString("zh-CN", { maximumFractionDigits: 0 })}</div>
         </div>
         <div class="nebula-node-card ${uiState.paperSub === "risk" ? "active" : ""}" data-act="select-sub" data-field="paperSub" data-val="risk">
-          <div class="node-head"><div class="node-title">硬代码风控网关</div><span class="drag-grip">⠿</span></div>
+          <div class="node-head"><div class="node-title">持仓风控</div><span class="drag-grip">⠿</span></div>
           <div class="node-sub">单票 ≤ ${acc.max_single_pct ?? 30}% · 总仓位 ≤ ${acc.max_total_pct ?? 85}% · T+1 锁定</div>
         </div>
         <div class="nebula-node-card ${uiState.paperSub === "orders" ? "active" : ""}" data-act="select-sub" data-field="paperSub" data-val="orders">
@@ -825,7 +830,7 @@
           : `<div class="nebula-detail-card">
               <div class="node-title">当前模拟盘空仓待命</div>
               <div class="node-sub" style="margin-top:6px;">支持 A股 T+1 买入冻结、100股整手、佣金/印花税/滑点以及单票与总仓位硬代码拦截。</div>
-              <div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-paper" type="button">打开 Phase 5 模拟盘 →</button></div>
+              <div class="detail-actions"><button class="btn btn-primary btn-xs" data-act="go-paper" type="button">打开模拟盘 →</button></div>
             </div>`;
       }
     } else if (uiState.activeHub === "monitor") {
@@ -1064,6 +1069,15 @@
   }
 
   /* ---------- 7. Interactions: Canvas Pan, Wheel Zoom, Card Drag, Modals, Drawer ---------- */
+  function revealSection(id) {
+    const section = el(id);
+    if (!section) return;
+    for (let node = section; node; node = node.parentElement) {
+      if (node.tagName === "DETAILS") node.open = true;
+    }
+    requestAnimationFrame(() => section.scrollIntoView({block:"nearest"}));
+  }
+
   function bindNebulaCanvasInteractions() {
     const vp = el("nebula-viewport");
     if (!vp) return;
@@ -1211,15 +1225,24 @@
         q.switchTab("workbench");
       } else if (act === "go-paper") {
         q.switchTab("paper");
+        if (uiState.activeHub === "monitor") revealSection("paper-notify");
+        if (uiState.activeHub === "paper") {
+          const section = {orders:"paper-trades", risk:"paper-limits", positions:"paper-positions"};
+          revealSection(section[uiState.paperSub]);
+        }
       } else if (act === "go-alpha") {
         q.switchTab("alpha");
+        if (uiState.activeHub === "alpha" && uiState.alphaSub === "events") revealSection("alpha-events");
+        if (uiState.activeHub === "alpha" && uiState.alphaSub === "forecasts") revealSection("alpha-records");
       } else if (act === "go-kronos") {
         q.switchTab("workbench");
         q.runKronosForecast();
       } else if (act === "go-quant") {
         q.switchTab("quant");
+        if (uiState.activeHub === "factors") revealSection("quant-rd");
       } else if (act === "go-review") {
         q.switchTab("review");
+        if (uiState.activeHub === "review" && uiState.reviewGroup === "mistakes") revealSection("review-errors");
       } else if (act === "open-ai-drawer") {
         el("ai-drawer")?.classList.add("open");
       } else if (act === "open-data-modal") {
@@ -1325,6 +1348,7 @@
     el("btn-modal-daily")?.addEventListener("click", () => {
       el("modal-data")?.classList.add("hidden");
       getQ()?.switchTab("quant");
+      el("quant-research").open = el("quant-rd").open = true;
       getQ()?.runDailyEvolve();
     });
 
@@ -1409,6 +1433,13 @@
         e.preventDefault();
         e.target.click();
       }
+    });
+    el("nebula-more").addEventListener("click", event => {
+      showAllHubs = !showAllHubs;
+      event.currentTarget.setAttribute("aria-expanded", String(showAllHubs));
+      event.currentTarget.textContent = showAllHubs ? "收起入口" : "更多入口";
+      renderHubColumn();
+      scheduleDraw();
     });
     bindNebulaCanvasInteractions();
     bindOverlays();
