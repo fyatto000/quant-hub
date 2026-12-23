@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from lightgbm import LGBMRegressor
 
 from .config import DB_PATH
+from .trading_halts import resumed_exit
 from .factor_engine import (
     execute_factor_safe,
     get_active_factors,
@@ -207,9 +208,11 @@ def _simulate_slice_portfolio(
 
     g = s_idx
     total_bars = 0
+    deferred = []
     while g + 1 + rebalance_days < e_idx:
         sig_dt = dates[g]
-        exit_dt = dates[g + 1 + rebalance_days]
+        planned = exit_idx = g + 1 + rebalance_days
+        exit_dt = dates[planned]
 
         scores = score_df.loc[sig_dt].dropna()
         # Lock ranks before observing trade prices. Blocked slots stay cash.
@@ -219,26 +222,44 @@ def _simulate_slice_portfolio(
             px = next_open.at[sig_dt, sym]
             return np.isfinite(px) and px > 0 and not unbuyable.at[sig_dt, sym]
 
-        bench_valid = next_open.loc[sig_dt].notna() & exit_open.loc[sig_dt].notna()
+        exits = exit_open.loc[sig_dt]
+        if policy is None:
+            picked = [s for s in candidates.index[:top_k] if can_fill(s)]
+            for sym in picked:
+                px = exits[sym]
+                if np.isfinite(px) and px > 0:
+                    continue
+                if not pd.isna(px):
+                    raise ValueError(f"回测入选标的 {sym} {exit_dt.date()} 缺少退出行情，价格异常")
+                actual, fill = resumed_exit(panel, sym, planned, e_idx, _limit_up_threshold(sym))
+                if exit_idx == planned:
+                    exits = exits.copy()  # Keep fixed-horizon IC labels and other portfolios intact.
+                exits[sym] = fill
+                exit_idx = max(exit_idx, actual)
+                deferred.append(dict(symbol=sym, planned=str(exit_dt.date()),
+                                     actual=str(dates[actual].date()), price=fill))
+
+        # Compare with the whole universe over the same elapsed time.
+        bench_exit = exits if exit_idx == planned else open_df.iloc[exit_idx]
+        bench_valid = next_open.loc[sig_dt].notna() & bench_exit.notna()
         if int(bench_valid.sum()) > 0:
-            b_ret = float((exit_open.loc[sig_dt, bench_valid] / next_open.loc[sig_dt, bench_valid] - 1.0).mean())
+            b_ret = float((bench_exit[bench_valid] / next_open.loc[sig_dt, bench_valid] - 1.0).mean())
         else:
             b_ret = 0.0
 
         if policy is None:
-            picked = [s for s in candidates.index[:top_k] if can_fill(s)]
-            if any(not np.isfinite(exit_open.at[sig_dt, s]) or exit_open.at[sig_dt, s] <= 0 for s in picked):
-                raise ValueError("回测入选标的缺少退出行情，无法验证")
             if picked:
                 curr_set = set(picked)
                 if not prev_picks:
                     turnover = 1.0
                 else:
                     turnover = len(curr_set - prev_picks) / max(1, len(curr_set))
-                gross_r = float((exit_open.loc[sig_dt, picked] / next_open.loc[sig_dt, picked] - 1.0).mean())
+                gross_r = float((exits[picked] / next_open.loc[sig_dt, picked] - 1.0).mean())
                 avg_cost = float(np.mean([cost_rate[s] for s in picked]))
                 s_ret = (gross_r - turnover * avg_cost) * (len(picked) / top_k)
-                prev_picks = curr_set
+                # Non-halted slots exit on time and wait in cash. Do not spend
+                # frozen capital or discount turnover on the following restart.
+                prev_picks = curr_set if exit_idx == planned else set()
             else:
                 prev_picks = set()
                 turnover = 0.0
@@ -417,7 +438,7 @@ def _simulate_slice_portfolio(
                             trailing_stop_triggers += 1
                     else:
                         if not np.isfinite(px_out) or px_out <= 0:
-                            raise ValueError("回测持仓缺少退出行情，无法验证")
+                            raise ValueError(f"回测持仓 {sym} {exit_dt.date()} 缺少退出行情，无法验证")
                         sym_ret = px_out / px_in - 1.0
                         surviving_state[sym] = {
                             "entry_price": epx,
@@ -442,12 +463,13 @@ def _simulate_slice_portfolio(
         period_returns.append(s_ret)
         bench_returns.append(b_ret)
         turnovers.append(turnover)
-        total_bars += rebalance_days
+        elapsed = exit_idx - (g + 1)
+        total_bars += elapsed
 
-        curve_dates.append(exit_dt.strftime("%Y-%m-%d"))
+        curve_dates.append(dates[exit_idx].strftime("%Y-%m-%d"))
         curve_strat.append(round(strat_nav, 4))
         curve_bench.append(round(bench_nav, 4))
-        g += rebalance_days
+        g += elapsed
 
     if total_bars > 0 and strat_nav > 0 and bench_nav > 0:
         ann_factor = 252.0 / total_bars
@@ -460,7 +482,8 @@ def _simulate_slice_portfolio(
         excess_ann = 0.0
 
     if len(period_returns) >= 2 and np.std(period_returns) > 1e-10:
-        sharpe = float(np.mean(period_returns) / np.std(period_returns) * math.sqrt(252.0 / rebalance_days))
+        mean_days = total_bars / len(period_returns)
+        sharpe = float(np.mean(period_returns) / np.std(period_returns) * math.sqrt(252.0 / mean_days))
     else:
         sharpe = 0.0
 
@@ -477,6 +500,8 @@ def _simulate_slice_portfolio(
         "benchmark_nav": curve_bench,
         "split_date": dates[s_idx].strftime("%Y-%m-%d"),
     }
+    if deferred:
+        curve_obj["deferred_exits"] = deferred
     if holdout_date_str:
         curve_obj["holdout_date"] = holdout_date_str
 
