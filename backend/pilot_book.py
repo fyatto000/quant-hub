@@ -1,4 +1,4 @@
-"""P30 independent virtual cash ledger. No paper_orders or broker interface."""
+"""P31 independent virtual cash ledger. No paper_orders or broker interface."""
 from datetime import datetime
 import re
 from . import replay_rules, short_scan, shadow_execution
@@ -45,7 +45,7 @@ def entry_allowed(b,key,order,at):
     if not slot or order.get("window")!=slot:
         return False
     kind = asset(key)
-    if b.get("generation")!=30:
+    if b.get("generation") not in (30,31):
         # Frozen P29 offline replay.
         return slot=="09:34"
     proof = b["proof"]
@@ -99,7 +99,7 @@ def mark(b):
     b["peak"] = max(b["peak"], b["nav"])
     if b["nav"] <= b["peak"]*(1-min(DD_STOP,b["rules"]["drawdown_pause_pct"]/100)):
         b["pause"] = "回撤触线，暂停新仓待复核"
-    if b["streak"] >= 3:
+    elif b["streak"] >= 3:
         b["pause"] = "连续亏损三笔，暂停新仓待复核"
     if b["opening"] - b["nav"] >= DAY_STOP:
         b["daily_pause"] = True
@@ -153,10 +153,14 @@ def record(b, at, key, p, side, qty, amounts, reason, pnl=None):
         symbol=key, name=p["name"], arm=p["arm"], side=side, qty=qty, price=fill, gross=gross,
         fee=fee, tax=tax, amount=net, pnl=pnl, reason=reason, signal=p["signal"],
         shock=p["shock"], evidence=p["evidence"],kind=asset(key), sector=p["sector"],
-        entry=p["bought"], window=p.get("window"), policy=p.get("policy"), volume_ratio=p.get("volume_ratio"), peak_pct=round(100*(p["peak"]/p["price"]-1),3),
+        entry=p["bought"], regime=p.get("regime"), window=p.get("window"), policy=p.get("policy"), volume_ratio=p.get("volume_ratio"), peak_pct=round(100*(p["peak"]/p["price"]-1),3),
         trough_pct=round(100*(p["trough"]/p["price"]-1),3), overnight=p.get("overnight")))
     del b["orders"][:-20]
     b["note"] = reason
+
+
+def slots(b):
+    return 1 if b.get("probation",0)>0 else SLOTS
 
 
 def buy(b, key, o, q, at):
@@ -165,15 +169,15 @@ def buy(b, key, o, q, at):
     stock_ok = (kind=="stock" and key in b["proof"].get("stocks",[])
                 and o["arm"] in b["proof"].get("stock_arms",[]) and o.get("sector")
                 and short_scan.acceptable(q.get("name","")) and o.get("evidence")==b["proof"]["seal"])
-    if (b.get("generation")==30 and not entry_allowed(b,key,o,at)):
+    if (b.get("generation") in (30,31) and not entry_allowed(b,key,o,at)):
         return
-    if (key in b["positions"] or len(b["positions"])>=SLOTS or not (etf or stock_ok)
+    if (key in b["positions"] or len(b["positions"])>=slots(b) or not (etf or stock_ok)
             or (etf and (key not in b["proof"]["core"] or o["arm"] not in b["proof"]["arms"]))
             or o["arm"] not in (ETF if etf else STOCK)
             or ("evidence" in o and o["evidence"]!=b["proof"]["seal"])
             or not minute_book.after(q,o["signal"],at,"ask",shadow_execution._board(key)[0])
             or (o.get("vwap") and q["price"]<=o["vwap"])
-            or (b.get("generation")==30 and not etf and q["price"]<o["ref"])
+            or (b.get("generation") in (30,31) and not etf and q["price"]<o["ref"])
             or not market.positive(q.get("previous")) or q["ask"]>=q["previous"]*(1.05 if etf else 1.09)
             or max(abs(q[k]/o["ref"]-1) for k in ("ask","price")) > market.DRIFT):
         return
@@ -187,7 +191,7 @@ def buy(b, key, o, q, at):
              price=amounts[0], cost=amounts[-1], mark=q["price"], peak=q["price"],
              last=q["quoted_at"], stop=None, realized=0., reduced=False,
              kind=kind, sector=o.get("sector","ETF"), trough=q["price"], shock=shock,
-             window=o.get("window"), policy=o.get("policy"), atr=o.get("atr"), volume_ratio=o.get("volume_ratio"), evidence=o.get("evidence"))
+             regime=o.get("regime"), window=o.get("window"), policy=o.get("policy"), atr=o.get("atr"), volume_ratio=o.get("volume_ratio"), evidence=o.get("evidence"))
     b["positions"][key] = p
     b["buys"] += 1
     record(b,at,key,p,"buy",qty,amounts,NAMES[p["arm"]]+" · 板块强势确认")
@@ -229,6 +233,11 @@ def manage(b, key, p, q, at, bar):
         p.update(qty=p["qty"]-qty, cost=round(p["cost"]-cost,2), realized=round(p["realized"]+pnl,2))
         if not p["qty"]:
             b["streak"] = b["streak"]+1 if p["realized"]<0 else 0
+            if b.get("generation")==31 and b["streak"]>=3:
+                b["pause"] = "连续亏损三笔，暂停新仓待复核"
+                b["pending"].clear()
+            if b.get("probation"):
+                b["probation"] -= 1
             del b["positions"][key]
             if key not in b["touched"]:
                 b["touched"].append(key)
@@ -264,7 +273,7 @@ def advance(b, at, quotes, bars, revision, limit, allow):
             break
         delay = (at-datetime.fromisoformat(o["signal"])).total_seconds()
         if (o["revision"]!=revision or not 0 <= delay <= 90 or key in b["positions"]
-                or (("window" in o or b.get("generation")==30) and not entry_allowed(b,key,o,at))):
+                or (("window" in o or b.get("generation") in (30,31)) and not entry_allowed(b,key,o,at))):
             del b["pending"][key]
             continue
         q = quotes.get(key)

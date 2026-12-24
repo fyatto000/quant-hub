@@ -434,7 +434,6 @@ function syncCompactRows(key, count, expanded) {
 }
 
 function showOrderForm() {
-  $("paper-tools").open = true;
   requestAnimationFrame(() => $("p-ord-symbol").scrollIntoView({block:"center"}));
 }
 
@@ -3157,7 +3156,7 @@ function renderReviewPanel(data) {
           })
           .join("")
       : `<tr><td colspan="9" class="muted">暂无预测记录，可在工作台点击「全面预测 · 1/3/5 日入库」。</td></tr>`;
-    if ($("review-analytics").open) renderReviewAnalytics(data);
+    renderReviewAnalytics(data);
     window.nebulaUI?.refresh();
     maybeRenderDashboard();
 }
@@ -3879,7 +3878,7 @@ async function runQuantScreen() {
     }
 
     state.quantBacktest = bt;
-    if ($("quant-performance").open) renderQuantEquityChart(bt);
+    renderQuantEquityChart(bt);
     syncCompactRows("quant", (data.top_picks || []).length, false);
 
     const tbody = $("quant-picks-body");
@@ -6745,12 +6744,6 @@ function initEvents() {
   });
   $("quant-custom").addEventListener("toggle", event => {
     if (event.target.open && !state.condLoaded && !$("btn-cond-run").disabled) runConditionScreen();
-  });
-  $("quant-performance").addEventListener("toggle", event => {
-    if (event.target.open && state.quantBacktest) renderQuantEquityChart(state.quantBacktest);
-  });
-  $("review-analytics").addEventListener("toggle", event => {
-    if (event.target.open && state.reviewData) renderReviewAnalytics(state.reviewData);
   });
   document.querySelectorAll(".focus-fold, .focus-row").forEach(detail => {
     detail.addEventListener("toggle", () => {

@@ -1352,7 +1352,7 @@ test("P27 renders incomplete ETF coverage, missing offset statistics and isolate
 
 test("compact mode keeps essential actions visible and advanced panels closed",()=>{
   const page=readFileSync(path.join(__dirname,"../frontend/index.html"),"utf8");
-  for (const id of ["day-more","day-settings","paper-tools","paper-positions","alpha-models","alpha-validation","alpha-tools"]) {
+  for (const id of ["day-more","day-settings","paper-tools","alpha-models","alpha-validation","alpha-tools"]) {
     assert.match(page,new RegExp('<details class="focus-(?:row|fold)" id="'+id+'">'));
   }
   assert.ok(page.indexOf('id="day-stop"')<page.indexOf('id="day-more"'));
@@ -1479,15 +1479,19 @@ test("secondary tools start closed and critical controls remain directly accessi
     if(tag==="/details") stack.pop();
   }
   for(const id of ["btn-quant-screen","btn-run-agent","btn-stop-agent","btn-kronos","btn-settle",
-    "day-stop","day-actions","paper-status","quant-gate-banner","alpha-run","review-table-body"]) {
+    "day-stop","day-actions","paper-status","quant-gate-banner","alpha-run","review-table-body",
+    "btn-paper-auto-exec","btn-paper-auto-preview","btn-paper-mtm","btn-paper-forecast","day-pilot-toggle",
+    "day-pilot-resume","btn-paper-submit","p-ord-side","p-ord-symbol","paper-positions-body","paper-nav-chart",
+    "quant-equity-chart","meta-accuracy-chart","meta-weights-chart","review-trend-chart","review-pie-chart",
+    "review-bar-chart","sentiment-trend-chart","btn-sent-refresh","btn-meta-predict","btn-batch-kronos-watch"]) {
     assert.deepEqual(folds.get(id),[],id);
   }
   for(const [id,folder] of Object.entries({
-    "agent-model":"agent-options","agent-prompt":"agent-options","review-trend-chart":"review-analytics",
+    "agent-model":"agent-options","agent-prompt":"agent-options",
     "review-quality":"review-analytics","board-reviews":"review-boards","mistakes-list":"review-errors",
-    "quant-equity-chart":"quant-performance","btn-cond-run":"quant-custom","btn-fund-sync":"quant-data",
+    "btn-cond-run":"quant-custom","btn-fund-sync":"quant-data",
     "rd-log":"quant-rd","btn-radar-scan":"paper-radar","m-symbol":"paper-notify",
-    "meta-accuracy-chart":"alpha-weights","evo-options":"settings-auto","sys-health-json":"settings-health"
+    "evo-options":"settings-auto","sys-health-json":"settings-health"
   })){
     assert.equal(folds.get(id)?.at(-1),folder,id);
     assert.match(page,new RegExp('<details class="[^"]+" id="'+folder+'">'));

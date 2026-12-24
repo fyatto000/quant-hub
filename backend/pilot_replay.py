@@ -84,14 +84,14 @@ def proxy(k,d,j,i,stamp,spread=True):
                 ask=px+half,bid=px-half,bid_qty=cap,ask_qty=cap,limit_down=prev*(1-band),limit_up=prev*(1+band))
 
 
-def period(data,proof,rules,start,mode,*,extended=False):
+def period(data,proof,rules,start,mode,*,extended=False,length=100,audit=None):
     # Each period starts flat. Do not revive a paused account within it.
     b = book.new(datetime.fromisoformat(DAYS[start]),rules)
     b.update(enabled=True,proof=proof)
     if extended:
         b.update(generation=30,profiles={kind:dict(policy="base") for kind in ("stock","etf")})
     orders,dd,extra = [],0.,0.
-    for j in range(start,start+100):
+    for j in range(start,start+length):
         book.roll(b,DAYS[j])
         if extended:
             b["proof"] = dict(proof,day=DAYS[j-1])
@@ -99,7 +99,7 @@ def period(data,proof,rules,start,mode,*,extended=False):
             if not trading[i]:
                 continue
             window = (4<=i<119 or 125<=i<235) if extended else 4<=i<29
-            check = (window and j<start+94 and not b["pause"] and not b["daily_pause"])
+            check = (window and j<start+length-6 and not b["pause"] and not b["daily_pause"])
             held = set(b["positions"])|set(b["pending"])
             if not check and not held:
                 continue
@@ -113,6 +113,9 @@ def period(data,proof,rules,start,mode,*,extended=False):
                     bars[k] = dict(end=minutes[i],weak=d["weak"][j,i],close=q["price"],vwap=d["vwap"][j,i])
             prev = b["trades"]
             book.advance(b,at,quotes,bars,"offline",6,True)
+            if audit is not None and b["pause"]:
+                audit.setdefault("paused",DAYS[j])
+                audit.setdefault("pause_day",j-start+1)
             dd = min(dd,100*(b["nav"]/b["peak"]-1))
             for o in b["orders"]:
                 if o["number"]>prev:
@@ -143,7 +146,11 @@ def period(data,proof,rules,start,mode,*,extended=False):
                 picks.append((-d["score"][j,i],k,arm))
             pilot_lab.queue(b,dict(limit=6,revision="offline",pool_id="mixed_all"),at,sorted(picks),items,quotes)
     sells = [o for o in orders if o["side"]=="sell"]
-    return dict(start=DAYS[start],end=DAYS[start+99],orders=len(orders),sales=len(sells),
+    if audit is not None:
+        for label in ("symbol","window","reason"):
+            audit[label] = {v:round(sum(o["pnl"] for o in sells if o[label]==v),2)
+                            for v in sorted({o[label] for o in sells})}
+    return dict(start=DAYS[start],end=DAYS[start+length-1],orders=len(orders),sales=len(sells),
                 realized=b.get("realized",{}),open=len(b["positions"]),net=round(b["nav"]-b["initial"],2),dd=round(dd,3),
                 double_cost=round(b["nav"]-b["initial"]-extra,2),pause=b["pause"],
                 worst_sale=min((o["pnl"] for o in sells),default=None))

@@ -183,7 +183,7 @@ class P30Tests(unittest.TestCase):
         self.assertEqual(ledger["trades"],1)
         self.assertEqual(ledger["orders"][0]["kind"],"etf")
         self.assertEqual(ledger["orders"][0]["window"],"13:05")
-        self.assertEqual(c.execute("SELECT count(*) FROM app_meta WHERE key glob 'p30:receipt:*'").fetchone()[0],1)
+        self.assertEqual(c.execute("SELECT count(*) FROM app_meta WHERE key glob 'p31:receipt:*'").fetchone()[0],1)
         self.assertEqual(c.execute("SELECT value FROM app_meta WHERE key='p17'").fetchone()[0],json.dumps(cfg))
 
     def test_copy_once_and_persist_only_p30(self):

@@ -178,3 +178,29 @@ body:has(#tab-alpha.active) .evo-launch {display:none}
 #paper-tools > .focus-row,#alpha-tools > .focus-row {border-top:1px solid #daba7b26}
 #paper-tools > .focus-row > .card,#alpha-tools > .focus-row > .card {margin-block:0 10px}
 #paper-tools .table-scroll,#alpha-tools .table-scroll {overflow:auto}
+
+/* Keep execution and equity visible; explanations remain optional. */
+.p31-trade-actions,.p31-pilot-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.p31-trade-actions{margin:10px 0}
+.p31-trade-actions button{min-height:36px}
+#btn-paper-auto-exec{order:-1}
+#day-panel #paper-rebalance input[type=checkbox]{width:16px;height:16px;accent-color:#f3d18b}
+#paper-rebalance .paper-form-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,175px),1fr))}
+#paper-rebalance #paper-auto-plan{max-height:320px;overflow:auto;margin:6px 0}
+#paper-rebalance summary,#day-pilot summary,#tab-alpha .p31-charts summary{cursor:pointer;color:#d3bb8c;font-size:12px;padding:5px 0}
+#day-panel .kpi-row{margin:10px 0}
+.p31-charts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch;gap:14px}
+.p31-charts>.card{min-width:0;margin:0}
+#day-panel .p31-order .card{padding:15px;background:linear-gradient(135deg,#f6c86b09,#17161399);border:1px solid #e5c57e29;border-radius:14px}
+#day-panel .p31-order h3{margin-bottom:12px}
+.p31-order .paper-form-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+#paper-curve .paper-nav-box{height:210px}
+#day-pilot{margin-top:14px;padding:12px 0;border-block:1px solid #e9c27430}
+.p31-pilot-bar h4{flex:1 1 320px}
+#day-pilot-health{font-size:13px;line-height:1.7;color:#d6c7ae;margin:5px 0}
+#day-pilot-resume[hidden]{display:none}
+#paper-positions .table-scroll{overflow:auto}
+#paper-positions .card{margin-top:12px}
+#watch-tools .focus-actions{margin-top:0}
+@media(max-width:950px){.p31-charts{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:560px){.p31-order .paper-form-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.p31-trade-actions button{flex:1 1 140px}.p31-pilot-bar h4{flex-basis:100%}}

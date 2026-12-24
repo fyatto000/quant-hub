@@ -49,6 +49,9 @@ def init():
             order_id INTEGER NOT NULL UNIQUE, run_id INTEGER NOT NULL, created TEXT NOT NULL,
             PRIMARY KEY(account_id, day, symbol, side));
         """)
+    from . import pilot_lab
+    with db(True) as c:
+        pilot_lab.migrate(c,config(c),now())
 
 
 def config(c):
@@ -458,7 +461,7 @@ def _work(cfg, job, at):
                 from . import pilot_lab
                 pilot_lab.observe(cfg,snapshot)
             except Exception:
-                LOG.exception("P30 未通过，保留原分钟研究")
+                LOG.exception("P31 未通过，保留原分钟研究")
                 result.setdefault("notes",[]).append("独立短线观察未完成，未创建新信号")
         if "minute" in result and at.hour<10:
             try:

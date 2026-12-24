@@ -1,10 +1,11 @@
 """Forward-only small-account trial. Independent of the main account's order router."""
 from datetime import datetime, timedelta
+import logging
 import csv
 import json
 from functools import lru_cache
 from .config import DATA_DIR
-from . import pilot_evolution as evolution, pilot_volume
+from . import pilot_evolution as evolution, pilot_volume, pilot_cycle as cycle
 
 from . import intraday_market as market, minute_archive as archive, minute_transport as feed
 from . import pilot_book as book, precision_rules, precision_lab, minute_feed, shadow_lab
@@ -12,13 +13,18 @@ from .trading_calendar import held_sessions, verified_session
 
 
 def key(cfg):
-    return "p30:pilot:"+str(cfg["account_id"])
+    return "p31:pilot:"+str(cfg["account_id"])
 
 
 def read(c, cfg):
     row = c.execute("SELECT value FROM app_meta WHERE key=?", (key(cfg),)).fetchone()
     if row:
         return json.loads(row[0])
+    prev = evolution.load(c,"p30:pilot:"+str(cfg["account_id"]))
+    if prev:
+        prev.update(generation=31, pending={}, p30_profiles=prev.get("profiles",{}),profiles={},watch={},
+                    note="保留原账户，等待新时段")
+        return prev
     # Copy the existing account exactly once on first save. Never replay old intents.
     legacy = c.execute("SELECT value FROM app_meta WHERE key=?",("p29:pilot:"+str(cfg["account_id"]),)).fetchone()
     if not legacy:
@@ -29,11 +35,22 @@ def read(c, cfg):
         return b
 
 
+def migrate(c,cfg,at):
+    if not cfg.get("account_id") or evolution.load(c,key(cfg)):
+        return
+    b = read(c,cfg)
+    if not b or b.get("generation")!=31:
+        return
+    cycle.latch(c,cfg,b,at)
+    b["profiles"] = cycle.profiles(c,cfg,b,str(at.date()))
+    save(c,cfg,b,b["trades"])
+
+
 def save(c, cfg, b, previous):
     # Serialize ledger and permanent execution receipts in the same SQLite transaction.
     for order in b["orders"]:
         if order["number"]>previous:
-            receipt = f'p30:receipt:{cfg["account_id"]}:{order["number"]:09d}'
+            receipt = f'p31:receipt:{cfg["account_id"]}:{order["number"]:09d}'
             c.execute("INSERT INTO app_meta(key,value) VALUES(?,?)",(receipt,shadow_lab._dump(order)))
     c.execute("INSERT OR REPLACE INTO app_meta(key,value) VALUES(?,?)",(key(cfg),shadow_lab._dump(b)))
 
@@ -92,12 +109,12 @@ def configure(account, revision, enabled):
             proof = evidence(c,cfg)
             rules = archive.account_rules(c,account)
             b = b or book.new(intraday.now(),rules)
-            if b["rules"]!=rules or b["pause"]:
+            if b["rules"]!=rules or (b["pause"] and not b.get("incident")):
                 raise ValueError(b["pause"] or "费用或风控设置变化，需复核")
             day = str(intraday.now().date())
             book.roll(b,day)
-            b.update(generation=30,proof=proof, enabled=True, pending={}, note="等待新交易时段")
-            b["profiles"] = evolution.profiles(c,cfg,b,day)
+            b.update(generation=31,proof=proof, enabled=True, pending={}, note="等待新交易时段")
+            b["profiles"] = cycle.profiles(c,cfg,b,day)
         elif b:
             b.update(enabled=False, pending={}, note="已暂停开仓，保留持仓风控")
         if b:
@@ -228,14 +245,14 @@ def queue(b,cfg,at,picks,signals,quotes):
     watch = b.setdefault("watch",{})
     for _,k,arm in picks:
         x,q = signals[k],quotes[k]
-        extended = b.get("generation")==30 and book.asset(k)=="etf" and arm=="volume"
+        extended = b.get("generation") in (30,31) and book.asset(k)=="etf" and arm=="volume"
         if not window or (window!="09:34" and not extended) or arm not in proof["arms"]+proof.get("stock_arms",[]):
             watch.setdefault(window+"/"+arm,dict(key=k,at=at.isoformat(),price=q["price"],seal=proof["seal"]))
             continue
         if (not b["enabled"] or b["pause"] or b["daily_pause"] or b["stale"]
                 or k in b["positions"] or k in b["touched"] or k in b["pending"]
-                or (b.get("generation")==30 and any(p.get("stop") for p in b["positions"].values()))
-                or len(b["positions"])+len(b["pending"])>=book.SLOTS
+                or (b.get("generation") in (30,31) and any(p.get("stop") for p in b["positions"].values()))
+                or len(b["positions"])+len(b["pending"])>=book.slots(b)
                 or b["buys"]+len(b["pending"])>=min(cfg["limit"],6)):
             continue
         if (not all(market.positive(q.get(f)) for f in ("limit_down","limit_up","ask","ask_qty","bid"))
@@ -255,9 +272,9 @@ def queue(b,cfg,at,picks,signals,quotes):
                      excess_bps=100*(x.get("pct",100*(q["price"]/q["previous"]-1))-x.get("sector_pct",0.)),
                      shock=max(book.STRESS,1-q["limit_down"]/q["ask"]),evidence=proof["seal"],
                      ref=q["price"],capacity=int(.05*x["bar"]["volume"]),revision=cfg["revision"])
-        if b.get("generation")==30:
+        if b.get("generation") in (30,31):
             order.update(pool=cfg["pool_id"],volume_days=flags.get("days",0),
-                         policy=b["profiles"][book.asset(k)]["policy"])
+                         policy=b["profiles"][book.asset(k)].get("active",b["profiles"][book.asset(k)]["policy"]))
             if not book.entry_allowed(b,k,order,at):
                 continue
         order["estimate"] = book.size(b,order,q)
@@ -273,7 +290,7 @@ def follow_up(c,cfg,at,prior,quotes):
     """Record next-session observations only. No assumed fills, catch-up or promotion."""
     if held_sessions(prior,str(at.date()))!=1:
         return
-    ref = f'p30:watch:{cfg["account_id"]}:{prior}'
+    ref = f'p31:watch:{cfg["account_id"]}:{prior}'
     row = c.execute("SELECT value FROM app_meta WHERE key=?",(ref,)).fetchone()
     if not row:
         return
@@ -312,13 +329,16 @@ def observe(cfg, snapshot):
             return
         day = str(at.date())
         book.roll(b,day)
+        if b.get("incident"):
+            b["incident"]["fresh"] = False
         b.update(last_scan=frame["stamp"],proof=proof,proof_checked=day)
         if held_sessions(proof["day"],day)!=1 or proof["minute"]!=frame["version"]:
             b.update(pending={},note="等待最新独立验证")
             save(c,cfg,b,b["trades"])
             return
-        if any(b.get("profiles",{}).get(kind,{}).get("day")!=day for kind in evolution.CHALLENGER):
-            b["profiles"] = evolution.profiles(c,cfg,b,day)
+        if any(b.get("profiles",{}).get(kind,{}).get("day")!=day
+               or b["profiles"][kind].get("scope")!=cycle.version(b,cfg) for kind in evolution.CHALLENGER):
+            b["profiles"] = cycle.profiles(c,cfg,b,day)
         flags = pilot_volume.capture(c,cfg,b,signals,at)
         for k,f in flags.items():
             signals[k] = dict(signals[k],participation=f)
@@ -332,15 +352,36 @@ def observe(cfg, snapshot):
             b["note"] = "风控设置变化，暂停开仓"
         else:
             follow_up(c,cfg,at,proof["day"],quotes)
-            picks = evolution.update(c,cfg,b,at,picks,signals,quotes)
+            cycle.latch(c,cfg,b,at)
+            picks = cycle.update_paths(c,cfg,b,at,picks,signals,quotes,snapshot["regime"])
             queue(b,cfg,at,picks,signals,quotes)
+            for pending in b["pending"].values():
+                pending.setdefault("regime",snapshot["regime"])
             if at.hour>=10 and not b["pending"] and b["note"]=="等待板块与价格确认":
                 b["note"] = ("股票扩展时段仅观察" if cfg["pool_id"]=="ashare_core" else
                              "等待 ETF 同刻量样本" if not b["samples"]["etf"] else "等待 ETF 放量与盘口确认")
             if b.get("watch") and picks:
-                ref = f'p30:watch:{cfg["account_id"]}:{day}'
+                ref = f'p31:watch:{cfg["account_id"]}:{day}'
                 c.execute("INSERT OR REPLACE INTO app_meta(key,value) VALUES(?,?)",(ref,shadow_lab._dump(b["watch"])))
         save(c,cfg,b,b["trades"])
+
+
+def shadow_step(c,cfg,b,now,quotes,bars,allow):
+    # Never roll back a risk exit because an auxiliary comparison failed.
+    from copy import deepcopy
+    review = deepcopy(b.get("incident"))
+    c.execute("SAVEPOINT shadow_step")
+    try:
+        cycle.check_marks(c,cfg,now,quotes,b["rules"])
+        cycle.advance(c,cfg,b,cycle.load(c,cfg),now,quotes,bars,allow)
+    except Exception:
+        c.execute("ROLLBACK TO shadow_step")
+        logging.getLogger(__name__).exception("P31 shadow step failed")
+        if review:
+            b["incident"] = dict(review,fresh=False,failed=True)
+        b["note"] = "影子核验异常，等待下一轮复核"
+    finally:
+        c.execute("RELEASE shadow_step")
 
 
 def monitor(cfg):
@@ -351,13 +392,21 @@ def monitor(cfg):
         old = read(c,cfg)
         if not old or not live(c,cfg,at):
             return
-        keys = sorted(set(old["positions"]) | set(old["pending"]))
+        paths = cycle.load(c,cfg)
+        scheduled = evolution.load(c,cycle.mark_key(cfg,str(at.date()),at.strftime("%H:%M")))
+        held = set(old["positions"])
+        keys = held | set(old["pending"]) | {x["key"] for x in scheduled.values() if "net" not in x}
+        for trial in paths.values():
+            held.update(trial["positions"])
+            keys.update(trial["positions"])
+            keys.update(trial["pending"])
+        keys = sorted(keys)
     if not keys:
         return
     quotes = feed.live_quotes(keys)
     bars = {}
-    if old["positions"] and old.get("bar_slot")!=at.isoformat()[:16]:
-        bars,_ = feed.confirmations(list(old["positions"]),at)
+    if held and old.get("bar_slot")!=at.isoformat()[:16]:
+        bars,_ = feed.confirmations(list(old["positions"])+sorted(held-set(old["positions"])),at)
     with intraday.db(True) as c:
         now = intraday.now()
         if not live(c,cfg,now) or now.date()!=at.date():
@@ -374,12 +423,32 @@ def monitor(cfg):
                  and b["rules"]==archive.account_rules(c,cfg["account_id"]))
         count = b["trades"]
         book.advance(b,now,quotes,bars,cfg["revision"],min(cfg["limit"],6),allow)
+        cycle.latch(c,cfg,b,now)
+        shadow_step(c,cfg,b,now,quotes,bars,allow)
         save(c,cfg,b,count)
 
 
 @lru_cache(maxsize=4)
 def rolling(updated,version="p29"):
     return json.loads((DATA_DIR/version/"rolling.json").read_text(encoding="utf8"))
+
+
+@lru_cache(maxsize=1)
+def continuous(updated):
+    data = json.loads((DATA_DIR/"p31"/"continuous.json").read_text(encoding="utf8"))
+    if data["research_only"]:
+        return data["rules"],data["inputs"],{kind:float(data["continuous"][kind]["net"])
+                                              for kind in ("mixed","stock","etf")}
+
+
+def baseline(rules):
+    try:
+        report = rolling((DATA_DIR/"p30"/"rolling.json").stat().st_mtime_ns,"p30")
+        fees,inputs,net = continuous((DATA_DIR/"p31"/"continuous.json").stat().st_mtime_ns)
+        if rules==fees and inputs==report["inputs"]:
+            return net
+    except (OSError,KeyError,TypeError,ValueError):
+        return None
 
 
 def comparison(rules):
@@ -414,9 +483,10 @@ def summary(c,cfg,at):
     if not b:
         return dict(enabled=False,account=cfg["account_id"],initial=book.START)
     book.roll(b,str(at.date()))
-    return dict(enabled=b["enabled"], generation=b.get("generation"),profiles=b.get("profiles",{}),
+    return dict(enabled=b["enabled"], recovery=cycle.recovery(b,str(at.date())),
+        horizons=b.get("horizons",{}),regime=b.get("regime"),probation=b.get("probation",0),generation=b.get("generation"),profiles=b.get("profiles",{}),
         samples=b.get("samples",{}),paused=bool(b["pause"] or b["daily_pause"]),
-        rolling=diagnostics(b["rules"]),comparison=comparison(b["rules"]),
+        rolling=diagnostics(b["rules"]),comparison=comparison(b["rules"]),continuous=baseline(b["rules"]),
         account=cfg["account_id"], initial=b["initial"],nav=b["nav"],
         cash=b["cash"], today=round(b["nav"]-b["opening"],2), drawdown=round(100*(1-b["nav"]/b["peak"]),2),
         positions=b["positions"], orders=b["orders"][-8:], pending=len(b["pending"]), trades=b["trades"],

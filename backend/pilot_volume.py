@@ -103,11 +103,17 @@ def capture(c,cfg,b,signals,at):
                if k in keys and x.get("bar") and x["bar"]["end"]==end and x["bar"]["volume"]>0}
     if not current:
         return {}
-    prefix = f'p30:vol:{cfg["account_id"]}:{end}:'
+    prefix = f'p31:vol:{cfg["account_id"]}:{end}:'
     c.execute("INSERT OR IGNORE INTO app_meta(key,value) VALUES(?,?)",(prefix+day,shadow_lab._dump(current)))
     prior = {ref[len(prefix):]:json.loads(value) for ref,value in c.execute(
         "SELECT key,value FROM app_meta WHERE key>=? AND key<? ORDER BY key DESC LIMIT 20",(prefix,prefix+day))
         if 1<=held_sessions(ref[len(prefix):],day)<=precision_rules.WINDOW}
+    legacy = prefix.replace("p31:","p30:")
+    for ref,value in c.execute("SELECT key,value FROM app_meta WHERE key>=? AND key<? ORDER BY key DESC LIMIT 20",
+                               (legacy,legacy+day)):
+        d = ref[len(legacy):]
+        if 1<=held_sessions(d,day)<=precision_rules.WINDOW:
+            prior.setdefault(d,json.loads(value))
     result = {}
     for k,vol in current.items():
         samples = {d:x[end] for d,x in history(k,day).items() if end in x}
