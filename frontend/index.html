@@ -11,7 +11,7 @@
   <link rel="stylesheet" href="/static/boards.css?v=board-chart2" />
   <link rel="stylesheet" href="/static/evolution.css?v=p23-layout" />
   <link rel="stylesheet" href="/static/intraday.css?v=p28-1" />
-  <link rel="stylesheet" href="/static/focus.css?v=p31" />
+  <link rel="stylesheet" href="/static/focus.css?v=p31-reconnect" />
   <script src="/static/motion.js?v=stable2" defer></script>
   <script src="/static/atlas.js?v=board-chart2" defer></script>
   <script src="/static/vendor/echarts.min.js"></script>
@@ -394,7 +394,7 @@
           </div>
         </div>
         <div class="focus-actions quant-message">
-          <span id="quant-status" class="muted">等待选股结果</span>
+          <span id="quant-status" role="status" class="muted">等待选股结果</span>
             <button id="btn-rd-stop" class="btn btn-secondary btn-xs hidden" type="button">⏹ 停止进化</button>
 </div>
       <details class="focus-row" id="quant-params">
@@ -474,7 +474,7 @@
             <h3 style="margin: 0;">多条件选股</h3>
             <div class="muted" style="font-size: 12px; margin-top: 2px;">基于 Polars + Zstd Parquet 列式存储向量化扫描全仓行情与技术面共振信号</div>
           </div>
-          <span id="cond-speed-badge" class="cond-speed-badge">Parquet 列式引擎就绪</span>
+          <span id="cond-speed-badge" role="status" class="cond-speed-badge">Parquet 列式引擎就绪</span>
         </div>
 
         <div class="cond-presets">
@@ -1856,12 +1856,12 @@
       </main>
     </div>
   </dialog>
-  <script src="/static/app.js?v=p31"></script>
+  <script src="/static/app.js?v=p31-reconnect"></script>
   <script src="/static/boards.js?v=board-k1"></script>
   <script src="/static/evolution.js?v=compact3"></script>
   <script src="/static/trade-reference.js?v=desk1"></script>
   <script src="/static/short.js?v=minute3"></script>
-  <script src="/static/intraday.js?v=p31"></script>
+  <script src="/static/intraday.js?v=p31-reconnect"></script>
   <script src="/static/nebula_ui.js?v=compact3"></script>
 </body>
 </html>

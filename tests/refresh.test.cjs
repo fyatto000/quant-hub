@@ -1503,3 +1503,160 @@ test("secondary tools start closed and critical controls remain directly accessi
     assert.match(page,new RegExp('<details class="[^"]+" id="'+folder+'">'));
   }
 });
+
+test("auto badge and dock agree on live, standby, unknown, paused and reconnected states",async()=>{
+  const {context,load}=loadPage();
+  const el=id=>context.document.getElementById(id);
+  const flags={}, calls=[];
+  let poll, offline=false, resumed=0;
+  context.setTimeout=fn=>{poll=fn;return fn;};
+  context.clearTimeout=()=>{};
+  context.MutationObserver=class {observe(){}};
+  context.document.querySelector=()=>el("tab-paper");
+  el("tab-paper").classList.contains=()=>true;
+  el("paper-account-select").value="1";
+  el("day-info").classList.toggle=()=>{};
+  el("day-auto").setAttribute=(k,v)=>{flags[k]=v;};
+  const snapshot={active:true,phase:"live",calendar_ready:true,updates:[],fills:[],
+    config:{enabled:true,mode:"auto",account_id:1,pool_id:"mixed_all",limit:6,cooldown:30,revision:"r"}};
+  context.fetch=async(url,opts)=>{
+    calls.push([url,opts?.method]);
+    if(offline) throw new TypeError("Failed to fetch");
+    return {ok:true,json:async()=>snapshot};
+  };
+  context.window.quantHub.resumeScreens=()=>{resumed++;};
+  load("trade-reference.js");
+  load("intraday.js");
+  await new Promise(resolve=>setImmediate(resolve));
+  function check(tone,pattern) {
+    for(const id of ["day-status","day-dock"]) assert.equal(el(id).dataset.state,tone);
+    for(const id of ["day-status","day-open"]) assert.match(el(id).textContent,pattern);
+  }
+  check("live",/正在运行/);
+  assert.match(el("day-auto").textContent,/运行中/);
+  assert.equal(flags["aria-pressed"],"true");
+  snapshot.phase="closed";
+  await poll();
+  check("standby",/休市待机/);
+  assert.match(el("day-auto").textContent,/已开启/);
+  offline=true;
+  await poll();
+  check("wait",/待确认/);
+  assert.equal(flags["aria-pressed"],"false");
+  assert.equal(el("day-stop").disabled,false);
+  assert.equal(el("day-auto").disabled,true);
+  assert.equal(el("day-pilot").hidden,true);
+  offline=false;
+  snapshot.phase="live";
+  await poll();
+  check("live",/正在运行/);
+  assert.equal(resumed,1);
+  snapshot.calendar_ready=false;
+  await poll();
+  check("wait",/日历/);
+  snapshot.active=false;
+  await poll();
+  check("wait",/等待工作台/);
+  snapshot.config.enabled=false;
+  await poll();
+  assert.equal(el("day-dock").hidden,true);
+  assert.equal(el("day-status").textContent,"未启动");
+  assert.ok(calls.every(([url,method])=>url.startsWith("/api/paper/intraday") && !method));
+});
+
+function screenFixture(){
+  const {context,run,state}=loadPage();
+  const el=id=>context.document.getElementById(id);
+  el("quant-custom").open=true;
+  el("quant-more").setAttribute=()=>{};
+  el("quant-model").value="prism_moe";
+  el("quant-pool").value="ashare_core";
+  const timers=new Map(), requests=[];
+  context.setTimeout=(fn,ms)=>{timers.set(fn,ms);return fn;};
+  context.clearTimeout=fn=>timers.delete(fn);
+  const fire=async()=>{
+    const fn=timers.keys().next().value;
+    timers.delete(fn);
+    fn();
+    await new Promise(resolve=>setImmediate(resolve));
+  };
+  const chart=[];
+  context.window.echarts={init:()=>({setOption:x=>chart.push(x)})};
+  const reply=name=>({ok:true,json:async()=>{
+    const picks=[{name,canonical_key:"XSHG:510500",is_etf:true,type:"ETF",rank:1}];
+    return {items:picks,top_picks:picks,backtest:{curve:{dates:["2026-12-24"],strategy_nav:[1],benchmark_nav:[1]}}};
+  }});
+  context.fetch=async(url,opts)=>{
+    if(url.endsWith("/factors"))return {ok:false,json:async()=>({})};
+    requests.push([url,opts.body]);
+    if(context.offline)throw new TypeError("Failed to fetch");
+    return reply(context.name);
+  };
+  return {context,el,state,run,timers,fire,requests,reply,chart};
+}
+
+test("failed stock screens retain prior picks and chart, then restore both on reconnect",async()=>{
+  const {context,run,el,timers,requests,chart}=screenFixture();
+  const draw=()=>run("Promise.all([runConditionScreen(),runQuantScreen()])");
+  context.name="上次样本";
+  await draw();
+  assert.equal(chart.length,1);
+  context.offline=true;
+  await draw();
+  assert.equal(chart.length,1);
+  for (const id of ["cond-picks-body","quant-picks-body"]) assert.match(el(id).innerHTML,/上次样本/);
+  for (const id of ["cond-speed-badge","quant-status"]) assert.match(el(id).textContent,/上次成功/);
+  assert.equal(timers.size,2);
+  context.name="新样本";
+  context.offline=false;
+  run("resumeScreens(); resumeScreens()");
+  await new Promise(resolve=>setImmediate(resolve));
+  for (const id of ["cond-picks-body","quant-picks-body"]) assert.match(el(id).innerHTML,/新样本/);
+  assert.equal(timers.size,0);
+  assert.equal(chart.length,2);
+  assert.equal(requests.length,6);
+  assert.deepEqual(requests.slice(0,2).sort(),requests.slice(4,6).sort());
+  assert.ok(requests.every(([url])=>["/api/quant/screen","/api/quant/condition-screen"].includes(url)));
+});
+
+test("initial screening retries respect visibility, expansion, changed inputs and non-retryable errors",async()=>{
+  const {context,run,el,timers,requests,fire,reply}=screenFixture();
+  context.offline=true;
+  await run("runConditionScreen()");
+  assert.deepEqual([...timers.values()],[3000]);
+  await fire();
+  assert.deepEqual([...timers.values()],[8000]);
+  context.document.hidden=true;
+  await fire();
+  assert.equal(timers.size,0);
+  context.document.hidden=false;
+  el("quant-custom").open=false;
+  run("resumeScreens()");
+  assert.equal(requests.length,2);
+  el("quant-custom").open=true;
+  context.offline=false;
+  context.name="已重连";
+  run("enterScreen('cond')");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(el("cond-picks-body").innerHTML,/已重连/);
+  context.offline=true;
+  await run("runConditionScreen()");
+  el("cond-min-rsi").value="53";
+  await fire();
+  assert.equal(requests.length,4);
+  assert.match(el("cond-speed-badge").textContent,/条件已修改/);
+  context.fetch=async()=>({ok:false,status:422,json:async()=>({detail:"条件不符"})});
+  await run("runConditionScreen()");
+  assert.equal(timers.size,0);
+  assert.match(el("cond-speed-badge").textContent,/条件不符/);
+  let finish;
+  context.fetch=()=>new Promise(resolve=>{finish=resolve;});
+  const slow=run("runConditionScreen()");
+  el("cond-min-rsi").value="61";
+  context.fetch=async()=>reply("新条件");
+  await run("runConditionScreen()");
+  finish(reply("过时结果"));
+  await slow;
+  assert.match(el("cond-picks-body").innerHTML,/新条件/);
+  assert.doesNotMatch(el("cond-picks-body").innerHTML,/过时结果/);
+});

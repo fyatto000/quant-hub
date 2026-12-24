@@ -3240,6 +3240,7 @@ function ensureQuantChart() {
 }
 
 function renderQuantEquityChart(backtest) {
+  if (deferPanel("quant",renderQuantEquityChart,backtest)) return;
   const chart = ensureQuantChart();
   const curve = {...(backtest?.curve || {})};
   const held = backtest?.holdout_curve;
@@ -3798,36 +3799,123 @@ async function updateShadow(record=false) {
   }
 }
 
-async function runQuantScreen() {
-  const btn = $("btn-quant-screen");
-  const statusEl = $("quant-status");
-  const pool_id = $("quant-pool").value;
-  const model_type = $("quant-model").value;
-  const rebalance_days = Number($("quant-horizon").value || 5);
-  const industry_neutralize = $("quant-ind-neutral") ? Boolean($("quant-ind-neutral").checked) : true;
-  const use_factor_momentum = $("quant-factor-mom") ? Boolean($("quant-factor-mom").checked) : true;
+// Only these two read-only screeners may retry. Never replay a trading action.
+const screenJobs = {
+  quant: {url:"/api/quant/screen", button:"btn-quant-screen", status:"quant-status",
+    label:"量化选股与回测", read:quantCriteria, draw:drawQuantScreen, timeout:120000},
+  cond: {url:"/api/quant/condition-screen", button:"btn-cond-run", status:"cond-speed-badge",
+    label:"极速筛选", read:conditionCriteria, draw:drawConditionScreen, timeout:20000},
+};
 
-  btn.disabled = true;
-  btn.textContent = "⏳ 计算中...";
-  statusEl.textContent = `正在执行无未来函数 Walk-Forward 回测与多因子筛选 (${model_type.toUpperCase()})...`;
+function resumeScreens() {
+  if (document.hidden || inactivePanel("quant")) return;
+  for (const [kind,job] of Object.entries(screenJobs)) {
+    if (job.retry && !job.running && (kind==="quant" || $("quant-custom").open)) {
+      runScreen(kind, true);
+    }
+  }
+}
 
+function enterScreen(kind) {
+  const job=screenJobs[kind];
+  if (!job.running && !$(job.button).disabled && (job.retry || !state[kind+"Loaded"])) {
+    runScreen(kind, Boolean(job.retry));
+  }
+}
+
+async function runScreen(kind, retry=false) {
+  const job=screenJobs[kind], status=$(job.status), button=$(job.button);
+  const body=JSON.stringify(job.read());
+  if (job.running && job.body===body) return;
+  if (job.timer) clearTimeout(job.timer);
+  job.timer=null;
+  const hadResults=state[kind+"Loaded"];
+  const previous=hadResults ? " · 显示上次成功结果" : "";
+  const changed=()=>{
+    job.retry=false;
+    status.dataset.retry="changed";
+    status.textContent="条件已修改，请重新筛选"+previous;
+  };
+  if (retry && body!==job.body) return changed();
+  if (!retry) job.attempt=0;
+  const request=Symbol();
+  job.running=request;
+  job.body=body;
+  job.retry=false;
+  button.disabled=true;
+  button.textContent=kind==="quant" ? "计算中…" : "扫描中…";
+  if (!retry) {
+    delete status.dataset.retry;
+    status.textContent=(kind==="quant"?"正在执行量化选股与回测":"正在筛选")+previous;
+  }
+  let transient=true;
   try {
-    const res = await fetch("/api/quant/screen", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        pool_id,
-        model_type,
-        rebalance_days,
-        top_k: 8,
-        rebalance_mode: $("quant-rotation")?.value || "balanced",
-        industry_neutralize,
-        use_factor_momentum,
-      }),
+    const response=await fetch(job.url, {
+      method:"POST",headers:{"Content-Type":"application/json"},body,
+      signal:window.AbortSignal?.timeout?.(job.timeout)
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "选股回测失败");
+    if (!response.ok) {
+      transient=[408,429,500,502,503,504].includes(response.status);
+      const error=await response.json().catch(()=>({}));
+      throw new Error(error.detail || "服务响应异常 "+response.status);
+    }
+    const result=await response.json();
+    if (job.running!==request) return;
+    if (body!==JSON.stringify(job.read())) return changed();
+    transient=false;
+    if (!Array.isArray(kind==="quant"?result.top_picks:result.items)) throw new Error("筛选结果格式异常");
+    job.draw(result);
+    state[kind+"Loaded"]=true;
+    job.attempt=0;
+    delete status.dataset.retry;
+  } catch (err) {
+    if (job.running!==request) return;
+    if (body!==JSON.stringify(job.read())) return changed();
+    status.dataset.retry="error";
+    if (!transient) {
+      status.textContent="筛选失败 · "+err.message+previous;
+      if (!hadResults) {
+        const table=$(kind==="quant"?"quant-picks-body":"cond-picks-body");
+        table.innerHTML='<tr><td class="muted" colspan="'+(kind==="quant"?8:10)+'">请检查筛选条件后重试。</td></tr>';
+      }
+      return;
+    }
+    job.retry=true;
+    const delay=[3,8,20,45][Math.min(job.attempt++,3)];
+    status.textContent="筛选暂不可用 · 将自动重试"+previous;
+    if (!hadResults) {
+      const table=$(kind==="quant"?"quant-picks-body":"cond-picks-body");
+      table.innerHTML='<tr><td class="muted" colspan="'+(kind==="quant"?8:10)+'">等待连接恢复，随后自动筛选。</td></tr>';
+    }
+    job.timer=setTimeout(()=>{
+      job.timer=null;
+      if (job.retry && !document.hidden && !inactivePanel("quant") &&
+          (kind==="quant" || $("quant-custom").open)) runScreen(kind,true);
+    },delay*1000);
+  } finally {
+    if (job.running===request) {
+      job.running=null;
+      button.disabled=false;
+      button.textContent=job.label;
+    }
+  }
+}
 
+function runQuantScreen() { return runScreen("quant"); }
+function runConditionScreen() { return runScreen("cond"); }
+
+function quantCriteria() {
+  return {
+    pool_id:$("quant-pool").value, model_type:$("quant-model").value,
+    rebalance_days:Number($("quant-horizon").value || 5), top_k:8,
+    rebalance_mode:$("quant-rotation")?.value || "balanced",
+    industry_neutralize:$("quant-ind-neutral")?.checked ?? true,
+    use_factor_momentum:$("quant-factor-mom")?.checked ?? true,
+  };
+}
+
+function drawQuantScreen(data) {
+    const statusEl=$("quant-status"), model_type=$("quant-model").value;
     const bt = data.backtest || {};
     const annEl = $("q-ann-ret");
     annEl.textContent = fmtPct(bt.oos_ann_return_pct);
@@ -3904,16 +3992,9 @@ async function runQuantScreen() {
 
     statusEl.textContent = `完成：${data.pool_label}（有效 ${data.pool_size} 只，截至 ${data.as_of_date}，${model_type.toUpperCase()}）`;
     state.topPicks = data.top_picks || [];
-    state.quantLoaded = true;
-    await loadFactorLibrary();
+    loadFactorLibrary();
     window.nebulaUI?.refresh();
     maybeRenderDashboard();
-  } catch (err) {
-    statusEl.textContent = `筛选回测失败: ${err.message}`;
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "量化选股与回测";
-  }
 }
 
 // Preserve expanded details, selection and chart interaction on identical replies.
@@ -4290,19 +4371,11 @@ function applyConditionPreset(presetKey) {
   runConditionScreen();
 }
 
-async function runConditionScreen() {
-  const btn = $("btn-cond-run");
-  const badge = $("cond-speed-badge");
-  const tbody = $("cond-picks-body");
-  if (!tbody) return;
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = "⏳ 扫描中...";
-  }
+function conditionCriteria() {
   const sortBy = $("cond-sort")?.value || "signal_score";
   const presetCfg = state.activeCondPreset ? COND_PRESET_MAP[state.activeCondPreset] : null;
   const sortAsc = presetCfg && presetCfg.sortBy === sortBy ? Boolean(presetCfg.sortAsc) : false;
-  const payload = {
+  return {
     pool_id: $("cond-pool")?.value || "all_local",
     preset: state.activeCondPreset,
     asset_type: $("cond-asset")?.value || "all",
@@ -4326,15 +4399,10 @@ async function runConditionScreen() {
     sort_asc: sortAsc,
     limit: 30,
   };
-  try {
-    const res = await fetch("/api/quant/condition-screen", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "多条件筛选失败");
-    state.condLoaded = true;
+}
+
+function drawConditionScreen(data) {
+    const badge=$("cond-speed-badge"), tbody=$("cond-picks-body");
     if (badge) {
       badge.textContent = `${data.engine} · ${data.elapsed_ms} ms · 扫描 ${data.scanned_count} 标命中 ${data.matched_count} 标`;
     }
@@ -4385,15 +4453,6 @@ async function runConditionScreen() {
           })
           .join("")
       : `<tr><td colspan="10" class="muted">当前条件组合暂无命中标的，可点上方「📊 同步基本面」或放宽筛选阈值后重试。</td></tr>`;
-  } catch (err) {
-    if (badge) badge.textContent = `筛选异常: ${err.message}`;
-    tbody.innerHTML = `<tr><td colspan="10" class="muted">筛选异常: ${escapeHtml(err.message)}</td></tr>`;
-  } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = "极速筛选";
-    }
-  }
 }
 
 function setRdBusyUi(isBusy, activeMode = "rd") {
@@ -6554,12 +6613,8 @@ function switchTab(tabId) {
     requestAnimationFrame(() => fitChart(state.quantChart));
     loadFactorLibrary();
     loadStorageStats();
-    if (!state.quantLoaded && !$("btn-quant-screen")?.disabled) {
-      runQuantScreen();
-    }
-    if ($("quant-custom").open && !state.condLoaded && !$("btn-cond-run")?.disabled) {
-      runConditionScreen();
-    }
+    enterScreen("quant");
+    if ($("quant-custom").open) enterScreen("cond");
   }
   if (tabId === "review") {
     requestAnimationFrame(() => {
@@ -6743,7 +6798,7 @@ function initEvents() {
     if (event.target.open && !state.radarLoaded && !$("btn-radar-scan").disabled) runTechnicalRadar();
   });
   $("quant-custom").addEventListener("toggle", event => {
-    if (event.target.open && !state.condLoaded && !$("btn-cond-run").disabled) runConditionScreen();
+    if (event.target.open) enterScreen("cond");
   });
   document.querySelectorAll(".focus-fold, .focus-row").forEach(detail => {
     detail.addEventListener("toggle", () => {
@@ -8245,6 +8300,7 @@ window.quantHub = {
   requestBoardHistory,
   historyCacheTtlMs,
   syncExchangeCalendar,
+  resumeScreens,
   runKronosForecast,
   runQuantScreen,
   syncQuantPool,
@@ -8272,6 +8328,8 @@ window.quantHub = {
 window.addEventListener("DOMContentLoaded", () => {
   window.addEventListener("resize", queueChartLayout);
   document.addEventListener("visibilitychange", queueChartLayout);
+  document.addEventListener("visibilitychange", resumeScreens);
+  window.addEventListener("online", resumeScreens);
   connectResearchSession();
   initSearch();
   initEvents();

@@ -5,7 +5,7 @@
   const selected = () => Number(account.value);
   const modes = {advice:"只给建议", confirm:"确认后模拟交易", auto:"全自动模拟交易"};
   const pools = {ashare_core:"A 股",mixed_all:"股票 + ETF",etf_core:"ETF"};
-  const phases = {pre:"盘前", auction:"竞价观察", live:"盘中", lunch:"午休", closed:"非运行时段"};
+  const phases = {pre:"盘前", auction:"竞价观察", live:"正在运行", lunch:"午休待机", closed:"休市待机"};
   const jobs = {forecast:"持仓预测", risk:"持仓风控", radar:"市场雷达", model:"量化方案", morning:"盘前快讯", auction:"竞价观察"};
   const labels = {running:"分析中", observed:"已评估", pending:"待确认", executing:"正在模拟成交",
     filled:"模拟已成交", expired:"已过期", interrupted:"任务超时", error:"数据异常", blocked:"有委托被拦截"};
@@ -13,7 +13,7 @@
   const isETF = o => o.etf ?? /:(50|51|52|56|58|15|16|18)/.test(o.symbol);
   const line = o => (o.side === "sell" ? "卖出 " : "买入 ") + o.name + " " + o.qty + (isETF(o) ? " 份 @ " : " 股 @ ") + (o.fill_price ?? o.ref_price);
   const clock = stamp => stamp.slice(11,19);
-  let data, busy = false, stopping = false, sequence = 0, timer, toastTimer, lastFill;
+  let data, connected = false, busy = false, stopping = false, sequence = 0, timer, toastTimer, lastFill;
   const seen = new Set();
   function message(s) {
     el("message").textContent = s;
@@ -28,7 +28,7 @@
   async function api(path = "", body) {
     const response = await fetch("/api/paper/intraday" + path, body ? {
       method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)
-    } : {cache:"no-store"});
+    } : {cache:"no-store",signal:window.AbortSignal?.timeout?.(15000)});
     const res = await response.json();
     if (!response.ok) throw Error(typeof res.detail === "string" ? res.detail : "请求失败，请核对参数和服务版本");
     return res;
@@ -39,9 +39,16 @@
     node.innerHTML = html;
     node._html = html;
   }
+  function activity(next) {
+    if (!next.config.enabled) return ["off","未启动"];
+    if (!next.active) return ["wait","等待工作台连接"];
+    if (next.calendar_ready===false) return ["wait","交易日历待更新，已暂停"];
+    return [next.phase==="live" ? "live" : "standby", phases[next.phase] || "等待交易时段"];
+  }
+
   function controls() {
     const c = data?.config;
-    el("start").disabled = busy || stopping || !c || !selected();
+    el("start").disabled = !connected || busy || stopping || !c || !selected();
     if (!c) el("advice").disabled=el("auto").disabled=true;
     el("start").textContent = c?.enabled ? "更新运行设置" : "启动盘中助手";
     el("stop").disabled = el("abort").disabled = stopping || (c?.enabled === false && !busy);
@@ -49,11 +56,20 @@
     const mismatch = c.enabled && selected() && selected() !== c.account_id;
     for (const mode of ["advice","auto"]) {
       const button = el(mode);
-      const on = Boolean(c.enabled && !mismatch && c.mode === mode);
-      button.disabled = on || busy || stopping || !selected();
+      const on = Boolean(connected && c.enabled && !mismatch && c.mode === mode);
+      button.disabled = !connected || on || busy || stopping || !selected();
+      if (mode==="auto") {
+        const [tone,phase] = activity(data);
+        button.textContent = on ? "自动模拟 · "+(tone==="live"?"运行中":tone==="wait"?"等待中":"已开启") : "自动模拟买卖";
+        button.title = on ? phase+" · 无需重复启动。单次调仓请用下方一键按钮" : "开启持续自动模拟交易";
+      }
       button.setAttribute?.("aria-pressed",String(on));
     }
-    el("empty").hidden = Boolean(c.enabled && !mismatch);
+    el("empty").hidden = !connected || Boolean(c.enabled && !mismatch);
+    if (!connected) {
+      el("info").textContent = "连接恢复后自动核对运行设置，未确认前请勿重复操作。";
+      return;
+    }
     el("empty").textContent = mismatch ? "助手正使用账户 #" + c.account_id + "。请切回该账户查看建议，或确认更换运行账户。" :
       "选择「只看建议」或「自动模拟买卖」启动助手。";
     if (!c.enabled || mismatch) put("actions","");
@@ -189,7 +205,12 @@
     };
   }
   function hideAdvice(status) {
+    connected=false;
+    el("status").dataset.state=el("dock").dataset.state="wait";
     el("status").textContent = status;
+    el("open").textContent="模拟状态待确认";
+    el("pilot").hidden=true;
+    controls();
     put("actions","");
     el("guide").hidden = true;
     clearTimeout(ageTimer);
@@ -198,6 +219,7 @@
   }
   function render(next) {
     try {
+      connected=true;
       renderSnapshot(next);
     } catch (error) {
       console.error("盘中助手显示异常", error);
@@ -209,9 +231,9 @@
     if (!panel) return;
     panel.hidden=!b || c.account_id!==selected();
     if (panel.hidden) return;
-    const running=b.enabled && c.enabled && next.active && c.mode==="auto";
+    const running=b.enabled && c.enabled && next.active && next.calendar_ready!==false && c.mode==="auto";
     const mode=!b.enabled ? "未开启新仓" : !running ? "随工作台暂停" :
-      b.paused ? b.note+" · 仅研究" : next.phase!=="live" ? "休市待机" : b.stale?.length ? "持仓报价待核" : b.note;
+      b.paused ? b.note+" · 仅研究" : next.phase!=="live" ? activity(next)[1] : b.stale?.length ? "持仓报价待核" : "正在运行 · "+b.note;
     const scope=c.pool_id==="ashare_core"?"股票":c.pool_id==="etf_core"?"ETF":"股票 + ETF";
     el("pilot-state").textContent=scope+" · "+mode+(b.nav!=null ?
       " · 权益 ¥"+money(b.nav)+" · 今日 "+(b.today>0?"+":"")+money(b.today)+" 元 · "+b.trades+" 笔" : "");
@@ -309,10 +331,12 @@
     try { window.shortDesk?.render(next); }
     catch (error) { console.error("短线观察显示失败",error); }
     controls();
-    const status = !c.enabled ? "未启动" : (next.active ? "已启动" : "等待工作台连接") + " · #" + c.account_id + " " + modes[c.mode];
-    el("status").textContent = status + " · " + (next.calendar_ready === false ? "当年交易日历未更新，暂停运行" : phases[next.phase]) + "（北京）";
+    const [tone,phase]=activity(next);
+    el("status").dataset.state=el("dock").dataset.state=tone;
+    const mode="#"+c.account_id+" "+modes[c.mode];
+    el("status").textContent = c.enabled ? (tone==="wait"?"":"已启动 · ")+mode+" · "+phase+"（北京时间）" : phase;
     el("dock").hidden = !c.enabled;
-    el("open").textContent = "#" + c.account_id + " · " + modes[c.mode] + (next.active ? "" : " · 暂停");
+    el("open").textContent = mode+" · "+phase;
     const alerts=[];
     for (const job of Object.keys(jobs)) {
       const run = next.updates.find(x => x.job === job);
@@ -368,18 +392,20 @@
       const result = await api(show ? "?guide=true" : "");
       if (request === sequence) {
         requestedAt = start;
+        const recovered = !connected && Boolean(data);
         render(result);
+        if (connected && recovered) window.quantHub?.resumeScreens?.();
       }
     } catch {
       if (request === sequence) {
-        hideAdvice("状态未知，请核对服务连接");
+        hideAdvice("连接异常 · 运行状态待确认，正在自动重连");
       }
     } finally {
-      if (request === sequence) timer = setTimeout(refresh, data?.config.enabled ? 8000 : 25000);
+      if (request === sequence) timer = setTimeout(refresh, !connected ? 5000 : data?.config.enabled ? 8000 : 25000);
     }
   }
   async function act(action, emergency = false) {
-    if (stopping || (busy && !emergency)) return;
+    if (stopping || ((!connected || busy) && !emergency)) return;
     if (emergency) stopping = true;
     else busy = true;
     const request = ++sequence;

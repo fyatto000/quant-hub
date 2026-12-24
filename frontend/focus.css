@@ -204,3 +204,23 @@ body:has(#tab-alpha.active) .evo-launch {display:none}
 #watch-tools .focus-actions{margin-top:0}
 @media(max-width:950px){.p31-charts{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:560px){.p31-order .paper-form-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.p31-trade-actions button{flex:1 1 140px}.p31-pilot-bar h4{flex-basis:100%}}
+
+/* The server confirms the mode. Gold is standby, green is a live session. */
+#day-status[data-state],#day-dock[data-state] #day-open{
+  display:inline-flex;align-items:center;gap:8px;font-weight:600;color:var(--mode-color,#c0b6a5)
+}
+#day-status[data-state]{font-size:13px;margin-top:4px}
+:is(#day-status,#day-dock)[data-state=live]{--mode-color:#61dfbc}
+:is(#day-status,#day-dock)[data-state=standby]{--mode-color:#f1d28b}
+:is(#day-status,#day-dock)[data-state=wait]{--mode-color:#ffab86}
+#day-status[data-state]::before,#day-dock[data-state] #day-open::before{
+  content:"";flex:none;width:7px;height:7px;border-radius:50%;background:currentColor;
+  box-shadow:0 0 9px currentColor
+}
+#day-panel:has(#day-status[data-state=live]) #day-auto[aria-pressed=true]{
+  background:#13362d;color:#86f1cd;border-color:#338466;box-shadow:0 0 12px #53d9ad19
+}
+#cond-speed-badge[data-retry],#quant-status[data-retry]{
+  color:#ffda92;background:#352b18;border-color:#745928
+}
+#quant-status[data-retry]{padding:3px 8px;border-radius:6px}
