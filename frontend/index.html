@@ -1700,14 +1700,34 @@
       </div>
       </details>
       <details class="focus-fold" id="settings-backup">
-        <summary>备份与下载</summary>
+        <summary>网络模式、备份与存储维护</summary>
+      <div class="settings-section" style="margin-bottom:10px;">
+        <div class="settings-section-head">
+          <strong>🌐 数据源网络模式（解决全局代理超时）</strong>
+          <span id="network-mode-status" class="muted">切换后即时生效并持久化</span>
+        </div>
+        <div class="setting-row">
+          <div>
+            <strong>行情与板块路由策略</strong>
+            <div class="muted">开启 TUN/全局海外代理时选「海外代理优先」，可跳过国内超时源直接走 Yahoo/TradingView</div>
+          </div>
+          <select id="opt-network-mode">
+            <option value="auto" selected>智能自动（默认均衡）</option>
+            <option value="overseas_proxy">海外代理优先（TUN/全局代理极速）</option>
+            <option value="domestic">国内直连优先（腾讯/新浪/东财）</option>
+          </select>
+        </div>
+      </div>
       <div class="settings-section">
         <div class="settings-section-head">
-          <strong>💾 SQLite 一键热备份与下载</strong>
-          <button id="btn-backup-now" class="btn btn-amber btn-xs" type="button">💾 立即热备份并生成快照</button>
+          <strong>💾 SQLite 一键热备份与存储清理</strong>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button id="btn-storage-prune" class="btn btn-secondary btn-xs" type="button">🧹 清理冗余备份与过期日志</button>
+            <button id="btn-backup-now" class="btn btn-amber btn-xs" type="button">💾 立即热备份并生成快照</button>
+          </div>
         </div>
         <div class="muted" style="margin-bottom:6px;line-height:1.5;">
-          备份内容：<b>quant_hub.db</b>（自选标的、K线预测与复盘台账、因子库、模拟盘持仓订单、情绪梯队、Meta-Alpha 5维权重与事件库），采用 WAL 在线热备份技术，自动保留最近 20 份；<b>不含</b> API Key 密钥文件与公开历史行情缓存。
+          备份内容：<b>quant_hub.db</b>（自选标的、K线预测与复盘台账、因子库、模拟盘持仓订单、情绪梯队、Meta-Alpha 5维权重与事件库），采用 WAL 在线热备份技术，自动保留最近 14 份并清理 30 天前盘中日志；<b>不含</b> API Key 密钥文件与公开历史行情缓存。
         </div>
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
           <span id="backup-dir-hint" class="muted">备份目录：加载中...</span>
@@ -1856,7 +1876,8 @@
       </main>
     </div>
   </dialog>
-  <script src="/static/app.js?v=p31-reconnect"></script>
+  <script src="/static/app.js?v=p31-opt1"></script>
+  <script src="/static/settings.js?v=p31-opt1"></script>
   <script src="/static/boards.js?v=board-k1"></script>
   <script src="/static/evolution.js?v=compact3"></script>
   <script src="/static/trade-reference.js?v=desk1"></script>

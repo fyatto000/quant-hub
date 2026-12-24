@@ -1091,6 +1091,37 @@ def mark_to_market(
     }
 
 
+def _get_recent_ai_signals(symbols: list[str], as_of_date: str) -> dict[str, dict[str, Any]]:
+    """Read recent unsettled TradingAgents-AI / P16-DeepSeek signals within 3 calendar days for soft sizing alignment."""
+    if not symbols or not as_of_date:
+        return {}
+    try:
+        cutoff = (datetime.strptime(as_of_date[:10], "%Y-%m-%d") - timedelta(days=3)).strftime("%Y-%m-%d")
+        placeholders = ",".join("?" for _ in symbols)
+        with _connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT symbol, base_date, horizon_days, direction, expected_return_pct, up_probability, source_engine
+                FROM predictions
+                WHERE symbol IN ({placeholders})
+                  AND status = 'pending'
+                  AND base_date >= ? AND base_date <= ?
+                  AND source_engine IN ('TradingAgents-AI', 'P16-DeepSeek', 'TradingAgents+Kronos')
+                ORDER BY base_date DESC, id DESC
+                """,
+                (*symbols, cutoff, as_of_date[:10]),
+            ).fetchall()
+    except Exception:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        sym = r["symbol"]
+        if sym in out:
+            continue
+        out[sym] = dict(r)
+    return out
+
+
 def entry_levels(px, is_etf, policy):
     """Use the very same exit references for a watch card and a simulated order."""
     stop = min(policy.stop_loss_pct, policy.etf_stop_loss_pct) if is_etf else policy.stop_loss_pct
@@ -1508,6 +1539,7 @@ def run_auto_quant_rebalance(
     buy_plan: list[dict[str, Any]] = []
     risk["max_roundtrip_bps"] = acc["max_roundtrip_bps"]
     risk["cost_rejections"] = []
+    ai_sigs = _get_recent_ai_signals([c["canonical_key"] for c in candidates], expected_td) if candidates else {}
     rem_budget = buy_budget
     slots = min(len(candidates), top_n)
     for pick in candidates:
@@ -1524,6 +1556,17 @@ def run_auto_quant_rebalance(
         single_cap_left = max(0.0, equity * (max_single_pct * 0.92 / 100.0) - existing_mv)
         msig = sym_meta_sigs.get(sym)
         boost_mult = 1.15 if (meta_gate.get("active") and msig and msig.get("gate_action") == "boost_buy") else 1.0
+        aisig = ai_sigs.get(sym)
+        ai_tag = ""
+        if aisig:
+            ai_dir = str(aisig.get("direction") or "")
+            ai_prob = aisig.get("up_probability")
+            if ai_dir == "bullish" and (ai_prob is None or float(ai_prob) >= 0.60):
+                boost_mult = min(1.20, boost_mult * 1.08)
+                ai_tag = f" · AI研判看多({aisig.get('source_engine')})"
+            elif ai_dir == "bearish" and (ai_prob is None or float(ai_prob) <= 0.38):
+                boost_mult = max(0.75, boost_mult * 0.82)
+                ai_tag = f" · AI研判谨慎缩仓({aisig.get('source_engine')})"
         group = groups[sym]
         remaining_sector = max(0., sector_cap - by_group[group])
         vol_scale = min(1., risk["target_vol_pct"] / pick["ann_vol_20d_pct"])
@@ -1587,7 +1630,7 @@ def run_auto_quant_rebalance(
                 "ret_5d_pct": pick.get("ret_5d_pct"),
                 "stop_loss_price": sl_px,
                 "take_profit_price": tp_px,
-                "reason": f"{strategy_label}排名 #{pick['rank']}（评分 {pick['score']} · 5日 {float(pick.get('ret_5d_pct') or 0):+.2f}%{meta_tag}） · {group} · 波动缩放 {vol_scale:.0%}",
+                "reason": f"{strategy_label}排名 #{pick['rank']}（评分 {pick['score']} · 5日 {float(pick.get('ret_5d_pct') or 0):+.2f}%{meta_tag}{ai_tag}） · {group} · 波动缩放 {vol_scale:.0%}",
             }
         )
 

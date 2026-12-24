@@ -30,12 +30,20 @@ LOG = logging.getLogger(__name__)
 def _get(url):
     if url != INDEX and not LINK.fullmatch(url) and not re.fullmatch(re.escape(MONTH)+r"20\d\d-\d\d", url):
         raise ValueError("非交易所公告地址")
-    with httpx.Client(timeout=12, headers={"User-Agent":"Mozilla/5.0","Referer":url.split("/api/")[0]}) as client:
-        response = client.get(url)
-        response.raise_for_status()
-        if len(response.content) > 2_000_000:
-            raise ValueError("公告体积异常")
-        return response.content.decode("utf-8-sig")
+    headers = {"User-Agent": "Mozilla/5.0", "Referer": url.split("/api/")[0]}
+    last_exc = None
+    for trust_env in (False, True):
+        try:
+            with httpx.Client(timeout=10, trust_env=trust_env, headers=headers) as client:
+                response = client.get(url)
+                response.raise_for_status()
+                if len(response.content) > 2_000_000:
+                    raise ValueError("公告体积异常")
+                return response.content.decode("utf-8-sig")
+        except httpx.HTTPError as exc:
+            last_exc = exc
+            continue
+    raise last_exc
 
 
 def _index(html):
@@ -209,7 +217,12 @@ def refresh(force=False):
             message = "沪深两所逐日一致" + ("，次年公告待发布" if now.year+1 not in docs else "")
             success = True
         except Exception as exc:
-            message = str(exc)[:125] if isinstance(exc,ValueError) else f"交易所访问异常（{type(exc).__name__}）"
+            if isinstance(exc, ValueError):
+                message = str(exc)[:125]
+            elif isinstance(exc, httpx.ConnectError):
+                message = "交易所直连受代理/网络阻断（ConnectError），已沿用内置已核实日历"
+            else:
+                message = f"交易所访问异常（{type(exc).__name__}）"
             success = False
         stamp = now.isoformat(timespec="microseconds")
         delay = 60 if not success else 360 if now.month>=11 or now.year not in tc.CLOSURES else 720

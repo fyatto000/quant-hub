@@ -634,7 +634,7 @@ def get_review_summary(
         else _agg_review_bucket([], "--", 0)
     )
     if latest_td:
-        wk_cutoff = (pd.Timestamp(latest_td) - pd.Timedelta(days=6)).strftime("%Y-%m-%d")
+        wk_cutoff = (datetime.strptime(latest_td[:10], "%Y-%m-%d") - timedelta(days=6)).strftime("%Y-%m-%d")
         wk_rows = [r for r in all_settled if str(r.get("target_date") or "")[:10] >= wk_cutoff]
         wk_pend = sum(
             1 for r in scoped_rows if r["status"] == "pending" and str(r.get("target_date") or "")[:10] >= wk_cutoff

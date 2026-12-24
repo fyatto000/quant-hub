@@ -96,6 +96,7 @@ from .system_ops import (
     get_llm_config_masked,
     get_scheduler_config,
     list_db_backups,
+    prune_storage,
     resolve_backup_path,
     run_after_close_pipeline,
     save_llm_config,
@@ -1514,7 +1515,30 @@ def system_overview():
         "backups": list_db_backups(),
         "backup_dir": str(BACKUP_DIR),
         "llm_config": get_llm_config_masked(),
+        "network_mode": provider_registry.get_network_mode(),
     }
+
+
+class NetworkModeRequest(BaseModel):
+    mode: Literal["auto", "domestic", "overseas_proxy"]
+
+
+@app.get("/api/system/network-mode")
+def system_get_network_mode():
+    return {"network_mode": provider_registry.get_network_mode()}
+
+
+@app.post("/api/system/network-mode")
+def system_set_network_mode(req: NetworkModeRequest):
+    try:
+        return provider_registry.set_network_mode(req.mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/system/maintenance/prune")
+async def system_prune_storage():
+    return await asyncio.to_thread(prune_storage)
 
 
 def _workbench_only(request: Request):

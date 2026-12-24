@@ -1644,22 +1644,24 @@ def search_ashare_symbols(query: str, limit: int = 10, allow_ai: bool = False, *
     for _, item in local_hits:
         _add_match(item)
 
-    # 2. Eastmoney Suggest API (fast timeout so Global TUN mode never stalls search autocomplete)
-    try:
-        with httpx.Client(trust_env=False, timeout=1.8, headers=_EM_HEADERS) as client:
-            resp = client.get(
-                "https://searchapi.eastmoney.com/api/suggest/get",
-                params={
-                    "input": q,
-                    "type": "14",
-                    "token": "D43BF722C8E33BDC906FB84D85E326E8",
-                    "count": str(max(1, min(limit * 2, 24))),
-                },
-            )
-            resp.raise_for_status()
-            rows = resp.json().get("QuotationCodeTable", {}).get("Data") or []
-    except Exception:
-        rows = []
+    # 2. Eastmoney Suggest API (skipped in overseas_proxy mode to avoid guaranteed timeout)
+    rows = []
+    if provider_registry.get_network_mode() != "overseas_proxy":
+        try:
+            with httpx.Client(trust_env=False, timeout=1.8, headers=_EM_HEADERS) as client:
+                resp = client.get(
+                    "https://searchapi.eastmoney.com/api/suggest/get",
+                    params={
+                        "input": q,
+                        "type": "14",
+                        "token": "D43BF722C8E33BDC906FB84D85E326E8",
+                        "count": str(max(1, min(limit * 2, 24))),
+                    },
+                )
+                resp.raise_for_status()
+                rows = resp.json().get("QuotationCodeTable", {}).get("Data") or []
+        except Exception:
+            rows = []
 
     # 2b. Overseas TradingView search fallback when Eastmoney is unreachable (e.g. Global TUN proxy)
     if not rows and len(matches) < limit and not is_digits:

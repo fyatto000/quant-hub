@@ -386,13 +386,30 @@ def sync_pool_fundamentals(
         )
 
     if new_rows:
+        def _safe_concat(frames: list[pd.DataFrame]) -> pd.DataFrame:
+            non_empty = [f for f in frames if isinstance(f, pd.DataFrame) and not f.empty]
+            if not non_empty:
+                return pd.DataFrame()
+            if len(non_empty) == 1:
+                return non_empty[0].reset_index(drop=True)
+            all_cols = list(dict.fromkeys(col for f in non_empty for col in f.columns))
+            cleaned = [f.dropna(axis=1, how="all") for f in non_empty]
+            cleaned = [f for f in cleaned if not f.empty and len(f.columns) > 0]
+            if not cleaned:
+                return pd.DataFrame(columns=all_cols)
+            out = pd.concat(cleaned, ignore_index=True)
+            for col in all_cols:
+                if col not in out.columns:
+                    out[col] = None
+            return out[all_cols]
+
         new_df = pd.DataFrame(new_rows)
         updated_keys = {r["symbol"] for r in new_rows}
         with _FUND_LOCK:
             cur_df = _read_raw_fundamentals(store_path=store_path)
             if not cur_df.empty:
                 unchanged = cur_df[~cur_df["symbol"].isin(updated_keys)]
-                merged_df = pd.concat([unchanged, new_df], ignore_index=True)
+                merged_df = _safe_concat([unchanged, new_df])
             else:
                 merged_df = new_df
             merged_df = merged_df.sort_values("symbol").reset_index(drop=True)
@@ -400,7 +417,7 @@ def sync_pool_fundamentals(
             history = _read_raw_fundamentals(history_path)
             if history_path.exists() and history.empty:
                 raise RuntimeError("历史基本面快照不可读，已保留原文件")
-            snapshots = pd.concat([x for x in (history, cur_df, new_df) if not x.empty], ignore_index=True)
+            snapshots = _safe_concat([history, cur_df, new_df])
             snapshots = snapshots.drop_duplicates(["symbol", "updated_ts"], keep="last")
             _write_fundamentals_atomic(snapshots, store_path=history_path)
             _write_fundamentals_atomic(merged_df, store_path=store_path)

@@ -90,6 +90,7 @@ class DataProviderRegistry:
         self.config_path = config_path
         self._ohlcv: dict[str, OHLCVProvider] = {}
         self._fundamental: dict[str, FundamentalProvider] = {}
+        self._network_mode: str = "auto"
         self._overrides: dict[str, dict[str, dict[str, Any]]] = self._load_overrides()
 
     def _load_overrides(self) -> dict[str, dict[str, dict[str, Any]]]:
@@ -98,6 +99,9 @@ class DataProviderRegistry:
         try:
             data = json.loads(self.config_path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
+                nm = data.get("network_mode")
+                if nm in ("auto", "domestic", "overseas_proxy"):
+                    self._network_mode = nm
                 return {
                     "ohlcv": data.get("ohlcv") if isinstance(data.get("ohlcv"), dict) else {},
                     "fundamental": data.get("fundamental") if isinstance(data.get("fundamental"), dict) else {},
@@ -108,6 +112,7 @@ class DataProviderRegistry:
 
     def _save_overrides_locked(self) -> None:
         payload = {
+            "network_mode": self._network_mode,
             "ohlcv": {
                 pid: {"enabled": bool(p.enabled), "priority": int(p.priority)}
                 for pid, p in self._ohlcv.items()
@@ -162,6 +167,33 @@ class DataProviderRegistry:
         with self._lock:
             p = self._ohlcv.get(provider_id)
             return bool(p and p.enabled and time.time() >= p.cooldown_until)
+
+    def get_network_mode(self) -> str:
+        with self._lock:
+            return self._network_mode
+
+    def set_network_mode(self, mode: str) -> dict[str, Any]:
+        if mode not in ("auto", "domestic", "overseas_proxy"):
+            raise ValueError("网络模式仅支持 auto / domestic / overseas_proxy")
+        priority_presets = {
+            "overseas_proxy": {"yfinance": 95, "tencent": 30, "sina": 25, "akshare_em": 10, "tdx": 5},
+            "domestic": {"tencent": 85, "sina": 75, "akshare_em": 65, "yfinance": 25, "tdx": 15},
+            "auto": {"tencent": 60, "yfinance": 50, "sina": 40, "akshare_em": 30, "tdx": 5},
+        }
+        with self._lock:
+            self._network_mode = mode
+            preset = priority_presets[mode]
+            for pid, prio in preset.items():
+                if pid in self._ohlcv:
+                    self._ohlcv[pid].priority = prio
+                    if pid == "yfinance" and mode == "overseas_proxy":
+                        self._ohlcv[pid].enabled = True
+                    self._overrides.setdefault("ohlcv", {})[pid] = {
+                        "enabled": self._ohlcv[pid].enabled,
+                        "priority": self._ohlcv[pid].priority,
+                    }
+            self._save_overrides_locked()
+        return {"network_mode": mode, "providers": self.list_providers()}
 
     def set_ohlcv_mode(self, mode):
         if mode not in ("domestic", "overseas", "mixed"):

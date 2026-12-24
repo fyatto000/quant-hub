@@ -10,7 +10,7 @@ import threading
 from contextlib import closing, contextmanager
 from time import perf_counter
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +25,7 @@ from .sentiment_service import fetch_and_save_daily_sentiment
 
 BACKUP_DIR = DATA_DIR / "backups"
 BACKUP_NAME_RE = re.compile(r"^quant_hub_[0-9_a-zA-Z-]+\.db$")
-MAX_BACKUPS = 20
+MAX_BACKUPS = 14
 
 TAURIC_DIR = Path.home() / ".tauric" / "tradingagents"
 TAURIC_CONFIG_FILE = TAURIC_DIR / "config.json"
@@ -162,6 +162,11 @@ def create_db_backup(tag: str = "manual") -> dict[str, Any]:
         except OSError:
             pass
 
+    try:
+        prune_storage(keep_backups=MAX_BACKUPS)
+    except Exception:
+        pass
+
     size_kb = round(target_path.stat().st_size / 1024, 1) if target_path.exists() else 0.0
     return {
         "filename": filename,
@@ -169,6 +174,50 @@ def create_db_backup(tag: str = "manual") -> dict[str, Any]:
         "size_kb": size_kb,
         "created_at": now.isoformat(timespec="seconds"),
         "backup_dir": str(BACKUP_DIR),
+    }
+
+
+def prune_storage(
+    keep_backups: int = MAX_BACKUPS,
+    keep_intraday_days: int = 30,
+) -> dict[str, Any]:
+    """Prune old SQLite hot backups and aged intraday_runs rows, then run PRAGMA optimize."""
+    keep_backups = max(3, min(int(keep_backups), 50))
+    keep_intraday_days = max(7, min(int(keep_intraday_days), 365))
+    removed_backups = 0
+    reclaimed_bytes = 0
+    if BACKUP_DIR.exists():
+        snapshots = sorted(
+            [p for p in BACKUP_DIR.glob("quant_hub_*.db") if p.is_file() and BACKUP_NAME_RE.match(p.name)],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for stale in snapshots[keep_backups:]:
+            try:
+                reclaimed_bytes += stale.stat().st_size
+                stale.unlink()
+                removed_backups += 1
+            except OSError:
+                pass
+
+    pruned_intraday = 0
+    cutoff_day = (datetime.now(CST) - timedelta(days=keep_intraday_days)).strftime("%Y-%m-%d")
+    with closing(_connect()) as conn, conn:
+        has_intraday = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='intraday_runs'"
+        ).fetchone()
+        if has_intraday:
+            cur = conn.execute("DELETE FROM intraday_runs WHERE day < ?", (cutoff_day,))
+            pruned_intraday = int(cur.rowcount or 0)
+        conn.execute("PRAGMA optimize")
+
+    return {
+        "removed_backups": removed_backups,
+        "reclaimed_kb": round(reclaimed_bytes / 1024.0, 1),
+        "pruned_intraday_runs": pruned_intraday,
+        "keep_backups": keep_backups,
+        "keep_intraday_days": keep_intraday_days,
+        "backups": list_db_backups(),
     }
 
 

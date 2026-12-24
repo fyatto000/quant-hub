@@ -477,17 +477,28 @@ def _batch_tradingview(symbols):
     return out
 
 
+def _is_overseas_proxy_mode() -> bool:
+    try:
+        from .data_providers import provider_registry
+        return provider_registry.get_network_mode() == "overseas_proxy"
+    except Exception:
+        return False
+
+
 def _snapshot(code, board):
     symbols = board["members"]
     quotes = {}
     tc_count = 0
     tv_count = 0
-    with httpx.Client(trust_env=False, timeout=3.5, headers={"User-Agent": "Mozilla/5.0"}) as client:
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            line = pool.submit(_intraday, client, code, board["name"])
-            batches = [symbols[i:i+70] for i in range(0, len(symbols), 70)]
-            for batch in pool.map(lambda group: _batch(client, group), batches):
-                quotes.update(batch)
+    trend_val = None
+    if not _is_overseas_proxy_mode():
+        with httpx.Client(trust_env=False, timeout=3.5, headers={"User-Agent": "Mozilla/5.0"}) as client:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                line = pool.submit(_intraday, client, code, board["name"])
+                batches = [symbols[i:i+70] for i in range(0, len(symbols), 70)]
+                for batch in pool.map(lambda group: _batch(client, group), batches):
+                    quotes.update(batch)
+            trend_val = line.result()
     tc_count = len(quotes)
     session = latest_session(datetime.now(CST)).isoformat()
     missing = [s for s in symbols if quotes.get(s, {}).get("stamp", "")[:10] != session]
@@ -503,7 +514,7 @@ def _snapshot(code, board):
         q_source = "TradingView海外备源"
     else:
         q_source = "腾讯行情"
-    return dict(ts=time.time(), quotes=quotes, trend=line.result(), quote_source=q_source, verified_stamps=True)
+    return dict(ts=time.time(), quotes=quotes, trend=trend_val, quote_source=q_source, verified_stamps=True)
 
 
 def index_trend(code, refresh=False):
@@ -787,12 +798,13 @@ def board_daily_history(code: str, days: int = 180, force: bool = False) -> dict
 
     bars = None
     data_source = ""
-    bk_code = _resolve_em_bk_code(clean_code, board["name"])
-    if bk_code:
-        bars = _fetch_em_board_kline(bk_code, days)
-        if bars:
-            basis = {"kind": "index", "code": bk_code}
-            data_source = f"东方财富板块指数 ({bk_code})"
+    if not _is_overseas_proxy_mode():
+        bk_code = _resolve_em_bk_code(clean_code, board["name"])
+        if bk_code:
+            bars = _fetch_em_board_kline(bk_code, days)
+            if bars:
+                basis = {"kind": "index", "code": bk_code}
+                data_source = f"东方财富板块指数 ({bk_code})"
 
     if not bars and members:
         # Sort by latest cached turnover if available so top liquid leaders represent the board

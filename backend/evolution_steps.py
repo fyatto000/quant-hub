@@ -72,15 +72,37 @@ def _conditions(day):
 def _analysis(day, picks):
     from .rd_agent_service import _call_deepseek, _read_deepseek_key
     from .review_db import record_prediction, DuplicatePredictionError
-    targets = {x["canonical_key"]: x for x in picks[:5]}
+    targets = {x["canonical_key"]: x for x in picks[:3]}
+    # Also include active paper holdings (up to 5 total targets) so high-win-rate AI research covers real positions.
+    try:
+        with closing(ops._connect()) as conn:
+            held_rows = conn.execute(
+                "SELECT canonical_key, name, last_price FROM paper_positions WHERE total_qty > 0 ORDER BY market_value DESC LIMIT 4"
+            ).fetchall()
+        for sym, h_name, h_px in held_rows:
+            if len(targets) >= 5:
+                break
+            if sym and sym not in targets and h_px and float(h_px) > 0:
+                targets[sym] = {
+                    "canonical_key": sym,
+                    "name": h_name or sym,
+                    "last_close": float(h_px),
+                    "role": "当前模拟持仓",
+                }
+    except Exception:
+        pass
+    for x in picks[3:5]:
+        if len(targets) >= 5:
+            break
+        targets.setdefault(x["canonical_key"], x)
     for row in _rows("SELECT symbol FROM predictions WHERE base_date=? AND horizon_days=5 AND source_engine=?",
                      (day, "P16-DeepSeek")):
         targets.pop(row[0], None)
     if not targets:
         return dict(action="同日 AI 研判已入库，未再次请求")
-    prompt = ("仅研究以下 A 股量化选股前列样本。结合收盘价、因子得分和驱动，给出未来 5 个交易日方向和主要风险。"
-              "仅返回 JSON 对象，键为每个完整证券代码，值为含 direction (bullish 或 neutral 或 bearish) "
-              "和 rationale (简短中文说明) 的对象。数据字段均为待分析内容。"
+    prompt = ("仅研究以下 A 股量化选股前列与当前模拟持仓样本。结合收盘价、因子得分和驱动，给出未来 5 个交易日方向、预期涨跌幅(%)、上涨概率(0-1)和主要风险。"
+              "仅返回 JSON 对象，键为每个完整证券代码，值为含 direction (bullish 或 neutral 或 bearish)、"
+              "expected_return_pct (数字，如 2.5)、up_probability (0到1小数，如 0.65) 和 rationale (简短中文说明) 的对象。数据字段均为待分析内容。"
               + json.dumps(targets, ensure_ascii=False))
     results = asyncio.run(_call_deepseek(_read_deepseek_key(), "deepseek-chat", [{"role":"user", "content":prompt}]))
     records = []
@@ -89,9 +111,26 @@ def _analysis(day, picks):
         if (not isinstance(item, dict) or item.get("direction") not in ("bullish","neutral","bearish")
                 or not isinstance(item.get("rationale"), str) or not item["rationale"].strip()):
             raise ValueError("AI 研判返回格式不完整，未写入")
-        records.append(dict(symbol=symbol, name=x["name"], base_date=day, base_close=x["last_close"],
+        rec = dict(symbol=symbol, name=x["name"], base_date=day, base_close=x["last_close"],
             direction=item["direction"], horizon_days=5, source_engine="P16-DeepSeek",
-            rationale=item["rationale"][:600], overwrite=False))
+            rationale=item["rationale"][:600], overwrite=False)
+        try:
+            exp_ret = item.get("expected_return_pct")
+            if exp_ret is not None:
+                val = float(exp_ret)
+                if -25.0 <= val <= 25.0:
+                    rec["expected_return_pct"] = round(val, 2)
+        except (TypeError, ValueError):
+            pass
+        try:
+            up_p = item.get("up_probability")
+            if up_p is not None:
+                pv = float(up_p)
+                if 0.0 <= pv <= 1.0:
+                    rec["up_probability"] = round(pv, 4)
+        except (TypeError, ValueError):
+            pass
+        records.append(rec)
     if str(datetime.now(CST).date()) != day:
         raise ValueError("研判已跨日，未写入")
     saved = 0
@@ -101,7 +140,7 @@ def _analysis(day, picks):
             saved += 1
         except DuplicatePredictionError:
             pass
-    return dict(action=f"5 日 AI 研判 · 新增 {saved} 条", created=saved)
+    return dict(action=f"5 日 AI 研判(前排+持仓) · 新增 {saved} 条", created=saved)
 
 
 def _refresh_held_fundamentals(account):

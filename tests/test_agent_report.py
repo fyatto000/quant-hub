@@ -91,7 +91,9 @@ class AgentReportTests(unittest.TestCase):
         self.quality.side_effect = None
         self.clock.now.return_value = datetime.fromisoformat("2026-12-30T15:15:00+08:00")
         self.assertEqual(self.post().status_code,400)
-        self.assertEqual(self.post(base_date="2026-12-30",report_text=card(base_date="2026-12-30")).status_code,400)
+        from backend import trading_calendar as tc
+        with patch.dict(tc.CLOSURES, {2026: tc.CLOSURES[2026]}, clear=True):
+            self.assertEqual(self.post(base_date="2026-12-30",report_text=card(base_date="2026-12-30")).status_code,400)
         self.assertEqual(self.records(),[])
 
     def test_chart_uses_only_report_returns_and_exact_horizon(self):

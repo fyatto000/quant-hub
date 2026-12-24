@@ -148,11 +148,13 @@ class StrategyTests(unittest.TestCase):
             load.assert_called_once()
 
     def test_unknown_calendar_and_intraday_do_not_freeze(self):
+        from backend import trading_calendar as tc
         panel = dict(self.panel, dates=pd.DatetimeIndex(["2026-12-31"]))
-        with self.assertRaises(ValueError):
-            lab._track("ashare_peer", 5, panel, self.snapshot, datetime(2026, 12, 31, 14, tzinfo=CST))
-        result = lab._track("ashare_peer", 5, panel, self.snapshot, datetime(2026, 12, 31, 16, tzinfo=CST))
-        self.assertEqual(result["pending"], 0)
+        with patch.dict(tc.CLOSURES, {2026: tc.CLOSURES[2026]}, clear=True):
+            with self.assertRaises(ValueError):
+                lab._track("ashare_peer", 5, panel, self.snapshot, datetime(2026, 12, 31, 14, tzinfo=CST))
+            result = lab._track("ashare_peer", 5, panel, self.snapshot, datetime(2026, 12, 31, 16, tzinfo=CST))
+            self.assertEqual(result["pending"], 0)
 
     def test_holdout_cannot_reselect_losing_candidate(self):
         panel = {"dates": pd.bdate_range("2026-01-01", periods=121)}

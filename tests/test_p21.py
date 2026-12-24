@@ -53,6 +53,7 @@ class Exchange(TestCase):
 
     def test_full_year_live_activation_restore_and_idempotence(self):
         del tc.CLOSURES[2026]
+        tc.CLOSURES.pop(2027, None)
         self.assertFalse(tc.verified_session(date(2026,12,18)))
         ex.refresh()
         self.assertEqual(ex.status()["years"][0]["sessions"],242)
@@ -111,6 +112,21 @@ class Exchange(TestCase):
         tc.CLOSURES[2027]=[(101,103)]
         self.assertTrue(tc.matches_target("2026-12-31",1,"2027-01-04"))
         self.assertEqual(intraday_market.phase(datetime(2027,1,4,10,tzinfo=tc.CST)),"live")
+
+    def test_builtin_2027_official_sse_calendar(self):
+        self.assertIn(2027, tc.CLOSURES)
+        self.assertFalse(tc.verified_session(date(2027, 1, 1)))
+        self.assertTrue(tc.verified_session(date(2027, 1, 4)))
+        self.assertFalse(tc.verified_session(date(2027, 2, 5)))
+        self.assertFalse(tc.verified_session(date(2027, 2, 12)))
+        self.assertTrue(tc.verified_session(date(2027, 2, 15)))
+        self.assertFalse(tc.verified_session(date(2027, 10, 7)))
+        self.assertTrue(tc.verified_session(date(2027, 10, 8)))
+        open_2027 = ex._open_days(2027, [[a, b, ""] for a, b in tc.CLOSURES[2027]])
+        self.assertEqual(len(open_2027), 243)
+        # Cross-year 5-day forecast from 2026-12-25 must succeed cleanly
+        fut = tc.future_sessions("2026-12-25", 5, verified=True)
+        self.assertEqual(str(fut[-1].date()), "2027-01-04")
 
 
 class Diagnostics(TestCase):
