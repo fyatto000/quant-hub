@@ -49,7 +49,7 @@ class CacheTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 hist._validated(case, self.day)
         with patch.object(hist,"_fetch_tencent_ohlcv",return_value=pd.DataFrame()), \
-                patch("akshare.stock_zh_a_hist_sina",return_value=self.frame) as fallback:
+                patch("backend.sina_history_worker.fetch",return_value=self.frame) as fallback:
             data = hist._load("688981",self.day,{"tencent","sina"})
             self.assertEqual(fallback.call_args.kwargs["adjust"], "qfq")
             self.assertEqual(data.provider.unique().tolist(), ["sina"])

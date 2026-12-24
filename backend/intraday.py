@@ -620,6 +620,13 @@ def _overview(guide):
                 state="expired"
             if state in ("running","executing") and elapsed>180:
                 state="interrupted"
+            if job=="minute" and r.get("minute"):
+                audit = c.execute("SELECT value FROM app_meta WHERE key=?",
+                                  ("minute:review:"+str(row["id"]),)).fetchone()
+                if audit:
+                    report = json.loads(audit[0])
+                    if report["day"]==row["day"] and report["mode"]=="post_close_only":
+                        r["minute"]["review"] = {k:report[k] for k in ("added","checked","live","missing")}
             updates.append(dict(id=row["id"], job=job, state=state, stamp=stamp.isoformat(timespec="seconds"),
                 age=max(0, int(elapsed)),
                 minute=r.get("minute",{}), watch=r.get("watch",{}), ideas=r.get("ideas", {}), holdings=r.get("holdings", previous_holdings),

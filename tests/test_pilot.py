@@ -194,7 +194,7 @@ class RecoveryTests(unittest.TestCase):
     def test_reconstruction_never_invents_volume_or_quotes(self):
         slots={T.isoformat():False,(T+timedelta(minutes=1)).isoformat():True}
         raw=dict(date="20261224",data=[f"09{32+i} 10 {v} {v*1000}" for i,v in enumerate([1,2,3,4,4])])
-        with patch.object(gaps,"fetch",side_effect=[raw,None]):
+        with patch.object(gaps,"fetch",side_effect=[raw,None,None]):
             a,b=gaps.restore(None,K,slots,"2026-12-24")
         self.assertEqual(a["bar"]["end"],"09:35")
         self.assertFalse(a["quote_saved"])

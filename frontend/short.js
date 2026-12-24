@@ -166,9 +166,14 @@
       live.textContent=next.config.enabled?"连续交易时段每分钟复核，早盘 10 点前记录入场，全天跟踪退出。":"盘中助手未启动。";
     }
     const scan=next.updates.find(x=>x.job==="minute");
-    if (!scan || scan.state==="running" || scan.id===minuteScan) return;
-    minuteScan=scan.id;
-    const m=scan.minute||{};
+    if (!scan || scan.state==="running") return;
+    const m=scan.minute||{}, review=m.review;
+    const key=scan.id+"/"+(review?.added??"pending");
+    if (key===minuteScan) return;
+    minuteScan=key;
+    const after=review ? `<span>盘后补核 +${review.added} · 合计 ${review.live+review.added}/${review.checked} · 仅研究，不回填信号</span>` : "";
+    const gaps=review?.missing || m.missing || [];
+    const missing=gaps.length ? `<details><summary>待核 ${gaps.length} 只</summary>${gaps.map(esc).join(" · ")}</details>` : "";
     const clock=scan.stamp?.slice(11,16)||"";
     const warming=(clock>="09:30" && clock<"09:34") || (clock>="13:00" && clock<"13:04");
     const quality=m.checked>0 && m.verified===0 ? (warming?"等待连续 4 根已结束的分钟线":"分时行情缺失或未通过核验，本轮暂停生成分时信号"):"";
@@ -177,7 +182,7 @@
       <div class="short-cards">${m.precision.map(x=>`<article><strong>${esc(x.name)}</strong>
       <small>${esc(x.symbol)} · ${esc(x.tag)} · 广度 ${pct(100*x.breadth)}</small>
       <span>${esc(x.reason)}</span></article>`).join("")}</div>`:"";
-    live.innerHTML=`<div class="short-strip"><b>${esc(scan.stamp?.slice(11,19))} 北京 · ${esc(scan.summary)}</b>
+    live.innerHTML=`<div class="short-strip"><b>${esc(scan.stamp?.slice(11,19))} 北京 · ${esc(scan.summary)}</b>${after}${missing}
       <span>${esc(m.source)}</span>${m.confirmation?`<span>分时核验 · ${esc(m.confirmation)}</span>`:""}${quality?`<span>${quality}</span>`:""}</div><div class="short-cards">${(m.cards||[]).map(x=>
       `<article><strong>${esc(x.name)} ${value(x.pct)}</strong><small>${esc(x.symbol)} · ${esc(x.bar)}</small>
       <span>${esc(x.sector)} · ${esc(x.reason)}</span></article>`).join("")}</div>`;

@@ -81,7 +81,7 @@ class MinuteTransportTests(unittest.TestCase):
                 self.assertFalse(info["providers"])
 
     def test_primary_wins_and_no_requests_during_warmup_or_disconnection(self):
-        with patch.object(transport, "_primary", return_value=({"close": 10}, "")) as primary:
+        with patch.object(transport, "_primary", return_value=({"close": 10, "volume":100}, "")) as primary:
             self.assertFalse(transport.confirmations([STOCK], AT.replace(minute=33))[0])
             with patch.object(transport.research_session, "present", return_value=False):
                 self.assertFalse(transport.confirmations([STOCK], AT)[0])

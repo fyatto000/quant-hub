@@ -184,7 +184,7 @@ class MarketQualityTests(unittest.TestCase):
     def test_entire_adjusted_series_fallback(self):
         self.path.unlink()
         with patch.object(rh, "_fetch_tencent_ohlcv", side_effect=TimeoutError), \
-                patch("akshare.stock_zh_a_hist_sina", return_value=self.frame) as sina:
+                patch("backend.sina_history_worker.fetch", return_value=self.frame) as sina:
             data = rh._load(NAME, DAY, {"sina", "tencent"})
             self.assertTrue(data.provider.eq("sina").all())
             self.assertEqual(sina.call_args.kwargs["adjust"], "qfq")

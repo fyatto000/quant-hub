@@ -254,6 +254,6 @@ def collect(cfg,at,*,snapshot=None):
                for k,x in signals.items() if x.get("bar") and x["base"]]
     leaders.sort(key=lambda x:not x["entry"])
     summary = dict(covered=len(rows),verified=len(bars),checked=len(focus),source=source,
-                   confirmation=audit['detail'],regime=regime,accepted=sum(x["entry"] for x in leaders),cards=leaders[:6])
+                   confirmation=audit['detail'],missing=sorted(set(focus)-bars.keys()),regime=regime,accepted=sum(x["entry"] for x in leaders),cards=leaders[:6])
     return dict(summary=f"分钟覆盖 {len(rows)} · 分时核验 {len(bars)}/{len(focus)} · {regime}",
                 minute=summary,orders=[])

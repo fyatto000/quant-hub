@@ -88,9 +88,8 @@ def _source(parsed, day, source):
         return sources.sina(parsed, BARS)
     if source != "sina":
         raise ValueError("不支持的行情源")
-    import akshare as ak
+    from .sina_history_worker import fetch as fetch_sina
     code = ("sh" if parsed.venue == "XSHG" else "sz") + parsed.code
-    fetch_sina = getattr(ak, "stock_zh_a_hist_sina", None) or ak.stock_zh_a_daily
     return fetch_sina(symbol=code, start_date=(day - timedelta(days=1400)).strftime("%Y%m%d"),
                       end_date=day.strftime("%Y%m%d"), adjust="qfq")
 

@@ -2,6 +2,7 @@
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+import hashlib
 import json
 import logging
 import time
@@ -26,7 +27,7 @@ def fetch(client, code, day, provider):
     active(day)
     if not sources.domestic_enabled():
         raise InterruptedError("国内行情已关闭")
-    if provider=="tencent" and not sources.provider_registry.enabled_ohlcv("tencent"):
+    if provider in ("tencent","sina") and not sources.provider_registry.enabled_ohlcv(provider):
         return None
     cache = ROOT/day/"downloads"/(code+"-"+provider+".json")
     compact = day.replace("-","")
@@ -39,6 +40,10 @@ def fetch(client, code, day, provider):
         data = resp.json()["data"][code]["data"]
         if data["date"]!=compact:
             raise ValueError("分时日期不符")
+    elif provider=="sina":
+        data = sources._sina_rows(client,code)
+        if not any(x["day"][:10]==day for x in data):
+            return None
     else:
         loader = sources._cls if provider=="cls" else sources._ths
         data = list(loader(client,code,compact))
@@ -49,7 +54,7 @@ def fetch(client, code, day, provider):
 
 def restore(client, symbol, slots, day):
     code = sources.feed.ticker(symbol)
-    providers = ["tencent","ths"]
+    providers = ["tencent","sina","ths"]
     if sources.feed.asset(symbol)=="stock" and not code.startswith("bj"):
         providers.insert(1,"cls")
     found, inactive = {}, set()
@@ -73,6 +78,8 @@ def restore(client, symbol, slots, day):
                     if end in volumes and volumes[end]==volumes.get(prev):
                         inactive.add(stamp)
                     bar = sources.feed.closed_minutes(raw,at)
+                elif provider=="sina":
+                    bar = sources.sina_bar(raw,at)
                 else:
                     bar = sources.normalize(raw,at)
                 if bar and bar["volume"]>0:
@@ -94,10 +101,9 @@ def reconstruct(day, parent):
         hm = f["stamp"][11:16]
         if hm<"09:34" or "13:00"<=hm<"13:04":
             continue
-        # A missing slot is a frame with candidates but no valid bars. A period
-        # without a workbench has no frozen candidate list and cannot be replayed.
-        if f["signals"] and not any(x.get("bar") for x in f["signals"].values()):
-            for key in f["signals"]:
+        # A partial outage matters too. Only retry the actual missing symbols.
+        for key,item in f["signals"].items():
+            if not item.get("bar"):
                 grouped[key][f["stamp"]] = key in f["quotes"]
     if day!=parent["day"] or shadow_lab._digest(seals)!=parent["tape"]:
         raise ValueError("分钟采集清单与 P25 不符")
@@ -148,7 +154,61 @@ def recover(at):
     return True
 
 
+def review_last(at):
+    """Report recoverable bars separately. Never alter live coverage or replay signals."""
+    from . import intraday
+    day = str(at.date())
+    if at.strftime("%H:%M")<"15:10" or not verified_session(at.date()) or not sources.domestic_enabled():
+        return
+    active(day)
+    with intraday.db() as c:
+        cfg = intraday.config(c)
+        scheduler = c.execute("SELECT value FROM app_meta WHERE key='scheduler_config'").fetchone()
+        opts = json.loads(scheduler[0]) if scheduler else {}
+        if not (cfg["enabled"] and opts.get("enabled") and opts.get("full_evolution")):
+            return
+        run = c.execute("""SELECT id,slot,result FROM intraday_runs WHERE day=? AND job='minute'
+                      AND account_id=? AND revision=? AND state='observed' ORDER BY id DESC LIMIT 1""",
+                      (day,cfg["account_id"],cfg["revision"])).fetchone()
+        if not run:
+            return
+        key = "minute:review:"+str(run[0])
+        summary = json.loads(run[2]).get("minute",{})
+        if (not summary.get("checked") or summary["checked"]==summary.get("verified")
+                or c.execute("SELECT 1 FROM app_meta WHERE key=?",(key,)).fetchone()):
+            return
+    with tape.tape(day) as c:
+        if c is None:
+            return
+        row = c.execute("SELECT frame,universe,hash FROM ticks WHERE slot=?",
+                        ("%02d:%02d" % divmod(run[1],60),)).fetchone()
+        if not row or hashlib.sha256(row[0]+row[1]).hexdigest()!=row[2]:
+            return
+        frame = tape.unpack(row[0])
+    stamp = datetime.fromisoformat(frame["stamp"])
+    signals = frame["signals"]
+    missing = [k for k,x in signals.items() if not x.get("bar")]
+    if (str(stamp.date())!=day or stamp.hour*60+stamp.minute!=run[1]
+            or len(signals)!=summary["checked"] or len(signals)-len(missing)!=summary.get("verified")):
+        return
+    research_session.check_memory("minute_research",after_close=True)
+    bars,audit = sources.confirmations(missing,stamp)
+    active(day)
+    record = dict(day=day,stamp=frame["stamp"],seal=row[2],mode="post_close_only",
+                  checked=len(signals),live=summary["verified"],added=len(bars),bars=bars,
+                  missing=sorted(set(missing)-bars.keys()),audit=audit)
+    with intraday.db(True) as c:
+        if intraday._valid(c,cfg):
+            c.execute("INSERT OR IGNORE INTO app_meta(key,value) VALUES(?,?)",(key,shadow_lab._dump(record)))
+
+
 def run(at):
+    try:
+        review_last(at)
+    except InterruptedError:
+        return
+    except (ValueError,OSError,KeyError,TypeError):
+        LOG.exception("末轮分时补核失败")
     if recover(at):
         from . import pilot_research
         return pilot_research.run(str(at.date()))

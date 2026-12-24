@@ -1341,6 +1341,12 @@ test("P27 renders incomplete ETF coverage, missing offset statistics and isolate
       minute:{checked:4,verified:0}}]});
     assert.ok(el("minute-live").innerHTML.includes(text));
   }
+  const scan={id:15,job:"minute",state:"observed",summary:"分时核验 13/27",minute:{checked:27,verified:13}};
+  context.window.shortDesk.render({...next,updates:[scan]});
+  assert.doesNotMatch(el("minute-live").innerHTML,/盘后补核/);
+  scan.minute.review={added:14,live:13,checked:27,missing:[]};
+  context.window.shortDesk.render({...next,updates:[scan]});
+  assert.match(el("minute-live").innerHTML,/13\/27.*盘后补核.*27\/27.*仅研究/s);
   const original=el("precision-report");
   let writes=0;
   Object.defineProperty(original,"innerHTML",{set(){writes++;}});
