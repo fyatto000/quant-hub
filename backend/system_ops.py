@@ -5,6 +5,7 @@ import copy
 import json
 import os
 import re
+import shutil
 import sqlite3
 import threading
 from contextlib import closing, contextmanager
@@ -16,16 +17,19 @@ from typing import Any
 
 from . import pipeline_audit as audit, research_session
 from .trading_calendar import verified_session as is_session, latest_session
-from .config import DATA_DIR, DB_PATH
+from .config import BACKUP_DIR, BACKUP_ROOT, DATA_DIR, DB_PATH
 from .meta_alpha import evolve_meta_weights
 from .monitor_service import scan_monitor_rules
 from .paper_trading import list_paper_accounts, mark_to_market
 from .review_db import CST, init_db, settle_due_predictions
 from .sentiment_service import fetch_and_save_daily_sentiment
 
-BACKUP_DIR = DATA_DIR / "backups"
 BACKUP_NAME_RE = re.compile(r"^quant_hub_[0-9_a-zA-Z-]+\.db$")
 MAX_BACKUPS = 14
+# Forward ledgers outside the main database. They cannot be rebuilt from market data.
+LEDGERS = ("strategy_lab.db", "shadow_forward.db")
+# Captured intraday records, mirrored only when backups go to another location.
+CAPTURED = (Path("minute"), Path("p30") / "volume")
 
 TAURIC_DIR = Path.home() / ".tauric" / "tradingagents"
 TAURIC_CONFIG_FILE = TAURIC_DIR / "config.json"
@@ -124,6 +128,55 @@ def _write_documents(documents):
 # ---------------------------------------------------------------------------
 
 
+def _snapshot(source: Path, target: Path) -> None:
+    """WAL-safe copy, checked before it takes its final name."""
+    tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex[:6]}.tmp")
+    try:
+        with closing(sqlite3.connect(str(source), timeout=30)) as src, closing(sqlite3.connect(str(tmp))) as dst:
+            src.backup(dst)
+            if dst.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise ValueError(f"备份校验失败: {source.name}")
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _backup_research(stamp: str) -> dict[str, Any]:
+    folder = BACKUP_DIR / "ledgers"
+    folder.mkdir(parents=True, exist_ok=True)
+    saved = []
+    for name in LEDGERS:
+        source = DB_PATH.with_name(name)
+        if not source.exists():
+            continue
+        target = folder / f"{source.stem}_{stamp}.db"
+        _snapshot(source, target)
+        saved.append(target.name)
+        for stale in sorted(folder.glob(f"{source.stem}_*.db"), key=lambda p: p.stat().st_mtime, reverse=True)[MAX_BACKUPS:]:
+            stale.unlink(missing_ok=True)
+
+    mirrored = 0
+    if BACKUP_ROOT:
+        today = datetime.now(CST).strftime("%Y-%m-%d")
+        for relative in CAPTURED:
+            root = DATA_DIR / relative
+            for source in root.rglob("*") if root.exists() else ():
+                if not source.is_file() or source.name.endswith(("-wal", "-shm", ".tmp")):
+                    continue
+                if source.suffix == ".sqlite" and source.stem >= today:
+                    continue  # Today's tape is still being written.
+                target = BACKUP_DIR / "captured" / source.relative_to(DATA_DIR)
+                if target.exists() and target.stat().st_mtime >= source.stat().st_mtime:
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if source.suffix == ".sqlite":
+                    _snapshot(source, target)
+                else:
+                    shutil.copy2(source, target)
+                mirrored += 1
+    return {"ledgers": saved, "mirrored_files": mirrored}
+
+
 def create_db_backup(tag: str = "manual") -> dict[str, Any]:
     """Create a consistent WAL-safe SQLite snapshot via sqlite3.Connection.backup()."""
     init_db()
@@ -150,6 +203,8 @@ def create_db_backup(tag: str = "manual") -> dict[str, Any]:
         if src is not None:
             src.close()
 
+    research = _backup_research(target_path.stem.removeprefix("quant_hub_"))
+
     # Auto-prune older snapshots beyond MAX_BACKUPS
     snapshots = sorted(
         [p for p in BACKUP_DIR.glob("quant_hub_*.db") if p.is_file() and BACKUP_NAME_RE.match(p.name)],
@@ -174,6 +229,7 @@ def create_db_backup(tag: str = "manual") -> dict[str, Any]:
         "size_kb": size_kb,
         "created_at": now.isoformat(timespec="seconds"),
         "backup_dir": str(BACKUP_DIR),
+        **research,
     }
 
 

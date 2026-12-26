@@ -9,6 +9,9 @@ TRADING_AGENTS_CLI = Path(
 FRONTEND_DIR = ROOT_DIR / "frontend"
 DATA_DIR = ROOT_DIR / "data"
 DB_PATH = DATA_DIR / "quant_hub.db"
+# Point this at another disk or a synced folder. Same-disk copies do not survive a disk failure.
+BACKUP_ROOT = os.environ.get("QUANT_HUB_BACKUP_DIR")
+BACKUP_DIR = Path(BACKUP_ROOT) if BACKUP_ROOT else DATA_DIR / "backups"
 OHLCV_CACHE_DIR = DATA_DIR / "ohlcv_cache"
 PARQUET_STORE_PATH = DATA_DIR / "ohlcv_store.parquet"
 FUNDAMENTALS_PARQUET_PATH = DATA_DIR / "fundamentals.parquet"

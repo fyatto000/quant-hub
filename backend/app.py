@@ -8,8 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -139,12 +138,29 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Quant-Hub API", version="0.2.0", lifespan=lifespan)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://127.0.0.1:*", "http://localhost:*", "*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# "testserver" is the TestClient default. It is a bare label that no public site can own.
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "testserver"}
+
+
+def _is_local_request(request: Request) -> bool:
+    """The page is same-origin, so no other website has a reason to reach this server."""
+    if request.url.hostname not in _LOCAL_HOSTS:
+        return False  # DNS rebinding keeps the attacker's Host header.
+    path = request.url.path
+    if path == "/" or path.startswith("/static/"):
+        return True
+    origin = request.headers.get("origin")
+    if origin and origin != str(request.base_url).rstrip("/"):
+        return False
+    # Absent for scripts and MCP clients. "none" is an address typed by the user.
+    return request.headers.get("sec-fetch-site", "none") in ("same-origin", "none")
+
+
+@app.middleware("http")
+async def local_only(request: Request, call_next):
+    if not _is_local_request(request):
+        return JSONResponse(status_code=403, content={"detail": "仅允许本机工作台访问"})
+    return await call_next(request)
 
 
 @app.middleware("http")

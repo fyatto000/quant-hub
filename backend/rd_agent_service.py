@@ -26,13 +26,14 @@ from .factor_engine import (
     LookaheadBiasError,
     get_active_factors,
     list_factors,
+    probe_factor,
     save_factor,
     save_rd_run,
 )
 from .quant_universe import POOLS, load_pool_frames, get_pool_symbols
 from .trading_calendar import CST, latest_session, verified_session as is_session
 from .review_db import get_review_summary, settle_due_predictions
-from .validation_gate import evaluate_validation_gate
+from .gate_policy import evaluate_research_gate
 
 DEEPSEEK_API_URL = "https://api.deepseek.com/v1/chat/completions"
 _ACTIVE_EVOLVE_TASK: str | None = None
@@ -213,7 +214,8 @@ def _format_context_prompt(
   2. 可用列仅限 `df['open']`, `df['high']`, `df['low']`, `df['close']`, `df['volume']`, `df['amount']`；环境中已预置 `pd` 和 `np`。
   3. 严禁写任何 `import` 语句，严禁使用双下划线属性。
   4. **严禁未来函数**：严禁 `.shift(-k)`、`.bfill()`、`fillna(method='bfill')`；**严禁对整列做全局 `df['close'].mean()` 或 `.std()`**，所有统计量必须使用 `.rolling(N, min_periods=...)`、`.ewm(span=N)`、`.pct_change(N)` 或正数 `.shift(k)`。
-  5. 注意除零保护（分母加 `+ 1e-8`）。
+  5. 只能使用常规的 rolling / ewm / shift / pct_change / clip / where / rank 及 np 数学函数；禁止读写文件、`while`、`agg`、`transform`、`pipe`，`apply` 只能直接接 lambda。
+  6. 注意除零保护（分母加 `+ 1e-8`）。
 """
     )
     return "\n".join(parts)
@@ -487,6 +489,8 @@ async def stream_rd_evolution(
 
             for attempt in range(3):
                 try:
+                    if not (_nested or _local):
+                        await asyncio.to_thread(probe_factor, code, max(frames.values(), key=len))
                     metrics, cand_mat = await asyncio.to_thread(
                         evaluate_factor_with_matrix,
                         code,
@@ -578,7 +582,7 @@ async def stream_rd_evolution(
             dsr_p = float(metrics.get("dsr_prob") or 0.0)
             trials_n = int(metrics.get("n_trials") or len(all_factors_snapshot) + 1)
 
-            gate = evaluate_validation_gate(
+            gate = evaluate_research_gate(
                 is_rank_ic=float(metrics.get("is_rank_ic") or 0.0),
                 oos_rank_ic=oos_ic,
                 oos_icir=oos_icir,
@@ -602,7 +606,7 @@ async def stream_rd_evolution(
                 promoted_count += 1
                 feedback = (
                     f"晋升活跃库 [质检 {gate['grade']} 级]：OOS RankIC={oos_ic:+.4f}, ICIR={oos_icir:.2f}, "
-                    f"Holdout 留出 IC={hold_ic:+.4f}(超额{hold_excess:+.1f}%), 排列检验 p={perm_p:.3f}, "
+                    f"Holdout 留出 IC={hold_ic:+.4f}(超额{hold_excess:+.1f}%), 重叠校正 p={perm_p:.3f}, "
                     f"DSR={dsr_p * 100:.0f}%, 最大相关性={max_corr:.2f} (<0.85)。{health_note}"
                 )
             elif gate["grade"] == "C" or gate["passed"]:

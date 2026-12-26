@@ -82,8 +82,8 @@
         ["样本外年化超额", pct(c.excess), "> 0%", c.excess>0],
         ["留出 RankIC", c.holdout_ic, "> 0", c.holdout_ic>0],
         ["留出年化超额", pct(c.holdout_excess), "> −5%", c.holdout_excess>-5],
-        ["排列检验 p", c.p,"≤ 0.10",g?.perm_passed],
-        ["DSR 参考",pct(100*c.dsr),"≥ 50%",g?.dsr_passed]
+        ["重叠校正 p", c.p,"≤ 0.10",g?.perm_passed],
+        ["DSR",pct(100*c.dsr),"≥ 50%",g?.dsr_passed]
       ];
       const cells=g ? rows.map(([label,value,target,pass]) =>
         '<div><span>'+label+'</span><strong class="'+(pass?"met":"miss")+'">'+esc(value)+'</strong><small>'+esc(target)+'</small></div>').join("") : "";
@@ -91,7 +91,7 @@
       html+='<details class="evo-research"><summary>周验证 · 融合 '+esc(c.grade)+' 级 · 留出'+esc(weekly.hold)+
         ' · '+esc(weekly.day)+'</summary><div><p>滚动对照 · '+esc(weekly.selection)+'。预选要求前四轮至少赢三轮，累计领先基准。</p>'+
         '<p>'+(weekly.folds||[]).filter(f=>f.model!=="seed").map(f=>esc(f.label)+" "+esc(f.wins)+"/4").join("　")+'</p>'+
-        '<div class="evo-metrics">'+cells+'</div><p>表内为 B 级要求及 DSR 参考线。'+(c.reasons||[]).map(esc).join(" · ")+'</p>'+
+        '<div class="evo-metrics">'+cells+'</div><p>表内为 B 级要求。'+(c.reasons||[]).map(esc).join(" · ")+'</p>'+
         (risk ? '<h4>留出期仓位回放 · 累计收益 / 最大回撤</h4>'+[["full","原融合"],["half","固定半仓"],["guard","动态控仓"],["stress","控仓双倍成本"]].map(([k,n])=>
           '<p>'+n+'　'+pct(risk[k]?.net)+' / '+pct(risk[k]?.drawdown)+'</p>').join("")+
           '<p>起始日偏移实验中盈利 '+esc(sensitivity?.positive)+' / '+esc(sensitivity?.n)+' 组 · 控仓未达标项 '+(misses.join("、")||"无")+'</p>' : "")+

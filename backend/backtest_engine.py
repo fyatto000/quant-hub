@@ -32,9 +32,9 @@ from .strategy_policy import (
 from .validation_gate import (
     compute_deflated_sharpe,
     compute_fast_rank_ic,
-    evaluate_validation_gate,
     run_permutation_test,
 )
+from .gate_policy import evaluate_research_gate, overlap_p_value
 
 
 def _clean_num(val: Any, digits: int = 4) -> float | None:
@@ -633,9 +633,11 @@ def _evaluate_score_three_vaults(
     )
     perm_res = run_permutation_test(score_df.reindex(oos), panel["net_fwd"].reindex(oos),
                                     split_date, n_perms=n_perms)
+    # The permutation shuffles each day independently and ignores label overlap. Diagnostic only.
+    sig_res = overlap_p_value(valid_ic.reindex(oos), rebalance_days)
     dsr_res = compute_deflated_sharpe(post_is_rets, rebalance_days=rebalance_days, n_trials=n_trials)
 
-    gate = evaluate_validation_gate(
+    gate = evaluate_research_gate(
         is_rank_ic=ic_stats["is_rank_ic"],
         oos_rank_ic=ic_stats["oos_rank_ic"],
         oos_icir=ic_stats["oos_icir"],
@@ -643,7 +645,7 @@ def _evaluate_score_three_vaults(
         holdout_rank_ic=ic_stats["holdout_rank_ic"],
         holdout_icir=ic_stats["holdout_icir"],
         holdout_excess_ann_return_pct=holdout_stats["oos_excess_ann_return_pct"],
-        perm_p_value=perm_res["perm_p_value"],
+        perm_p_value=sig_res["p_value"],
         dsr_prob=dsr_res["dsr_prob"],
         n_trials=dsr_res["n_trials"],
     )
@@ -667,7 +669,9 @@ def _evaluate_score_three_vaults(
             "holdout_excess_ann_return_pct": holdout_stats["oos_excess_ann_return_pct"],
             "holdout_sharpe": holdout_stats["oos_sharpe"],
             "holdout_max_dd_pct": holdout_stats["oos_max_dd_pct"],
-            "perm_p_value": perm_res["perm_p_value"],
+            "perm_p_value": sig_res["p_value"],
+            "perm_p_raw": perm_res["perm_p_value"],
+            "significance": {"method": "newey-west", **sig_res},
             "perm_z_score": perm_res["perm_z_score"],
             "dsr_prob": dsr_res["dsr_prob"],
             "n_trials": dsr_res["n_trials"],

@@ -57,6 +57,21 @@ BLOCKED_NAMES = {
 }
 
 
+# Attribute allowlist. A blocklist cannot work: pandas exposes modules, file readers and writers.
+# agg, transform, pipe, eval and query are left out because they accept method names as strings.
+ALLOWED_ATTRS = frozenset("""
+abs add all any apply arange arctan argmax argmin array asarray astype at bool_ clip columns
+concatenate copy corr count cov cummax cummin cumprod cumsum DataFrame diff div divide dot dropna
+dtype e empty ewm exp expanding expm1 ffill fillna finfo float32 float64 floor full full_like ge gt
+iat idxmax idxmin iloc index inf int32 int64 isfinite isinf isna isnan isnull kurt le len loc log
+log10 log1p log2 lt mask max maximum mean median min minimum mod mul multiply nan nan_to_num
+nanmax nanmean nanmedian nanmin nanpercentile nanquantile nanstd nansum nanvar ndim ne notna
+notnull ones ones_like pct_change percentile pi pow power prod quantile rank replace reset_index
+rolling round sem Series shape shift sign sin cos size skew sqrt square std sub subtract sum tanh
+to_numpy tolist true_divide values var where zeros zeros_like
+""".split())
+
+
 class FactorSecurityError(ValueError):
     """Raised when generated factor code violates AST sandbox rules."""
 
@@ -303,6 +318,10 @@ def validate_factor_ast(code: str) -> None:
                 raise FactorSecurityError(f"禁止访问私有/双下划线属性: {node.attr}")
             if node.attr in ("bfill", "backfill"):
                 raise FactorSecurityError(f"禁止使用未来填充方法: {node.attr}")
+            if node.attr not in ALLOWED_ATTRS:
+                raise FactorSecurityError(f"不在因子可用函数清单内: {node.attr}")
+        if isinstance(node, ast.While):
+            raise FactorSecurityError("禁止使用 while 循环，请改用 rolling / ewm")
         if isinstance(node, ast.Name):
             if node.id.startswith("__") or node.id in BLOCKED_NAMES:
                 raise FactorSecurityError(f"禁止使用受限标识符: {node.id}")
@@ -310,6 +329,8 @@ def validate_factor_ast(code: str) -> None:
             has_fn = True
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             method = node.func.attr
+            if method == "apply" and not (node.args and isinstance(node.args[0], ast.Lambda)):
+                raise FactorSecurityError("apply 的第一个参数必须直接写成 lambda")
             if method == "shift":
                 arg = node.args[0] if node.args else None
                 for kw in node.keywords:
@@ -361,6 +382,40 @@ def execute_factor_safe(code: str, df: pd.DataFrame) -> pd.Series:
 
     ser = ser.replace([np.inf, -np.inf], np.nan)
     return ser
+
+
+def _probe_worker(pipe, code: str, df: pd.DataFrame) -> None:
+    try:
+        execute_factor_safe(code, df)
+        pipe.send(None)
+    except Exception as exc:
+        pipe.send(str(exc)[:300])
+
+
+def probe_factor(code: str, df: pd.DataFrame, timeout_s: float = 30.0) -> None:
+    """Run new model-written code once in a killable process before it reaches the server process."""
+    import multiprocessing as mp
+
+    validate_factor_ast(code)
+    ctx = mp.get_context("spawn")
+    parent, child = ctx.Pipe(duplex=False)
+    proc = ctx.Process(target=_probe_worker, args=(child, code, df), daemon=True)
+    proc.start()
+    child.close()
+    try:
+        if not parent.poll(timeout_s):
+            raise FactorExecutionError(f"因子试运行超过 {timeout_s:.0f} 秒，已终止")
+        try:
+            error = parent.recv()
+        except EOFError as exc:
+            raise FactorExecutionError("因子试运行进程异常退出") from exc
+        if error:
+            raise FactorExecutionError(error)
+    finally:
+        if proc.is_alive():
+            proc.kill()
+        proc.join(5)
+        parent.close()
 
 
 def verify_no_lookahead(code: str, frames: dict[str, pd.DataFrame], cut_bars: int = 10) -> None:

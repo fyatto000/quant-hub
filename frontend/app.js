@@ -3961,7 +3961,7 @@ function drawQuantScreen(data) {
           : "";
         gateEl.innerHTML = `<div><span class="gate-badge grade-${escapeHtml(g.grade)}">质检 ${escapeHtml(g.grade)} 级 · ${g.passed ? "通过防过拟合验证 ✓" : "未通过验证"}</span> 留出超额 <b>${fmtPct(bt.holdout_excess_ann_return_pct)}</b>${reasonTxt}</div>`;
         $("quant-validation").innerHTML = `<div><span>样本内 IC <b>${bt.is_rank_ic ?? "--"}</b> → 样本外 IC <b>${bt.oos_rank_ic ?? "--"}</b> → 留出终审 IC <b>${bt.holdout_rank_ic ?? "--"}</b> (超额 <b>${fmtPct(bt.holdout_excess_ann_return_pct)}</b>)</span></div>
-        <div class="muted">排列检验 p=<b>${bt.perm_p_value ?? "--"}</b> · 缩水夏普 DSR=<b>${bt.dsr_prob !== undefined ? `${(bt.dsr_prob * 100).toFixed(1)}%` : "--"}</b> (已按 ${bt.n_trials ?? 1} 次试错校正)</div>${fusionHtml}${validationHtml(data)}`;
+        <div class="muted">重叠校正 p=<b>${bt.perm_p_value ?? "--"}</b> · 缩水夏普 DSR=<b>${bt.dsr_prob !== undefined ? `${(bt.dsr_prob * 100).toFixed(1)}%` : "--"}</b> (已按 ${bt.n_trials ?? 1} 次试错校正)</div>${fusionHtml}${validationHtml(data)}`;
       }
     }
 
