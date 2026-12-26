@@ -113,8 +113,8 @@ def require_uncontested(name, *days):
             raise ValueError(f"{key} 存在同日多源行情冲突，待重新核对后再锁定或结算")
 
 
-def scheduled():
-    result = inspect(True, reuse=True)
+def scheduled(*, weekend_day=None):
+    result = inspect(True, reuse=True, weekend_day=weekend_day) if weekend_day else inspect(True, reuse=True)
     summary = {key: result[key] for key in ("day", "size", "confirmed", "blocked", "warnings", "single", "mode")}
     summary["issues"] = [{k:r.get(k) for k in ("symbol","name","source","errors","attempts","enabled")}
                          for r in result["rows"] if r["errors"]]
@@ -248,13 +248,18 @@ def _inspect(name, day, now, online, network, checks, enabled=(), reuse=False):
     return row
 
 
-def inspect(online=False, *, reuse=False):
+def inspect(online=False, *, reuse=False, weekend_day=None):
     if not _LOCK.acquire(blocking=False):
         raise ValueError("行情质检进行中，请稍后重试")
     try:
         now = datetime.now(CST)
         day = history.closed_day(now)
-        if online and (day != now.date() or now.strftime("%H:%M") < "15:10"):
+        if weekend_day:
+            from .weekend import guard
+            guard(weekend_day)
+            if str(day) != weekend_day:
+                raise ValueError("质检日期不匹配")
+        elif online and (day != now.date() or now.strftime("%H:%M") < "15:10"):
             raise ValueError("联网核对仅在交易日北京时间 15:10 后进行，避免混用盘中或不同复权日数据")
         try:
             saved = _read()
@@ -271,7 +276,9 @@ def inspect(online=False, *, reuse=False):
         with ThreadPoolExecutor(max_workers=3) as pool:
             rows = list(pool.map(lambda name: _inspect(name, day, now, online, network, checks, enabled, reuse), names))
         if online:
-            if datetime.now(CST).date() != day:
+            if weekend_day:
+                guard(weekend_day)
+            elif datetime.now(CST).date() != day:
                 raise ValueError("核对跨日，未写入本次结果")
             # A failed retry must never erase an already known conflict.
             for row in rows:

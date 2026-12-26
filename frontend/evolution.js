@@ -153,7 +153,8 @@
 
   function render(data) {
     const r=data.report || {}, plan=r.selected || data.plan || [], steps=r.steps || {};
-    const today=date.value===data.today, active=today && data.active;
+    const today=date.value===(data.target||data.today), active=today && data.active;
+    const catchup=r.weekend || (today && data.weekend);
     const count=plan.filter(k=>steps[k]?.ok).length;
     const complete=!!r.finished_at && !r.fail_count;
     const waiting=plan.filter(k=>steps[k]?.blocked_by).length;
@@ -161,14 +162,14 @@
     const title=active||busy ? (r.current?"正在执行 · "+label(r.current):"执行中") :
       r.running ? "已暂停 · 可接续" : complete ? "进化完成" : failed ? "需检查 "+failed+" 项" :
       today?"今日尚未执行":"当日没有全系统进化记录";
-    by("evo-state").textContent=title;
+    by("evo-state").textContent=r.weekend ? ("周末补跑 · "+(complete?"可补项目已完成":title)) : title;
     by("evo-number").textContent= count+" / "+plan.length+" 成功";
     by("evo-bar").max=plan.length || 1;
     by("evo-bar").value=count;
     const info=[r.finished_at && r.finished_at.slice(11,19)+(complete?" 完成":" 本轮结束"),
       r.elapsed_ms!=null && (r.elapsed_ms/1000).toFixed(1)+" 秒",r.reused_count && "沿用 "+r.reused_count+" 项",
       waiting && "等待 "+waiting+" 项",r.retry_at && today && "下次补跑 "+r.retry_at.slice(11,16)].filter(Boolean);
-    by("evo-note").textContent=message || info.join(" · ") || (today?
+    by("evo-note").textContent=message || info.join(" · ") || (r.weekend ? "仅复核已锁定预测与历史收盘数据" : today?
       (data.scheduled?"定时 "+data.time+" · ":"")+"交易日 15:10 后可执行，请保持工作台打开":"请选择其他日期");
     const box=by("evo-list");
     const items=(!today && !r.selected ? [] : plan).map((key,i)=>{
@@ -176,11 +177,11 @@
       const status=running?"执行中":s?.reused && s.ok?"沿用":s?.ok?"完成":s?.blocked_by?"等待":s?.exhausted?"需核对":s?"失败":"待执行";
       const detail=key==="weekly_validation" && s?.ok && !r.p20 && s.summary?.winner==="无胜出策略" ?
         "滚动预选无候选，未进入留出 · 融合评级 "+s.summary.grade : s?.blocked_by?"等待"+s.blocked_by.map(label).join("、"):s?.error||s?.summary?.action||"";
-      const q = key === "market_quality" ? s?.summary : null;
+      const q = key === "market_quality" || key === "settle_review" ? s?.summary : null;
       const issues = (q?.issues || []).map(row => {
         const sources = Object.entries(row.attempts || {}).map(([src,why]) => src + " · " + why);
-        return '<div class="evo-issue"><b>' + esc(row.name+" "+row.symbol) + '</b> ' +
-          esc((row.errors || []).join("、")) + "<br>" +
+        return '<div class="evo-issue"><b>' + esc((row.name||"")+" "+row.symbol) + '</b> ' +
+          esc(row.reason || (row.errors || []).join("、")) + "<br>" +
           esc(sources.join(" ｜ ") || (row.enabled || []).join("、")) + "</div>";
       }).join("");
       const fixes = (q?.recovered || []).slice(0,3).map(row =>
@@ -192,11 +193,13 @@
         <small>${time}</small><strong>${status}</strong></div>`;
     });
     const problems=items.filter((_,i)=>steps[plan[i]] && !steps[plan[i]].ok && !steps[plan[i]].blocked_by);
-    const summary=complete ? "已完成当日流程，可在下方查看每一步结果。" :
+    const summary=r.weekend ? "按 "+esc(r.day)+" 收盘核验，不回填预测、成交或前瞻样本。" : complete ? "已完成当日流程，可在下方查看每一步结果。" :
       active || busy ? "可以关闭报告并继续使用工作台，后台会按顺序执行。" : "";
     const html=problems.join("")+(summary?`<p class="focus-hint">${summary}</p>`:"")+
       (items.length?`<details class="evo-research"><summary>全部步骤 · ${items.length} 项</summary>${items.join("")}</details>`:"")+
-      (r.finished_at?`<details class="evo-research"><summary>研究结果与验证明细</summary>${daily(r)}${diagnostics(r)}</details>`:"");
+      (r.excluded?.length ? '<details class="evo-research"><summary>未回填 · '+r.excluded.length+' 项</summary><p>'+r.excluded.map(k=>esc(label(k))).join("、")+'</p></details>' : "")+
+      (data.original?.selected ? '<details class="evo-research"><summary>原交易日记录</summary>'+data.original.selected.map(k=>'<p>'+esc(label(k))+' · '+esc(data.original.steps?.[k]?.summary?.action || data.original.steps?.[k]?.error || "未完成")+'</p>').join("")+daily(data.original)+diagnostics(data.original)+'</details>' : "")+
+      (r.finished_at && !r.weekend?`<details class="evo-research"><summary>研究结果与验证明细</summary>${daily(r)}${diagnostics(r)}</details>`:"");
     if (box.dataset.lastReport!==html) {
       const expanded=Array.from(box.children,x=>x.tagName==="DETAILS" && x.open);
       const scroll=box.scrollTop;
@@ -205,9 +208,9 @@
       Array.from(box.children).forEach((x,i)=>{if(expanded[i] && x.tagName==="DETAILS") x.open=true;});
       box.scrollTop=scroll;
     }
-    by("evo-mode").textContent=optional(data.options||{}) || "本地研究 · 盘后调仓仅预览";
-    run.disabled=busy || active || !today;
-    run.textContent=active||busy?"执行中":complete?"检查缺口":r.selected?"接续未完成项":"执行今日进化";
+    by("evo-mode").textContent=catchup ? "仅本地研究 · 不交易" : optional(data.options||{}) || "本地研究 · 盘后调仓仅预览";
+    run.disabled=busy || active || !today || (catchup && complete);
+    run.textContent=active||busy?"执行中":catchup?(complete?"无需重复补跑":"补跑 "+data.target):complete?"检查缺口":r.selected?"接续未完成项":"执行今日进化";
     date.disabled=busy;
   }
 
@@ -218,7 +221,7 @@
       const data=await request("/api/system/evolution-report"+(date.value?"?day="+date.value:""));
       if (!dialog.open || seq!==version) return;
       date.max=data.today;
-      if (!date.value) date.value=data.today;
+      if (!date.value) date.value=data.target||data.today;
       render(data);
       if (busy || data.active || (data.report?.retry_at && date.value===data.today)) {
         timer=setTimeout(update,busy||data.active?1250:15000);
@@ -251,16 +254,20 @@
         feedback.textContent="后台已在执行，可打开报告查看进度。";
         return;
       }
-      const notice=optional(data.options);
+      if (data.weekend && data.report?.finished_at && data.report.fail_count===0) {
+        feedback.textContent=data.target+" 已完成，无需重复补跑。";
+        return;
+      }
+      const notice=!data.weekend && optional(data.options);
       if (notice && !confirm("本次使用已保存的"+notice+"。确认继续？")) return;
       main.textContent="执行中…";
-      feedback.textContent="正在后台执行，请保持工作台打开。";
+      feedback.textContent=data.weekend?"正在补跑 "+data.target+"，请保持工作台打开。":"正在后台执行，请保持工作台打开。";
       const response=await request("/api/system/scheduler/run-now",{
-        method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({full:true})});
+        method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({full:true,weekend_day:data.weekend?data.target:undefined})});
       if (response.result?.paused) message="工作台连接中断，重新打开后可接续。";
       const result=response.result;
       feedback.textContent=message || (result?.fail_count ? `有 ${result.fail_count} 项需核对，请查看报告。` :
-        result?.finished_at ? "本轮已完成，结果已保存。" : "请查看报告确认执行进度。");
+        result?.weekend && result.finished_at ? result.day+" 可补项目已完成，未回填交易或预测。" : result?.finished_at ? "本轮已完成，结果已保存。" : "请查看报告确认执行进度。");
       renderSchedulerSummary(response.scheduler);
       loadResearchStatus();
       refreshDashboardAll();

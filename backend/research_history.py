@@ -50,7 +50,10 @@ def _validated(raw, day):
 def cached_frame(symbol, day):
     key = parse_symbol(symbol).canonical_key
     path = CACHE / (key.replace(":", "_") + ".csv")
-    data = _validated(pd.read_csv(path, float_precision="round_trip"), day)
+    raw = pd.read_csv(path, float_precision="round_trip")
+    if pd.to_datetime(raw.date).max().date() > day and day == closed_day(datetime.now(CST)):
+        raise ValueError("复权缓存包含尚未收盘的后续日期")
+    data = _validated(raw, day)
     if ("provider" not in data or data.provider.nunique(dropna=False) != 1
             or data.provider.iloc[0] not in sources.LABELS):
         raise ValueError("前复权来源混用或未知")

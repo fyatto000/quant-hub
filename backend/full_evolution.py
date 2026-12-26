@@ -110,6 +110,9 @@ def run(cfg, trigger):
     now = _now()
     day = str(now.date())
     scheduled = trigger == "scheduled"
+    if trigger == "manual" and now.weekday() >= 5:
+        from . import weekend
+        return weekend.run(cfg, weekend.target(now))
     if not is_session(now.date()) or now.strftime("%H:%M") < "15:10":
         raise ValueError("全系统进化仅在交易日北京时间 15:10 之后执行")
     if not research_session.present():

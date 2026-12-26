@@ -707,7 +707,13 @@ def evolve_meta_weights(
     price_overrides: dict[str, float] | None = None,
     force_settle_ids: list[int] | None = None,
     auto_prereq: bool = True,
+    *, weekend_day=None,
 ) -> dict[str, Any]:
+    if weekend_day:
+        from . import weekend
+        weekend.guard(weekend_day)
+        if price_overrides or force_settle_ids or auto_prereq:
+            raise ValueError("周末只允许按原始到期行情结算")
     init_meta_db()
     overrides = price_overrides or {}
     force_ids = set(force_settle_ids or [])
@@ -729,6 +735,11 @@ def evolve_meta_weights(
             "SELECT * FROM meta_forecasts WHERE status = 'pending' ORDER BY target_date ASC, id ASC"
         ).fetchall()
         cur_state = _latest_weight_row(conn)
+        if weekend_day and conn.execute(
+            "SELECT 1 FROM meta_forecasts WHERE status='settled' AND (actual_date>? OR target_date>?) LIMIT 1",
+            (weekend_day, weekend_day)
+        ).fetchone():
+            raise ValueError("五维权重包含后续交易日结果")
 
     weights = {k: float(cur_state[f"w_{k}"]) for k in EXPERT_KEYS}
     bias_corr = float(cur_state.get("bias_correction") or 0.0)
@@ -745,6 +756,8 @@ def evolve_meta_weights(
         fid = int(row["id"])
         sym = row["symbol"]
         t_date = row["target_date"]
+        if weekend_day and t_date > weekend_day:
+            continue
         is_forced = fid in force_ids
 
         if not is_forced:
@@ -761,6 +774,12 @@ def evolve_meta_weights(
             actual_close = float(overrides[sym])
             base_close, basis = float(row["base_close"]), "override"
         else:
+            if weekend_day:
+                try:
+                    weekend.prepare(row, weekend_day, price_cache)
+                except Exception:
+                    skipped_count += 1
+                    continue
             if sym not in price_cache:
                 try:
                     _, _, df = fetch_daily_ohlcv(sym, lookback_days=90)
@@ -875,6 +894,8 @@ def evolve_meta_weights(
     if settled_items:
         with _connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if weekend_day:
+                weekend.guard(weekend_day)
             if _latest_weight_row(conn)["id"] != cur_state["id"]:
                 raise ValueError("五维权重已变化，请重新结算")
             updated = conn.executemany("""
@@ -906,7 +927,7 @@ def evolve_meta_weights(
                 """,
                 (
                     now_cst.isoformat(timespec="seconds"),
-                    today_str,
+                    weekend_day or today_str,
                     weights["price_kronos"],
                     weights["capital_flow"],
                     weights["sentiment_cycle"],

@@ -336,22 +336,26 @@ def _evaluate_hit(direction: str, actual_return_pct: float) -> tuple[int, str | 
     return hit, note
 
 
-def settle_due_predictions(horizon_days: int | None = None, *, refresh_rules: bool = True) -> dict[str, Any]:
+def settle_due_predictions(horizon_days: int | None = None, *, refresh_rules: bool = True, weekend_day=None) -> dict[str, Any]:
     init_db()
     now_cst = datetime.now(CST)
     today_str = now_cst.strftime("%Y-%m-%d")
     hhmm = now_cst.strftime("%H:%M")
+    if weekend_day:
+        from . import weekend
+        weekend.guard(weekend_day)
+    cutoff = weekend_day or today_str
 
     with _connect() as conn:
         if horizon_days is not None:
             pending = conn.execute(
                 "SELECT * FROM predictions WHERE status = 'pending' AND target_date <= ? AND horizon_days = ? ORDER BY target_date ASC",
-                (today_str, int(horizon_days)),
+                (cutoff, int(horizon_days)),
             ).fetchall()
         else:
             pending = conn.execute(
                 "SELECT * FROM predictions WHERE status = 'pending' AND target_date <= ? ORDER BY target_date ASC",
-                (today_str,),
+                (cutoff,),
             ).fetchall()
 
     settled_items: list[dict[str, Any]] = []
@@ -368,6 +372,12 @@ def settle_due_predictions(horizon_days: int | None = None, *, refresh_rules: bo
             skipped_items.append({"id": row["id"], "symbol": sym, "reason": "今日尚未收盘结算"})
             continue
 
+        if weekend_day:
+            try:
+                weekend.prepare(row, weekend_day, cache_bars)
+            except Exception as exc:
+                skipped_items.append({"id": row["id"], "symbol": sym, "reason": str(exc)[:160]})
+                continue
         if sym not in cache_bars:
             try:
                 _, _, df = fetch_daily_ohlcv(sym, lookback_days=120)
@@ -408,7 +418,9 @@ def settle_due_predictions(horizon_days: int | None = None, *, refresh_rules: bo
             continue
         actual_ret = round((actual_close / base_close - 1.0) * 100.0, 2)
         hit, error_note = _evaluate_hit(row["direction"], actual_ret)
-        settled_at = now_cst.isoformat(timespec="seconds")
+        if weekend_day:
+            weekend.guard(weekend_day)
+        settled_at = datetime.now(CST).isoformat(timespec="seconds")
 
         with _connect() as conn:
             changed = conn.execute(
@@ -416,9 +428,9 @@ def settle_due_predictions(horizon_days: int | None = None, *, refresh_rules: bo
                 UPDATE predictions
                 SET status = 'settled', actual_date = ?, actual_close = ?, actual_return_pct = ?,
                     hit = ?, error_note = ?, settled_at = ?, settlement_base = ?, settlement_basis = ?
-                WHERE id = ? AND status = 'pending'
+                WHERE id = ? AND status = 'pending' AND created_at = ?
                 """,
-                (actual_date, actual_close, actual_ret, hit, error_note, settled_at, base_close, basis, row["id"]),
+                (actual_date, actual_close, actual_ret, hit, error_note, settled_at, base_close, basis, row["id"], row["created_at"]),
             )
             conn.commit()
             if changed.rowcount != 1:
@@ -449,7 +461,7 @@ def settle_due_predictions(horizon_days: int | None = None, *, refresh_rules: bo
     pending_total = int(pending_meta["cnt"]) if pending_meta else 0
     settled_today_count = int(settled_today_row["cnt"]) if settled_today_row else 0
 
-    if settled_items and refresh_rules:
+    if settled_items and refresh_rules and not weekend_day:
         try:
             from .evolution_hub import refresh_statistical_rules
 
@@ -459,7 +471,7 @@ def settle_due_predictions(horizon_days: int | None = None, *, refresh_rules: bo
 
     try:
         from . import board_review
-        board_stats = board_review.settle(horizon_days)
+        board_stats = {"deferred": True} if weekend_day else board_review.settle(horizon_days)
     except Exception:
         # A board outage must not invalidate completed securities reviews.
         board_stats = {"error": "板块结算暂不可用，请稍后重试"}

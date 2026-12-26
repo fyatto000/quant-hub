@@ -1660,3 +1660,26 @@ test("initial screening retries respect visibility, expansion, changed inputs an
   assert.match(el("cond-picks-body").innerHTML,/新条件/);
   assert.doesNotMatch(el("cond-picks-body").innerHTML,/过时结果/);
 });
+
+test("weekend catch-up pins the exchange date, skips paid options and never reposts completion",async()=>{
+  const {context,load}=loadPage();
+  const el=id=>context.document.getElementById(id);
+  const posts=[], target="2026-12-25";
+  const data={weekend:true,target,today:"2026-12-26",options:{paper_execute:true,ai_events:true}};
+  context.loadResearchStatus=context.refreshDashboardAll=context.renderSchedulerSummary=()=>{};
+  context.confirm=()=>{throw Error("unexpected paid option");};
+  context.fetch=async(url,req)=>{
+    if (req?.method==="POST"){
+      posts.push(JSON.parse(req.body));
+      data.report={day:target,weekend:true,finished_at:"2026-12-26T11:10:00",fail_count:0};
+      return {ok:true,json:async()=>({result:data.report})};
+    }
+    return {ok:true,json:async()=>data};
+  };
+  load("evolution.js");
+  await el("alpha-run").onclick();
+  assert.match(el("alpha-feedback").textContent,/12-25 可补项目已完成/);
+  await el("alpha-run").onclick();
+  assert.deepEqual(posts,[{full:true,weekend_day:target}]);
+  assert.match(el("alpha-feedback").textContent,/无需重复补跑/);
+});

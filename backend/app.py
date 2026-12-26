@@ -1495,6 +1495,7 @@ class SchedulerConfigRequest(BaseModel):
 
 class SchedulerRunNowRequest(BaseModel):
     full: bool = False
+    weekend_day: str | None = None
     task_filter: list[str] | None = None
 
 
@@ -1668,14 +1669,19 @@ def update_calendar(request: Request):
 
 @app.get("/api/system/evolution-report")
 def system_evolution_report(request: Request, day: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$")):
-    from datetime import datetime
-    from . import full_evolution, system_ops
-    from .trading_calendar import CST
+    from . import full_evolution, system_ops, weekend
     _workbench_only(request)
-    today = str(datetime.now(CST).date())
+    now = full_evolution._now()
+    today = str(now.date())
     cfg = get_scheduler_config()
-    report = full_evolution.report(day or today)
-    return {"today": today, "plan": full_evolution.plan(cfg), "options": cfg["evolution_options"],
+    catchup = weekend.target(now)
+    target = catchup or today
+    chosen = day or target
+    original = full_evolution.report(chosen)
+    report = weekend.state(chosen, cfg) if chosen == catchup else (weekend.report(chosen) or original)
+    return {"today": today, "target": target, "weekend": bool(catchup),
+            "original": {k:v for k,v in original.items() if k not in ("watch","ledger")} if report.get("weekend") else None,
+            "plan": full_evolution.plan(cfg), "options": cfg["evolution_options"],
             "scheduled": cfg["enabled"] and cfg["full_evolution"], "time": cfg["run_time"],
             "active": system_ops._pipeline_lock.locked(),
             "report": {k:v for k,v in report.items() if k not in ("watch","ledger")}}
@@ -1696,6 +1702,11 @@ async def system_run_scheduler_now(request: Request, req: SchedulerRunNowRequest
     _workbench_only(request)
     payload = req or SchedulerRunNowRequest()
     try:
+        if payload.weekend_day is not None:
+            from . import weekend
+            if not payload.full or payload.task_filter is not None:
+                raise ValueError("周末补跑仅支持全系统进化入口")
+            weekend.guard(payload.weekend_day)
         return await asyncio.to_thread(run_after_close_pipeline, payload.task_filter, "manual", full=payload.full)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

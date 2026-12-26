@@ -1186,6 +1186,7 @@ def fetch_daily_ohlcv(
     elif "实时盘中" in best_src or "保留当日Bar" in best_src:
         basis = "mixed"
     df.attrs["price_basis"] = basis
+    df.attrs["intraday_patch"] = "实时盘中" in best_src
     df.attrs["fallback_bar"] = fallback_bar
     _LAST_DATA_SOURCE[parsed.canonical_key] = best_src
     if not fallback_bar:

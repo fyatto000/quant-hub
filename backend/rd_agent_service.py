@@ -416,15 +416,16 @@ async def stream_rd_evolution(
         active_matrices = await asyncio.to_thread(_precompute_active)
         if len(active_matrices) != len(active_factors):
             raise ValueError("活跃因子计算不完整，暂停相关性检验及晋升")
-        review_sum = await asyncio.to_thread(get_review_summary, limit=15)
-        mistakes = review_sum.get("mistakes", [])
-        paper_feedback = ""
-        try:
-            from .evolution_hub import build_rd_agent_paper_feedback_text
+        mistakes, paper_feedback = [], ""
+        if not _local:
+            review_sum = await asyncio.to_thread(get_review_summary, limit=15)
+            mistakes = review_sum.get("mistakes", [])
+            try:
+                from .evolution_hub import build_rd_agent_paper_feedback_text
 
-            paper_feedback = await asyncio.to_thread(build_rd_agent_paper_feedback_text)
-        except Exception:
-            paper_feedback = ""
+                paper_feedback = await asyncio.to_thread(build_rd_agent_paper_feedback_text)
+            except Exception:
+                paper_feedback = ""
         all_factors_snapshot = await asyncio.to_thread(list_factors)
         round_feedback: list[str] = []
         round_results: list[dict[str, Any]] = []
@@ -685,6 +686,7 @@ async def stream_daily_evolve(
     rebalance_days: int = 5,
     use_ai: bool = False,
     _research_only: bool = False,
+    _weekend_day: str | None = None,
     _family: str = "",
 ) -> AsyncIterator[str]:
     from .evolution_hub import audit_active_factors_rolling_ic, refresh_statistical_rules
@@ -702,9 +704,14 @@ async def stream_daily_evolve(
     _ACTIVE_EVOLVE_TASK = "每日复盘与进化"
     try:
         now = datetime.now(CST)
-        if not is_session(now.date()) or now.strftime("%H:%M") < "15:10":
+        if _weekend_day:
+            from . import weekend, research_history
+            weekend.guard(_weekend_day)
+            if not _research_only or use_ai or pool_id != "ashare_core":
+                raise ValueError("周末仅允许本地核心池研究")
+        elif not is_session(now.date()) or now.strftime("%H:%M") < "15:10":
             raise ValueError("每日进化仅在交易日北京时间 15:10 收盘确认后运行")
-        day = now.date().isoformat()
+        day = _weekend_day or now.date().isoformat()
         result = {"pool_id": pool_id, "date": day, "promoted": 0}
         yield _sse({"type": "daily_started", "pool_id": pool_id, "pool_label": POOLS[pool_id]["label"]})
         if not _research_only:
@@ -733,13 +740,22 @@ async def stream_daily_evolve(
                 first = batch["failed"][0]
                 raise ValueError(f"五维预测 {batch['failed_count']} 笔失败，{first['symbol']} {first['error']}，重试仅补缺")
         yield _sse({"type": "rd_status", "message": "正在同步收盘日线并检查行情完整性"})
-        loaded = await asyncio.to_thread(load_pool_frames, pool_id=pool_id, lookback_days=480, force_refresh=True)
+        if _weekend_day:
+            frames = await asyncio.to_thread(research_history.load_history, pool_id)
+            weekend.guard(day)
+            if any(str(df.date.max())[:10] != day for df in frames.values()):
+                raise ValueError("研究样本超出补跑交易日")
+            loaded = ({k: df.tail(480).reset_index(drop=True) for k,df in frames.items()},
+                      {k: {"is_etf": False, "source": "verified_close"} for k in frames}, [])
+        else:
+            loaded = await asyncio.to_thread(load_pool_frames, pool_id=pool_id, lookback_days=480, force_refresh=True)
         frames, meta, errors = loaded
         requested = len(get_pool_symbols(pool_id))
         _check_pool(frames, meta, errors, day, requested)
         yield _sse({"type": "daily_sync", "pool_id": pool_id, "loaded": len(frames),
                     "requested": requested, "latest_date": day})
-        await asyncio.to_thread(refresh_statistical_rules)
+        if not _weekend_day:
+            await asyncio.to_thread(refresh_statistical_rules)
         audit = await asyncio.to_thread(audit_active_factors_rolling_ic, pool_id=pool_id,
                                         rebalance_days=rebalance_days, auto_hibernate=True, loaded=(frames, meta))
         if audit.get("error") or any(it["health"] == "error" for it in audit["items"]):
@@ -748,6 +764,8 @@ async def stream_daily_evolve(
         yield _sse({"type": "rd_status", "message": f"已刷新校准及模拟盘归因，审计 {audit['audited']} 个因子，休眠 {result['hibernated']} 个"})
         key = f"{day}/{pool_id}/{rebalance_days}"
         prior = next((f for f in await asyncio.to_thread(list_factors) if f.get("daily_key") == key), None)
+        if _weekend_day:
+            weekend.guard(day)
         if prior:
             result["decision"] = "skipped"
             yield _sse({"type": "rd_status", "message": "本交易日该池与周期已有研究记录，跳过重复生成"})
@@ -774,10 +792,10 @@ async def stream_daily_evolve(
         _EVOLVE_LOCK.release()
 
 
-async def run_daily_research(*, research_only=False, use_ai=False, family="") -> dict:
+async def run_daily_research(*, research_only=False, use_ai=False, family="", weekend_day=None) -> dict:
     """Use the daily workflow with local proposals unless AI selection is explicitly enabled."""
     result = None
-    async for chunk in stream_daily_evolve(_research_only=research_only, use_ai=use_ai, _family=family):
+    async for chunk in stream_daily_evolve(_research_only=research_only, use_ai=use_ai, _family=family, _weekend_day=weekend_day):
         event = json.loads(chunk.removeprefix("data: "))
         if event["type"] == "rd_error":
             raise RuntimeError(event["message"])

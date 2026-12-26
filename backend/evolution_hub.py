@@ -229,11 +229,16 @@ def set_calibration_enabled(enabled: bool) -> dict:
     return get_kronos_calibrator()
 
 
-def fit_kronos_calibrator(min_samples: int = 20) -> dict[str, Any]:
+def fit_kronos_calibrator(min_samples: int = 20, *, through=None) -> dict[str, Any]:
     """Each horizon needs its own disjoint training, tuning and forward-test dates."""
     init_evolution_db()
     now = datetime.now(CST)
     with _connect() as conn:
+        if through and conn.execute(
+            "SELECT 1 FROM predictions WHERE status='settled' AND (actual_date>? OR target_date>?) LIMIT 1",
+            (through, through)
+        ).fetchone():
+            raise ValueError("校准样本包含后续交易日")
         revision = _settled_revision(conn)
         rows = [dict(r) for r in conn.execute(
             """SELECT * FROM predictions WHERE status='settled' AND source_engine='Kronos-GPU'
@@ -413,7 +418,7 @@ def _load_local_cached_ohlcv(symbol: str) -> pd.DataFrame | None:
     return None
 
 
-def _post_exit_follow_through(symbol: str, sell_date: str, sell_price: float) -> tuple[float | None, str]:
+def _post_exit_follow_through(symbol: str, sell_date: str, sell_price: float, *, through=None) -> tuple[float | None, str]:
     """Check 5-trading-day move after a sell order using local Parquet/CSV cache (zero network stall)."""
     if not sell_date or sell_price <= 0:
         return None, "待验证"
@@ -425,6 +430,8 @@ def _post_exit_follow_through(symbol: str, sell_date: str, sell_price: float) ->
         target = future_sessions(sell_date, 5, verified=True)[-1].date()
         now = datetime.now(CST)
         mature = target < now.date() or (target == now.date() and now.strftime("%H:%M") >= "15:10")
+        if through and (target.isoformat() > through or dts.max() > through):
+            return None, "超出补跑日期"
         observed = df[dts == target.isoformat()]
         if not mature or observed.empty:
             return None, "未满 5 个交易日或缺少目标日收盘价"
@@ -439,7 +446,7 @@ def _post_exit_follow_through(symbol: str, sell_date: str, sell_price: float) ->
         return None, "待验证"
 
 
-def analyze_paper_trade_attribution(account_id: int | None = None) -> dict[str, Any]:
+def analyze_paper_trade_attribution(account_id: int | None = None, *, through=None) -> dict[str, Any]:
     """Attribute real paper-trading closed/sold PnL by symbol, exit layer, and post-exit follow-through."""
     init_evolution_db()
     with _connect() as conn:
@@ -470,6 +477,9 @@ def analyze_paper_trade_attribution(account_id: int | None = None) -> dict[str, 
             ).fetchall()
         ]
 
+    if through:
+        orders = [r for r in orders if r["trade_date"] <= through and r["created_at"][:10] <= through]
+        navs = [r for r in navs if r["nav_date"] <= through]
     if not orders:
         return {
             "available": True,
@@ -513,7 +523,7 @@ def analyze_paper_trade_attribution(account_id: int | None = None) -> dict[str, 
             sell_dt = str(o.get("trade_date") or "")
             sell_px = float(o.get("fill_price") or 0.0)
             layer = _parse_exit_layer(o.get("rationale"))
-            post_5d, verdict = _post_exit_follow_through(sym, sell_dt, sell_px)
+            post_5d, verdict = _post_exit_follow_through(sym, sell_dt, sell_px, through=through)
             ev = {
                 "order_id": int(o["id"]),
                 "symbol": sym,
