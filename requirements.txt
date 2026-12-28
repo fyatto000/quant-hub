@@ -35,6 +35,7 @@ pyarrow>=18.0.0
 
 # Domestic & global market data feeds
 akshare>=1.15.0
+baostock>=0.9.4
 yfinance>=0.2.50
 pytdx>=1.72
 curl_cffi>=0.7.0

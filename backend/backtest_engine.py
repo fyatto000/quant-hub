@@ -72,6 +72,12 @@ def _limit_up_threshold(canonical_key: str) -> float:
     return 1.095
 
 
+def _locked_down_opens(open_df: pd.DataFrame, close_df: pd.DataFrame) -> pd.DataFrame:
+    """Opens at the estimated daily limit-down, where a holder cannot expect a fill."""
+    floor = {sym: 2.0 - _limit_up_threshold(sym) for sym in open_df.columns}
+    return open_df <= close_df.ffill().shift(1) * pd.Series(floor) + 1e-9
+
+
 def _build_panel(
     frames: dict[str, pd.DataFrame],
     meta: dict[str, dict[str, Any]],
@@ -139,6 +145,7 @@ def _build_panel(
         "gross_fwd": gross_fwd,
         "net_fwd": net_fwd,
         "unbuyable": unbuyable_df,
+        "locked_down": _locked_down_opens(open_df, close_df),
         "cost_rate": cost_rate,
         "is_etf_map": is_etf_map,
     }
@@ -179,6 +186,9 @@ def _simulate_slice_portfolio(
     close_df = panel["close"]
     unbuyable = panel["unbuyable"]
     cost_rate = panel["cost_rate"]
+    locked = panel.get("locked_down")
+    if locked is None:
+        locked = _locked_down_opens(open_df, close_df)
 
     s_idx = max(0, min(start_idx, len(dates) - 1))
     e_idx = max(s_idx + 1, min(end_idx, len(dates)))
@@ -205,6 +215,7 @@ def _simulate_slice_portfolio(
     fund_checks = fund_known = fund_exits = 0
     held_through_count = 0
     anti_chase_filtered = 0
+    locked_exits = 0
 
     g = s_idx
     total_bars = 0
@@ -228,6 +239,23 @@ def _simulate_slice_portfolio(
             for sym in picked:
                 px = exits[sym]
                 if np.isfinite(px) and px > 0:
+                    if not locked.at[exit_dt, sym]:
+                        continue
+                    # Limit-down open. Wait for the first open that can be sold inside this slice.
+                    actual = next((k for k in range(planned + 1, e_idx) if not locked.iloc[k][sym]
+                                   and np.isfinite(open_df.iloc[k][sym]) and open_df.iloc[k][sym] > 0), None)
+                    locked_exits += 1
+                    if actual is None:
+                        actual = e_idx - 1  # Mark at the last close. No sale is assumed.
+                        fill = float(close_df[sym].iloc[:e_idx].ffill().iloc[-1])
+                    else:
+                        fill = float(open_df.iloc[actual][sym])
+                    if exit_idx == planned:
+                        exits = exits.copy()
+                    exits[sym] = fill
+                    exit_idx = max(exit_idx, actual)
+                    deferred.append(dict(symbol=sym, planned=str(exit_dt.date()), actual=str(dates[actual].date()),
+                                         price=fill, reason="limit_down"))
                     continue
                 if not pd.isna(px):
                     raise ValueError(f"回测入选标的 {sym} {exit_dt.date()} 缺少退出行情，价格异常")
@@ -315,6 +343,9 @@ def _simulate_slice_portfolio(
                     has_fundamental_risk=flags.get(sym, False),
                     rank_available=f_rank is not None,
                 )
+                if action != "hold" and locked.at[dates[g + 1], sym]:
+                    action = "hold"  # The order cannot fill at a limit-down open. Decide again next time.
+                    locked_exits += 1
                 if action == "sell_full":
                     exited_this_bar.add(sym)
                     if "[L1硬止损]" in reason:
@@ -375,7 +406,7 @@ def _simulate_slice_portfolio(
                 # Keep cash after a reduction. Normalizing would silently buy the sold half back.
                 total_w = min(1.0, total_w)
                 if not prev_weights:
-                    turnover = 1.0
+                    turnover = total_w
                 else:
                     all_syms = set(prev_weights) | set(new_weights)
                     cash_delta = abs(total_w - sum(prev_weights.values()))
@@ -402,8 +433,15 @@ def _simulate_slice_portfolio(
                     stop_floor = epx * (1.0 - eff_stop_pct / 100.0)
                     stopped_px: float | None = None
                     stopped_kind: str | None = None
+                    pending_kind: str | None = None
 
                     for k in range(g + 1, min(g + 1 + rebalance_days, len(dates) - 1)):
+                        if pending_kind is not None:  # Triggered earlier, still trying to sell.
+                            o_next = open_df.iloc[k + 1][sym]
+                            if pd.notna(o_next) and float(o_next) > 0 and not locked.iloc[k + 1][sym]:
+                                stopped_px, stopped_kind = float(o_next), pending_kind
+                                break
+                            continue
                         c_k = close_df.iloc[k][sym]
                         if pd.isna(c_k):
                             continue
@@ -425,10 +463,12 @@ def _simulate_slice_portfolio(
 
                         if hit_hard_sl or hit_trailing:
                             o_next = open_df.iloc[k + 1][sym]
-                            if pd.notna(o_next) and float(o_next) > 0:
-                                stopped_px = float(o_next)
-                                stopped_kind = "sl" if hit_hard_sl else "trail"
+                            kind = "sl" if hit_hard_sl else "trail"
+                            if pd.notna(o_next) and float(o_next) > 0 and not locked.iloc[k + 1][sym]:
+                                stopped_px, stopped_kind = float(o_next), kind
                                 break
+                            pending_kind = kind
+                            locked_exits += 1
 
                     if stopped_px is not None:
                         sym_ret = stopped_px / px_in - 1.0
@@ -448,7 +488,8 @@ def _simulate_slice_portfolio(
                         surviving_weights[sym] = w
                     gross_r += w * sym_ret
 
-                avg_cost = float(sum(w * cost_rate[s] for s, w in new_weights.items()))
+                # Turnover is already a share of the whole account, so the rate must not shrink with cash.
+                avg_cost = float(sum(w * cost_rate[s] for s, w in new_weights.items())) / sum(new_weights.values())
                 s_ret = gross_r - turnover * avg_cost
                 prev_weights = surviving_weights
                 holdings_state = surviving_state
@@ -518,7 +559,7 @@ def _simulate_slice_portfolio(
     }
     if policy is not None:
         stats["policy_parity"] = {
-            "parity_version": "asof-v1",
+            "parity_version": "asof-v2",
             "fundamental_checks": fund_checks,
             "fundamental_known": fund_known,
             "fundamental_exits": fund_exits,
@@ -533,6 +574,7 @@ def _simulate_slice_portfolio(
             "dead_money_exits": dead_money_exits,
             "held_through_count": held_through_count,
             "anti_chase_filtered": anti_chase_filtered,
+            "locked_exits": locked_exits,
         }
     excess_returns = [r - b for r, b in zip(period_returns, bench_returns)]
     return stats, excess_returns

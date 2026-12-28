@@ -531,3 +531,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\start-desktop.ps1 -Install
 - **访问** 只接受本机地址和工作台同源请求，其他网页调用接口返回 403。
 - **因子代码** 只能使用 `factor_engine.py` 中 `ALLOWED_ATTRS` 列出的函数。手动 RD-Agent 生成的新代码先在独立进程试运行，30 秒未结束即终止。`python tools/check_factors.py` 只读检查已有因子。
 - **备份** 每次备份同时保存 `strategy_lab.db` 和 `shadow_forward.db`，位于备份目录的 `ledgers`。设置环境变量 `QUANT_HUB_BACKUP_DIR` 指向另一块磁盘后，还会增量保存分钟档案和 P30 成交量到 `captured`。恢复时先停止服务，再将文件拷回 `data/`，文件名去掉时间后缀。
+
+## P33 长样本检验与回测修正
+
+- **回测** 跌停开盘不再视为可卖。止损、轮动和到期退出顺延到首个可卖的开盘价，窗口内一直卖不出时按最后收盘价计值。持有现金时，手续费按实际换手计算。
+- **数据** `python -m backend.long_history download` 从 baostock 下载 2015-07 以来沪深 300 和中证 500 的历史成分与后复权日线，保存到 `data/long`。成分按每月首个交易日的名单使用，包含后来调出或退市的股票。中断后重跑同一命令即可续传，`check` 只做离线检查。
+- **检验** `python -m backend.long_research` 离线检验现有因子和模型，报告写入 `data/long/report.md`。现有因子是用 2023-08 之后的数据筛选的，因此以之前的区间为准，之后的区间只作对照。
+- 该模块不写数据库，不影响选股、模拟盘和前瞻账本。
