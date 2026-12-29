@@ -63,6 +63,15 @@ def limit_width(keys, days, st):
     return width.mask(st & ~(star | gem), .05)
 
 
+def trade_costs(day):
+    """One-way buy and sell cost. Stamp duty follows its history, commission and slippage stay at today's level."""
+    base = COMMISSION + SLIPPAGE
+    if day < pd.Timestamp("2008-09-19"):
+        both = .003 if day < pd.Timestamp("2008-04-24") else .001
+        return base + both, base + both
+    return base, base + (.0005 if day >= STAMP_CUT else .001)
+
+
 def build(days, mask, frames):
     keys = list(mask.columns)
 
@@ -121,8 +130,11 @@ def lgbm_scores(norm, target, start, horizon, *, refit=60, window=750):
     return pd.DataFrame(out, index=target.index, columns=target.columns)
 
 
-def simulate(score, data, start, horizon, offset, top=TOP, cost=1.):
-    """Daily cash account. Signals at the close, orders at the next open, T+1 by construction."""
+def simulate(score, data, start, horizon, offset, top=TOP, cost=1., keep=None):
+    """Daily cash account. Signals at the close, orders at the next open, T+1 by construction.
+
+    With keep, a holding is sold only after it falls out of the first keep names.
+    """
     days = data["days"]
     open_, mark = data["open"].to_numpy(), data["mark"].to_numpy()
     up, down = data["locked_up"].to_numpy(), data["locked_down"].to_numpy()
@@ -139,9 +151,16 @@ def simulate(score, data, start, horizon, offset, top=TOP, cost=1.):
             row = s[t - 1]
             ok = np.flatnonzero(np.isfinite(row))
             if len(ok) >= top * 2:
-                order = ok[np.argsort(-row[ok], kind="stable")][:top]
+                order = ok[np.argsort(-row[ok], kind="stable")]
                 target = np.zeros(len(row), bool)
-                target[order] = True
+                if keep:
+                    stay = np.zeros(len(row), bool)
+                    stay[order[:keep]] = True
+                    stay &= shares > 0
+                    fresh = order[shares[order] <= 0][:max(0, top - int(stay.sum()))]
+                    target[stay] = target[fresh] = True
+                else:
+                    target[order[:top]] = True
                 selling = (shares > 0) & ~target
                 buying = target & (shares <= 0)
             else:
@@ -149,8 +168,7 @@ def simulate(score, data, start, horizon, offset, top=TOP, cost=1.):
         else:
             buying = None
         price = open_[t]
-        sell_cost = cost * (COMMISSION + SLIPPAGE + (.0005 if days[t] >= STAMP_CUT else .001))
-        buy_cost = cost * (COMMISSION + SLIPPAGE)
+        buy_cost, sell_cost = (cost * c for c in trade_costs(days[t]))
         ended = selling & (values[t] > last_bar)  # Delisted or merged. Settle at the last close.
         can = selling & np.isfinite(price) & ~down[t]
         blocked_sell += int((selling & ~can & ~ended).sum())

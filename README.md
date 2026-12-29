@@ -538,3 +538,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\start-desktop.ps1 -Install
 - **数据** `python -m backend.long_history download` 从 baostock 下载 2015-07 以来沪深 300 和中证 500 的历史成分与后复权日线，保存到 `data/long`。成分按每月首个交易日的名单使用，包含后来调出或退市的股票。中断后重跑同一命令即可续传，`check` 只做离线检查。
 - **检验** `python -m backend.long_research` 离线检验现有因子和模型，报告写入 `data/long/report.md`。现有因子是用 2023-08 之后的数据筛选的，因此以之前的区间为准，之后的区间只作对照。
 - 该模块不写数据库，不影响选股、模拟盘和前瞻账本。
+
+## P34 固定规则选股检验
+
+- P33 的 10 个模型组合全部未通过。P34 不再调权重，改为检验一套事先写死的规则：盈利收益率、盈利质量、低波动低换手、反转四组等权，去除市值影响，持有 100 只，每 20 个交易日检查，跌出前 200 名才卖出。
+- `python -m backend.value_history download` 补充 `data/long` 的估值，并下载从未用过的 2007-07 至 2015-06 行情到 `data/long_early`，可断点续传。`check` 会拒绝疑似使用未公布财报的估值。
+- `python -m backend.fundamental_research` 离线检验两段历史，报告写入 `data/long/p34.md`。基准为同一批股票等权持有，同样计费。
+- 该模块不写数据库，不影响选股、模拟盘和前瞻账本。

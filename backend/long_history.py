@@ -108,10 +108,10 @@ def _periods(start: str, end: str):
         first = stop + timedelta(days=1)
 
 
-def _clean(raw: pd.DataFrame) -> pd.DataFrame:
+def _clean(raw: pd.DataFrame, extra=()) -> pd.DataFrame:
     """Back-adjusted bars. Each value depends only on past corporate actions, never on later ones."""
     out = pd.DataFrame({"date": pd.to_datetime(raw["date"])})
-    for col in ("open", "high", "low", "close", "volume", "amount"):
+    for col in ("open", "high", "low", "close", "volume", "amount", *extra):
         out[col] = pd.to_numeric(raw[col], errors="coerce")
     out["st"] = raw["isST"].eq("1")
     traded = raw["tradestatus"].eq("1") & out["volume"].gt(0) & out[["open", "high", "low", "close"]].gt(0).all(axis=1)
@@ -121,21 +121,24 @@ def _clean(raw: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def download(start=START, end=None, source=None, pause=.05, log=print):
+def download(start=START, end=None, source=None, pause=.05, log=print, root=None, extra=(), periods=None):
+    """extra adds numeric source fields to each bar. periods overrides how one stock is split into requests."""
+    root, periods = root or ROOT, periods or _periods
+    fields = ",".join((FIELDS, *extra))
     end = end or (date.today() - timedelta(days=1)).isoformat()
     source = source or Baostock()
-    raw = ROOT / "raw"
+    raw = root / "raw"
     calendar = pd.concat(
         [source.rows("query_trade_dates", a, b) for a, b in _calendar_periods(start, end)], ignore_index=True)
     days = pd.to_datetime(calendar.loc[calendar["is_trading_day"].eq("1"), "calendar_date"]).sort_values().unique()
     days = pd.DatetimeIndex(days)
     if not len(days):
         raise SourceError("交易日历为空")
-    _write(pd.DataFrame({"date": days}), ROOT / "calendar.parquet")
+    _write(pd.DataFrame({"date": days}), root / "calendar.parquet")
 
     # Membership on the first session of each month. It is used only from that session onwards.
     month_starts = pd.Series(days, index=days).groupby(days.to_period("M")).first()
-    path = ROOT / "members.parquet"
+    path = root / "members.parquet"
     known = pd.read_parquet(path) if path.exists() else pd.DataFrame(columns=["date", "index", "code"])
     have = set(zip(pd.to_datetime(known["date"]), known["index"]))
     fresh = []
@@ -162,19 +165,19 @@ def download(start=START, end=None, source=None, pause=.05, log=print):
     log(f"日线待下载 {len(todo)} 只，已完成 {len(codes) - len(todo)} 只，中断后重新运行即可续传")
     began = time.monotonic()
     for i, code in enumerate(todo, 1):
-        parts = [source.rows("query_history_k_data_plus", code, FIELDS, start_date=a, end_date=b,
-                             frequency="d", adjustflag="1") for a, b in _periods(start, end)]
+        parts = [source.rows("query_history_k_data_plus", code, fields, start_date=a, end_date=b,
+                             frequency="d", adjustflag="1") for a, b in periods(start, end)]
         parts = [p for p in parts if len(p)]
         if not parts:
             raise SourceError(f"{code} 没有日线")
-        frame = _clean(pd.concat(parts, ignore_index=True))
+        frame = _clean(pd.concat(parts, ignore_index=True), extra)
         _write(frame, raw / f"{code}.parquet")
         (raw / f"{code}.json").write_text(json.dumps({"range": [start, end], "bars": len(frame)}), encoding="utf-8")
         time.sleep(pause)
         if i % 50 == 0 or i == len(todo):
             left = (time.monotonic() - began) / i * (len(todo) - i) / 60
             log(f"{i}/{len(todo)}，约剩 {left:.0f} 分钟")
-    (ROOT / "manifest.json").write_text(json.dumps(
+    (root / "manifest.json").write_text(json.dumps(
         dict(source="baostock", adjust="back", start=start, end=end, codes=len(codes),
              finished=datetime.now().isoformat(timespec="seconds"))), encoding="utf-8")
 
@@ -191,25 +194,27 @@ def key(code: str) -> str:
     return ("XSHG:" if code.startswith("sh.") else "XSHE:") + code[3:]
 
 
-def load():
+def load(root=None):
     """Return calendar, member mask and traded-only frames keyed like the rest of the project."""
-    if not (ROOT / "manifest.json").exists():
+    root = root or ROOT
+    if not (root / "manifest.json").exists():
         raise FileNotFoundError("长样本尚未下载完成，请先运行 python -m backend.long_history download")
-    days = pd.DatetimeIndex(pd.read_parquet(ROOT / "calendar.parquet")["date"])
-    members = pd.read_parquet(ROOT / "members.parquet")
+    days = pd.DatetimeIndex(pd.read_parquet(root / "calendar.parquet")["date"])
+    members = pd.read_parquet(root / "members.parquet")
     members["date"] = pd.to_datetime(members["date"])
     codes = sorted(members["code"].unique())
     mask = (members.assign(one=1.).pivot_table(index="date", columns="code", values="one", aggfunc="max")
             .reindex(columns=codes).fillna(0.).reindex(days, method="ffill").fillna(0.).gt(0))
-    frames = {key(c): pd.read_parquet(ROOT / "raw" / f"{c}.parquet") for c in codes}
+    frames = {key(c): pd.read_parquet(root / "raw" / f"{c}.parquet") for c in codes}
     mask.columns = [key(c) for c in codes]
     return days, mask, frames
 
 
-def check():
+def check(root=None, min_coverage=.93):
     """Fail loudly when the source ignored the requested dates or left holes."""
-    days, mask, frames = load()
-    members = pd.read_parquet(ROOT / "members.parquet")
+    root = root or ROOT
+    days, mask, frames = load(root)
+    members = pd.read_parquet(root / "members.parquet")
     members["date"] = pd.to_datetime(members["date"])
     problems = []
     sizes = members.groupby(["index", "date"]).size()
@@ -223,8 +228,8 @@ def check():
         problems.append(f"首尾成分重合 {overlap:.0%}，数据源可能忽略了查询日期")
     bars = pd.DataFrame({k: f.set_index("date")["close"] for k, f in frames.items()}).reindex(index=days, columns=mask.columns)
     covered = float((bars.notna() & mask).sum().sum() / mask.sum().sum())
-    if covered < .93:
-        problems.append(f"成分股日线覆盖率 {covered:.1%}，低于 93%")
+    if covered < min_coverage:
+        problems.append(f"成分股日线覆盖率 {covered:.1%}，低于 {min_coverage:.0%}")
     ret = bars.pct_change(fill_method=None)
     jumps = int((ret.abs() > .25).where(mask).sum().sum())
     if jumps > 200:
