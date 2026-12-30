@@ -552,3 +552,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\start-desktop.ps1 -Install
 - `python -m backend.controlled_research industry` 下载行业分类到 `data/long/industry`，可断点续传。`python -m backend.controlled_research run` 离线检验，报告写入 `data/long/p35.md`。
 - 因为两段历史都已用过，合并 p 的要求从 0.10 收紧到 0.05。行业取每只股票最近一次的分类，只用于控制风险，不参与打分。
 - 该模块不写数据库，不影响选股、模拟盘和前瞻账本。
+
+## P36 ETF 长历史检验
+
+- P35 未通过，近期双倍成本下跑输基准，股票选股研究到此结束。P33 至 P35 的代码和报告保留作记录。
+- P36 检验三套写死的 ETF 规则：现有 P24 轮动、同一公式放慢到 20 日、六类资产趋势配置。趋势配置跌破 200 日均线的部分改持国债。
+- `python -m backend.etf_research download` 下载 ETF 和指数日线到 `data/long/etf`，可断点续传。价格按每日官方昨收价还原分红和拆分。`python -m backend.etf_research run` 离线检验，报告写入 `data/long/p36.md`。
+- 核心 ETF 池是事后挑选的，轮动规则即使通过也要先换成历史时点的 ETF 名单再验证。
+- 该模块不写数据库，不影响选股、模拟盘和前瞻账本。
