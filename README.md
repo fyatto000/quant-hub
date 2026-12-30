@@ -545,3 +545,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\start-desktop.ps1 -Install
 - `python -m backend.value_history download` 补充 `data/long` 的估值，并下载从未用过的 2007-07 至 2015-06 行情到 `data/long_early`，可断点续传。`check` 会拒绝疑似使用未公布财报的估值。
 - `python -m backend.fundamental_research` 离线检验两段历史，报告写入 `data/long/p34.md`。基准为同一批股票等权持有，同样计费。
 - 该模块不写数据库，不影响选股、模拟盘和前瞻账本。
+
+## P35 控制风险后的选股检验
+
+- P34 综合规则在两段历史都跑赢基准，但超额波动太大，合并 p 为 0.128，未通过。P35 保持因子、权重、持仓数和周期不变，只去掉行业、贝塔和市值上的押注。
+- `python -m backend.controlled_research industry` 下载行业分类到 `data/long/industry`，可断点续传。`python -m backend.controlled_research run` 离线检验，报告写入 `data/long/p35.md`。
+- 因为两段历史都已用过，合并 p 的要求从 0.10 收紧到 0.05。行业取每只股票最近一次的分类，只用于控制风险，不参与打分。
+- 该模块不写数据库，不影响选股、模拟盘和前瞻账本。
