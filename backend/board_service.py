@@ -44,6 +44,8 @@ def _save(path, data):
     try:
         tmp.write_text(json.dumps(data, allow_nan=False, ensure_ascii=False), encoding="utf8")
         tmp.replace(path)
+        if path == CATALOG:
+            _cached.cache_clear()  # Two saves within one clock tick share a timestamp on Windows.
     finally:
         tmp.unlink(missing_ok=True)
 

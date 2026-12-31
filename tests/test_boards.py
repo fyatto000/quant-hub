@@ -1,4 +1,5 @@
 """Offline regression tests for read-only sector search."""
+import os
 import struct
 import tempfile
 import time
@@ -109,6 +110,14 @@ class BoardTests(unittest.TestCase):
         with patch.object(b, "_tdx_candidate_hosts", return_value=[]):
             self.assertTrue(b.listing()["stale"])
             self.assertEqual(b.search("微盘股")[0]["code"], "880823")
+
+    def test_catalog_saved_twice_in_one_clock_tick(self):
+        b._save(b.CATALOG, dict(boards={}, version=1, ts=0))
+        stamp = b.CATALOG.stat().st_mtime_ns
+        self.assertEqual(b._catalog()["version"], 1)
+        b._save(b.CATALOG, dict(boards={}, version=2, ts=0))
+        os.utime(b.CATALOG, ns=(stamp, stamp))
+        self.assertEqual(b._catalog()["version"], 2)
 
     def test_regions(self):
         values = b._region_groups([
