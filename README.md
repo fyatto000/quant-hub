@@ -567,3 +567,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\start-desktop.ps1 -Install
 - **精简模式** 在全系统进化设置中勾选。只保留行情核验、资讯、情绪、到期结算、五维学习、归因、选股清单、预测、估值、调仓预览和备份，停用因子挖掘、周验证、影子策略以及 P22 至 P27 的前瞻记账。停用期间的前瞻记录无法补回，已有记录不会删除。策略监测随之停更，因此不能与盘后自动模拟买卖同时开启。
 - **新数据观察** `python -m backend.etf_research forward` 重新下载 ETF 行情到 `data/long/etf_forward`，只统计 2026-12-30 之后的表现，写入 `data/long/p36-forward.md`。规则和参数不变，至少需要 20 个新交易日，不下单。
 - **自动测试** 推送到 main、`pc-` 或 `codex/` 分支后，GitHub Actions 在 Windows 上运行两套测试。
+
+## P38 中小盘检验
+
+- P35 的打分规则原样用到当月不在沪深 300 和中证 500 的 A 股上，这部分数据以前没有用过。股票池去掉 ST 和成交额最低的 20%。
+- 事先写死两种用法：买得分最高的 100 只，或只剔除得分最低的 20%（回到 40% 以上才买回）。成本按大盘股的 1.5 倍计，加压为 3 倍，两种用法合并校正 p。
+- `python -m backend.smallcap_research download` 下载到 `data/long_small`，可断点续传，依赖 P33 至 P35 已下载的数据。2015-07 以后只取三分之一的股票，其余留作复核，不要提前下载。
+- `python -m backend.smallcap_research run` 离线检验，只运行一次，报告写入 `data/long_small/p38.md`。
+- 该模块不写数据库，不影响选股、模拟盘和前瞻账本。

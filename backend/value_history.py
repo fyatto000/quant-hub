@@ -62,9 +62,9 @@ def load(name):
     return days, mask, frames
 
 
-def inspect(name):
+def inspect(name, loaded=None):
     """Coverage, and whether earnings change on filing dates instead of at quarter ends."""
-    days, mask, frames = load(name)
+    days, mask, frames = loaded or load(name)
     wide = lambda col: pd.DataFrame({k: f.set_index("date")[col] for k, f in frames.items()}).reindex(
         index=days, columns=mask.columns)
     close = wide("close")
