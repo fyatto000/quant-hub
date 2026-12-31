@@ -2,6 +2,7 @@
 
 python -m backend.etf_research download      about 110 small requests, resumable
 python -m backend.etf_research run           report in data/long/p36.md and p36.json
+python -m backend.etf_research forward       refetch and report only the sessions after the P36 data
 
 rotate5   the live P24 formula, best 4 of the core pool, reviewed every 5 sessions
 rotate20  the same formula, reviewed every 20 sessions, sold only after leaving the best 8
@@ -32,6 +33,7 @@ BOND_INDEX = "sh.000012"
 START = "2005-01-01"
 AVERAGE, MIN_BARS, MIN_POOL = 200, 120, 8
 SPLIT = pd.Timestamp("2020-01-01")
+SEEN_TO = pd.Timestamp("2026-12-30")  # Last session of the P36 test. Later sessions are new to every rule.
 COST = lr.COMMISSION + lr.SLIPPAGE  # One way. Funds pay no stamp duty.
 DIVIDEND = .02 / 244                # Price indexes leave dividends out, which would flatter staying in bonds.
 CASH = .02 / 244
@@ -56,9 +58,9 @@ def _clean(raw):
     return out[["date", "adj_open", "adj_close", "events"]]
 
 
-def download(source=None, end=None, pause=.05, log=print):
+def download(source=None, end=None, pause=.05, log=print, folder=None):
     source = source or store.Baostock()
-    folder = store.ROOT / "etf"
+    folder = folder or store.ROOT / "etf"
     marker = folder / "target.json"
     folder.mkdir(parents=True, exist_ok=True)
     end = end or (json.loads(marker.read_text(encoding="utf-8"))["end"] if marker.exists()
@@ -77,8 +79,8 @@ def download(source=None, end=None, pause=.05, log=print):
         time.sleep(pause)
 
 
-def load():
-    folder = store.ROOT / "etf"
+def load(folder=None):
+    folder = folder or store.ROOT / "etf"
     frames = {}
     for code in [*dict.fromkeys(source_code(s) for s in (*ETF_CORE_SYMBOLS, *BASKET, BOND)), *INDEXES, BOND_INDEX]:
         path = folder / f"{code}.parquet"
@@ -349,10 +351,51 @@ def markdown(r):
     return "\n".join(out) + "\n"
 
 
+def forward(frames, minimum=20):
+    """Plain cumulative results on sessions no rule had seen. Too short for a verdict, so none is given."""
+    rows = []
+    for rule in RULES:
+        *_, (_, open_, close, start, choose, whole, horizon) = periods(rule, frames)
+        ret, _ = blend(open_, close, start, horizon, choose)
+        bench, _ = blend(open_, close, start, 20, whole)
+        new = ret.index > SEEN_TO
+        if new.sum() < minimum:
+            raise ValueError(f"新数据只有 {int(new.sum())} 个交易日，至少需要 {minimum} 个")
+        both = {}
+        for name, r in (("ret", ret[new]), ("bench", bench[new])):
+            nav = (1 + r).cumprod()
+            both[name] = round(float(nav.iloc[-1] - 1) * 100, 2)
+            both[name + "_dd"] = round(float((nav / nav.cummax().clip(lower=1.) - 1).min()) * 100, 2)
+        rows.append(dict(label=RULES[rule], days=int(new.sum()), start=str(ret.index[new][0].date()), end=str(ret.index[-1].date()), **both))
+    return rows
+
+
+def forward_markdown(rows):
+    out = ["# P36 规则的新数据表现", "", f"{rows[0]['start']} 至 {rows[0]['end']}，{rows[0]['days']} 个交易日，已扣费。按 P36 时的稳定程度，约需十年才能得出显著结论，这里只看有没有明显异常。", "",
+           "| 规则 | 累计收益 | 基准 | 最大回撤 | 基准回撤 |", "|---|---:|---:|---:|---:|"]
+    out += [f"| {r['label']} | {r['ret']:+.2f}% | {r['bench']:+.2f}% | {r['ret_dd']:.2f}% | {r['bench_dd']:.2f}% |" for r in rows]
+    return "\n".join(out) + "\n"
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("action", choices=("download", "run"))
-    if ap.parse_args().action == "download":
+    ap.add_argument("action", choices=("download", "run", "forward"))
+    action = ap.parse_args().action
+    if action == "forward":
+        end = (date.today() - timedelta(days=1)).isoformat()
+        folder = store.ROOT / "etf_forward" / end
+        try:
+            download(end=end, folder=folder)
+            frames = load(folder)
+            if check(frames)["problems"]:
+                raise ValueError("数据检查未通过：" + "；".join(check(frames)["problems"]))
+            text = forward_markdown(forward(frames))
+        except (store.SourceError, ValueError) as exc:
+            sys.exit(str(exc))
+        (store.ROOT / "p36-forward.md").write_text(text, encoding="utf-8")
+        print(text)
+        return
+    if action == "download":
         try:
             download()
         except store.SourceError as exc:

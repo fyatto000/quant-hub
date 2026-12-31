@@ -519,6 +519,8 @@ def _save_schedule(payload):
     options = cfg["evolution_options"]
     if options["paper_execute"] and options["account_id"] not in {x["id"] for x in list_paper_accounts()}:
         raise ValueError("启用模拟买卖前请选择模拟账户")
+    if options["lean"] and options["paper_execute"]:
+        raise ValueError("精简模式不再更新策略监测，请先取消盘后自动模拟买卖")
     tasks_in = payload.get("tasks")
     if isinstance(tasks_in, dict):
         for tk in TASK_KEYS:

@@ -13,6 +13,11 @@ from .trading_calendar import CST, CLOSURES, future_sessions, latest_session, ve
 STEPS = ("market_quality", "settle_review", "meta_evolve", "attribution", "daily_evolution")
 
 
+def wanted(cfg):
+    lean = cfg["evolution_options"].get("lean")
+    return tuple(k for k in STEPS if not (lean and k in full.RETIRED))
+
+
 def target(now):
     today = now.astimezone(CST).date()
     if today.weekday() < 5 or today.year not in CLOSURES:
@@ -109,11 +114,12 @@ def state(day, cfg):
     if previous:
         return previous
     prior = {**original.get("steps", {}), **original.get("ledger", {})}
-    steps = {k: dict(prior[k], reused=True) for k in STEPS if k in prior and
+    keys = wanted(cfg)
+    steps = {k: dict(prior[k], reused=True) for k in keys if k in prior and
              (prior[k].get("ok") or prior[k].get("exhausted") or prior[k].get("claimed"))}
-    return dict(weekend=True, day=day, selected=list(STEPS), steps=steps,
+    return dict(weekend=True, day=day, selected=list(keys), steps=steps,
                 excluded=[k for k in original.get("selected", full.plan(cfg))
-                          if k not in STEPS and not prior.get(k, {}).get("ok")])
+                          if k not in keys and not prior.get(k, {}).get("ok")])
 
 
 def run(cfg, day):
@@ -125,10 +131,11 @@ def run(cfg, day):
     prior = state(day, cfg)
     if not prior.get("weekend") or (prior.get("finished_at") and not prior.get("fail_count")):
         return {"result": {k:v for k,v in prior.items() if k not in ("ledger", "watch")}, "scheduler": cfg}
+    keys = wanted(cfg)
     steps = {k: dict(v, reused=True) for k,v in prior["steps"].items()
-             if v.get("ok") or v.get("exhausted") or v.get("claimed")}
+             if k in keys and (v.get("ok") or v.get("exhausted") or v.get("claimed"))}
     start = perf_counter()
-    info = dict(day=day, weekend=True, steps=steps, selected=list(STEPS), excluded=prior["excluded"],
+    info = dict(day=day, weekend=True, steps=steps, selected=list(keys), excluded=prior["excluded"],
                 started_at=full._now().isoformat(timespec="seconds"), running=True,
                 attempt=prior.get("attempt", 0)+1, reused_count=len(steps))
 
@@ -136,10 +143,10 @@ def run(cfg, day):
         info.update(current=current, elapsed_ms=round((perf_counter()-start)*1000))
         ops._write_documents({"weekend:" + day: info})
 
-    for i, key in enumerate(STEPS):
+    for i, key in enumerate(keys):
         if key in steps:
             continue
-        blockers = [k for k in STEPS[:i] if not steps[k].get("ok")]
+        blockers = [k for k in keys[:i] if not steps[k].get("ok")]
         if blockers:
             steps[key] = dict(ok=False, blocked_by=blockers[:1], elapsed_ms=0)
             continue
@@ -160,6 +167,6 @@ def run(cfg, day):
         save()
     ok = sum(bool(s["ok"]) for s in steps.values())
     info.update(running=False, finished_at=full._now().isoformat(timespec="seconds"),
-                ok_count=ok, fail_count=len(STEPS)-ok)
+                ok_count=ok, fail_count=len(keys)-ok)
     save()
     return {"result": info, "scheduler": cfg}

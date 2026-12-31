@@ -1683,3 +1683,18 @@ test("weekend catch-up pins the exchange date, skips paid options and never repo
   assert.deepEqual(posts,[{full:true,weekend_day:target}]);
   assert.match(el("alpha-feedback").textContent,/无需重复补跑/);
 });
+
+test("lean mode is a saved choice, shown in the report, and verdicts are listed",async()=>{
+  const {context,load}=loadPage();
+  const el=id=>context.document.getElementById(id);
+  context.setTimeout=context.clearTimeout=()=>{};
+  context.fetch=async()=>({ok:true,json:async()=>({today:"2026-12-31",plan:["market_quality"],options:{lean:true}})});
+  load("evolution.js");
+  el("evo-dialog").showModal=function(){this.open=true;};
+  el("evo-history").onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(el("evo-mode").textContent,/^精简模式 · /);
+  const page=readFileSync(path.join(__dirname,"../frontend/index.html"),"utf8");
+  assert.match(page,/<input id="evo-lean" type="checkbox">/);
+  assert.match(page,/<details class="focus-fold" id="alpha-verdicts">/);
+});

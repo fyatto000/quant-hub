@@ -1,7 +1,7 @@
 (() => {
   const by = id => document.getElementById(id);
   const dialog = by("evo-dialog"), date = by("evo-date"), run = by("evo-run");
-  const optIds = {ai_research:"evo-ai-research",ai_events:"evo-ai-events", reflection:"evo-reflection", analysis:"evo-analysis", paper_execute:"evo-execute"};
+  const optIds = {lean:"evo-lean",ai_research:"evo-ai-research",ai_events:"evo-ai-events", reflection:"evo-reflection", analysis:"evo-analysis", paper_execute:"evo-execute"};
   const label = key => researchTasks[key] || key;
   const esc = value => escapeHtml(String(value ?? ""));
   let timer, version=0, busy=false, saved, message="", loading=0;
@@ -58,7 +58,7 @@
   }
 
   function optional(o) {
-    return [o.ai_research && "付费因子筛选",o.ai_events && "付费资讯筛选",o.reflection && "付费反思",o.analysis && "付费研判",
+    return [o.ai_research && !o.lean && "付费因子筛选",o.ai_events && "付费资讯筛选",o.reflection && "付费反思",o.analysis && "付费研判",
       o.paper_execute && "模拟账户 #"+o.account_id+" 自动买卖"].filter(Boolean).join("、");
   }
 
@@ -208,7 +208,7 @@
       Array.from(box.children).forEach((x,i)=>{if(expanded[i] && x.tagName==="DETAILS") x.open=true;});
       box.scrollTop=scroll;
     }
-    by("evo-mode").textContent=catchup ? "仅本地研究 · 不交易" : optional(data.options||{}) || "本地研究 · 盘后调仓仅预览";
+    by("evo-mode").textContent=((data.options||{}).lean ? "精简模式 · " : "") + (catchup ? "仅本地研究 · 不交易" : optional(data.options||{}) || "本地研究 · 盘后调仓仅预览");
     run.disabled=busy || active || !today || (catchup && complete);
     run.textContent=active||busy?"执行中":catchup?(complete?"无需重复补跑":"补跑 "+data.target):complete?"检查缺口":r.selected?"接续未完成项":"执行今日进化";
     date.disabled=busy;

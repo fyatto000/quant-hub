@@ -64,6 +64,32 @@ class EvolutionTests(TestCase):
         self.run_at(15)
         self.assertEqual(self.effects, ["kronos","meta_predict","preview"])
 
+    def test_lean_mode_skips_retired_research_and_can_be_undone(self):
+        cfg = ops.get_scheduler_config()
+        everything = full.plan(cfg)
+        self.assertFalse(cfg["evolution_options"]["lean"])
+        account = [{"id": 1}]
+        with patch.object(ops, "list_paper_accounts", return_value=account), self.assertRaisesRegex(ValueError, "精简模式"):
+            ops.save_scheduler_config({"enabled": True, "evolution_options": {"lean": True, "paper_execute": True, "account_id": 1}})
+        self.assertFalse(ops.get_scheduler_config()["evolution_options"]["lean"])
+        ops.save_scheduler_config({"enabled": True, "evolution_options": {"lean": True}})
+        result = self.run_at(scheduled=True)
+        self.assertEqual(result["fail_count"], 0)
+        self.assertEqual(set(everything) - set(self.effects), full.RETIRED)
+        self.assertTrue({"settle_review", "screen", "kronos", "meta_predict", "preview", "auto_backup"} <= set(self.effects))
+        self.effects.clear()
+        self.run_at(5, True)
+        self.assertEqual(self.effects, [])
+        self.fail.add("market_quality")
+        ops._write_meta_json("p16:2026-12-16", {})
+        blocked = self.run_at(6)
+        self.assertEqual(blocked["steps"]["settle_review"]["blocked_by"], ["market_quality"])
+        self.fail.clear()
+        ops.save_scheduler_config({"enabled": True, "evolution_options": {"lean": False}})
+        self.effects.clear()
+        self.run_at(10)
+        self.assertTrue(full.RETIRED <= set(self.effects))
+
     def test_coverage_repair_only_missing_jobs(self):
         from backend import autonomy, pipeline_audit
         day = "2026-12-16"

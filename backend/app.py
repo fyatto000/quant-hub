@@ -1489,6 +1489,7 @@ def research_status():
 
 
 class EvolutionOptions(BaseModel):
+    lean: bool = False
     ai_research: bool = False
     ai_limit: int = Field(4, ge=0, le=20)
     ai_units: int = Field(60000, ge=0, le=500000)

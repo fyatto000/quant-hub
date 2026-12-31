@@ -57,6 +57,13 @@ class WeekendTests(TestCase):
         self.assertEqual(full.report(self.day), original)
         self.assertEqual(self.cfg["last_run_date"], "2026-12-24")
 
+    def test_lean_mode_leaves_out_factor_research(self):
+        self.cfg["evolution_options"]["lean"] = True
+        with patch.object(weekend, "perform", return_value={}) as work:
+            result = full.run(self.cfg, "manual")["result"]
+        self.assertEqual([c.args[0] for c in work.call_args_list], list(weekend.STEPS[:-1]))
+        self.assertEqual((result["ok_count"], result["fail_count"]), (4, 0))
+
     def test_complete_day_and_uncertain_claim(self):
         original = dict(finished_at=self.day, fail_count=0)
         ops._write_documents({"p16:" + self.day: original})

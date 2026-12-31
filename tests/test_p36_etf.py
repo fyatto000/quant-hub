@@ -123,6 +123,21 @@ class Rules(unittest.TestCase):
             self.assertLess(first["end"], second["start"])
             self.assertIn("ETF 长历史检验", er.markdown(report))
 
+    def test_forward_report_counts_only_unseen_sessions(self):
+        frames = market(regime=.001)
+        with self.assertRaisesRegex(ValueError, "至少需要"):
+            er.forward(frames)
+        with patch.object(er, "SEEN_TO", pd.Timestamp("2026-06-30")):
+            rows = er.forward(frames)
+            for f in frames.values():
+                f.loc[f["date"] <= "2024-06-30", ["adj_open", "adj_close"]] *= 3.
+            again = er.forward(frames)
+        self.assertEqual([r["start"] for r in rows], ["2026-07-01"] * 3)
+        self.assertEqual(rows, again)
+        text = er.forward_markdown(rows)
+        self.assertIn("趋势", text)
+        self.assertNotIn("通过", text)
+
 
 if __name__ == "__main__":
     unittest.main()

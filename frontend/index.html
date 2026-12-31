@@ -1408,6 +1408,21 @@
             <div id="meta-accuracy-chart" class="alpha-chart-box"></div>
           </div>
         </div>
+        <details class="focus-fold" id="alpha-verdicts"><summary>策略长历史检验结论 · 目前没有策略通过</summary>
+          <div class="card">
+            <div class="rs-scroll"><table class="data-table">
+              <thead><tr><th>检验</th><th>对象</th><th>区间</th><th>结论</th></tr></thead>
+              <tbody>
+                <tr><td>P33</td><td>种子等权、ICIR、PRISM、LightGBM 选股</td><td>2017 至 2023-07，另看之后</td><td>10 组全部未过，扣费后均跑输等权</td></tr>
+                <tr><td>P34</td><td>价值、质量、低波动、反转综合选股</td><td>2009 至 2015，2017 至 2026</td><td>未过，超额波动过大</td></tr>
+                <tr><td>P35</td><td>P34 去掉行业、贝塔和市值押注</td><td>同上</td><td>未过，近期双倍成本跑输 0.52%</td></tr>
+                <tr><td>P36</td><td>ETF 五日轮动</td><td>2014 至 2026</td><td>未过，双倍成本阿尔法为负</td></tr>
+                <tr><td>P36</td><td>ETF 二十日轮动、趋势配置</td><td>2014 至 2026，2006 至 2026</td><td>未过，校正 p 均为 0.061，要求 0.05</td></tr>
+              </tbody>
+            </table></div>
+            <p class="muted">页面其他位置的评级、选股和预测只供参考，不是已验证的盈利信号。</p>
+          </div>
+        </details>
         <details class="focus-fold" id="alpha-models"><summary>模型校准与因子状态</summary>
           <div class="card">
             <p id="ev-hub-subtitle" class="muted">按预测周期独立验证，未通过时保留原始预测。</p>
@@ -1569,6 +1584,8 @@
         </div>
         <div id="evo-options">
           <label><input id="evo-full" type="checkbox">使用全系统进化流程</label>
+          <label><input id="evo-lean" type="checkbox">精简模式，停用未通过长历史检验的策略研究</label>
+          <p>开启后只保留行情核验、情绪、到期结算、预测、估值和备份，影子策略和 P22 至 P27 的前瞻账本停止记账。停用期间的记录以后补不回来，关闭后从当天重新开始。5 日前瞻监测也会停在最后状态，因此不能与盘后自动模拟买卖同时开启，盘中助手建议选「只给建议」。</p>
           <p id="evo-description">在工作台打开的交易日执行。自动复盘、探索因子、跟踪影子策略，每周做滚动与融合验证。为自选、模拟持仓、选股前五名去重补齐预测。盘中自动模拟交易由盘中助手独立控制。</p>
           <div class="evo-opt-grid">
             <label><input id="evo-ai-events" type="checkbox">AI 筛选政策与传闻</label>
@@ -1879,7 +1896,7 @@
   <script src="/static/app.js?v=p31-opt1"></script>
   <script src="/static/settings.js?v=p31-opt1"></script>
   <script src="/static/boards.js?v=board-k1"></script>
-  <script src="/static/evolution.js?v=weekend1"></script>
+  <script src="/static/evolution.js?v=p37-lean"></script>
   <script src="/static/trade-reference.js?v=desk1"></script>
   <script src="/static/short.js?v=minute3"></script>
   <script src="/static/intraday.js?v=p31-reconnect"></script>

@@ -9,7 +9,7 @@ from time import perf_counter
 from . import autonomy, evolution_steps, pipeline_audit as audit, research_session, system_ops as ops
 from .trading_calendar import CST, verified_session as is_session
 
-OPTIONS = dict(ai_research=False, ai_limit=4, ai_units=60000, ai_events=False, reflection=False, analysis=False, paper_execute=False, account_id=None)
+OPTIONS = dict(lean=False, ai_research=False, ai_limit=4, ai_units=60000, ai_events=False, reflection=False, analysis=False, paper_execute=False, account_id=None)
 DELAYS = (5, 15, 30, 60, 90, 120, 120)
 DEPENDENCIES = {
     "market_quality": (), "events": (), "global": (), "sentiment": (),
@@ -40,13 +40,18 @@ DEPENDENCIES = {
     "monitor_scan": (),
     "auto_backup": ("kronos", "meta_predict", "strategy_comparison", "shadow_forward", "screen"),
 }
+# Searches and shadow ledgers of strategies that failed the long-history tests in P33-P36.
+RETIRED = {"daily_evolution", "strategy_comparison", "shadow_forward", "weekly_validation", "adaptive_forward",
+           "daily_diagnostics", "profit_research", "expert_research", "short_research", "minute_research",
+           "replay_research", "precision_research"}
 ONCE = {"analysis", "reflection", "paper_execute", "monitor_scan", "auto_backup"}
 
 
 def plan(cfg):
     opts = cfg["evolution_options"]
     return [key for key in DEPENDENCIES
-            if (key not in opts or opts[key]) and (key != "monitor_scan" or cfg["tasks"][key])]
+            if (key not in opts or opts[key]) and (key != "monitor_scan" or cfg["tasks"][key])
+            and not (opts.get("lean") and key in RETIRED)]
 
 
 def report(day):
@@ -180,7 +185,7 @@ def run(cfg, trigger):
     for key in selected:
         if key in steps:
             continue
-        blocked = [p for p in DEPENDENCIES[key] if not steps[p]["ok"]]
+        blocked = [p for p in DEPENDENCIES[key] if not (options.get("lean") and p in RETIRED) and not steps[p]["ok"]]
         if blocked and not _unaffected(key, steps):
             steps[key] = dict(ok=False, blocked_by=blocked, error="前置任务未通过", elapsed_ms=0)
             continue
