@@ -100,6 +100,21 @@ class Rules(unittest.TestCase):
         ret, _ = er.account(open_, close, 0, 20, 0, choose)
         self.assertAlmostEqual(ret.iloc[3], .1, places=3)
 
+    def test_locked_holdings_do_not_blank_the_account(self):
+        idx = pd.bdate_range("2024-01-01", periods=12)
+        close = pd.DataFrame(1.01 ** np.arange(12)[:, None] * [1., 1., 1.], index=idx, columns=["a", "b", "c"])
+        open_ = close.shift(1).fillna(1.)
+        choose = lambda t, held: np.array([.5, .5, 0.])
+        free, _ = er.account(open_, close, 0, 3, 0, choose)
+        open_.loc[idx[7], ["a", "b"]] = np.nan  # Both holdings are locked on a review day while c still trades.
+        locked, turnover = er.account(open_, close, 0, 3, 0, choose)
+        self.assertFalse(locked.isna().any())
+        self.assertTrue(np.isfinite(turnover))
+        np.testing.assert_allclose(locked, free, atol=1e-5)
+        broken = free.where(free.index != idx[5])
+        with patch.object(er, "account", return_value=(broken, 1.)), self.assertRaisesRegex(ValueError, "空值"):
+            er.blend(open_, close, 0, 20, choose)
+
     def test_decisions_ignore_the_future(self):
         frames = market(regime=.001)
         cut = pd.Timestamp("2020-06-30")

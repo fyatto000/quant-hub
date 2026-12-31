@@ -566,4 +566,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\start-desktop.ps1 -Install
 - P36 三套 ETF 规则都未通过，策略搜索到此停止。系统用于看盘、记录预测和模拟交易，各检验的结论列在「自进化 → 策略长历史检验结论」。
 - **精简模式** 在全系统进化设置中勾选。只保留行情核验、资讯、情绪、到期结算、五维学习、归因、选股清单、预测、估值、调仓预览和备份，停用因子挖掘、周验证、影子策略以及 P22 至 P27 的前瞻记账。停用期间的前瞻记录无法补回，已有记录不会删除。策略监测随之停更，因此不能与盘后自动模拟买卖同时开启。
 - **新数据观察** `python -m backend.etf_research forward` 重新下载 ETF 行情到 `data/long/etf_forward`，只统计 2026-12-30 之后的表现，写入 `data/long/p36-forward.md`。规则和参数不变，至少需要 20 个新交易日，不下单。
-- **自动测试** 推送到 main 或 `codex/` 分支后，GitHub Actions 在 Windows 上运行两套测试。
+- **自动测试** 推送到 main、`pc-` 或 `codex/` 分支后，GitHub Actions 在 Windows 上运行两套测试。

@@ -181,7 +181,7 @@ def account(open_, close, start, horizon, offset, choose, cost=1.):
             want = np.where(can, want, at_open)
             spare = total - want[~can].sum()
             free = want[can].sum()
-            if free > spare:
+            if free > max(0., spare):  # Nothing to scale when every wanted holding is locked.
                 want[can] *= max(0., spare) / free
             move = np.abs(want - at_open).sum()
             fee = move * COST * cost
@@ -237,7 +237,10 @@ def above_average(close, risky):
 def blend(open_, close, start, horizon, choose, cost=1.):
     """Average of accounts that start on different days, so one lucky calendar cannot decide the result."""
     runs = [account(open_, close, start, horizon, k, choose, cost) for k in range(0, horizon, max(1, horizon // 5))]
-    return pd.concat([r for r, _ in runs], axis=1).mean(axis=1), float(np.mean([t for _, t in runs]))
+    paths = pd.concat([r for r, _ in runs], axis=1)
+    if paths.isna().any(axis=None):
+        raise ValueError("账户收益出现空值，停止计算")  # A mean would silently drop that account.
+    return paths.mean(axis=1), float(np.mean([t for _, t in runs]))
 
 
 def alpha(ret, bench, bond):
